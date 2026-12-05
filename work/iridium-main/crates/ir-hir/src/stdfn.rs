@@ -55,6 +55,7 @@ pub enum StdFn {
     TableReverse,
     // io (Stage 0 bootstrap surface)
     IoReadFile,
+    IoWriteFile,
 }
 
 impl StdFn {
@@ -102,6 +103,7 @@ impl StdFn {
             ("table", "contains") => TableContains,
             ("table", "reverse") => TableReverse,
             ("io", "read_file") => IoReadFile,
+            ("io", "write_file") => IoWriteFile,
             _ => return None,
         })
     }
@@ -144,7 +146,7 @@ impl StdFn {
             | MathRandomSeed => "math",
             TableInsert | TableRemove | TableSort | TableConcat | TableMap | TableFilter
             | TableContains | TableReverse => "table",
-            IoReadFile => "io",
+            IoReadFile | IoWriteFile => "io",
         }
     }
 
@@ -191,6 +193,7 @@ impl StdFn {
             TableContains => "contains",
             TableReverse => "reverse",
             IoReadFile => "read_file",
+            IoWriteFile => "write_file",
         }
     }
 
@@ -208,6 +211,7 @@ impl StdFn {
             StringSub | StringByte | TableConcat => 3,
             TableMap | TableFilter => 2,
             IoReadFile => 1,
+            IoWriteFile => 2,
             StringFormat | StringChar => usize::MAX, // 1+ / 2+ variadic
             MathAbs | MathFloor | MathCeil | MathSqrt => 1,
             MathSin | MathCos | MathTan => 1,
@@ -273,6 +277,7 @@ impl StdFn {
             TableFilter => &[Arr, Any],
             TableContains => &[Arr, Any],
             IoReadFile => &[Str],
+            IoWriteFile => &[Str, Str],
         }
     }
 
@@ -301,6 +306,8 @@ impl StdFn {
             TableReverse => Ty::Nil,
             // nil on any error (missing, permission, not UTF-8, ...)
             IoReadFile => Ty::Opt(Box::new(Ty::Str)),
+            // true on success; false on any error (values, not panics)
+            IoWriteFile => Ty::Bool,
         }
     }
 
@@ -380,4 +387,5 @@ pub const ALL: &[StdFn] = &[
     StdFn::TableConcat, StdFn::TableMap, StdFn::TableFilter,
     StdFn::TableContains, StdFn::TableReverse,
     StdFn::IoReadFile,
+    StdFn::IoWriteFile,
 ];

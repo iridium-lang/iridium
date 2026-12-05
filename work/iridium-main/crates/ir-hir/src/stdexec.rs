@@ -439,6 +439,13 @@ pub fn call_std<H: StdHost>(h: &H, f: StdFn, argv: &[H::Val]) -> Result<H::Val, 
                 Err(_) => Ok(h.mk_nil()),
             }
         }
+        IoWriteFile => {
+            let path = want_str(0)?;
+            let text = want_str(1)?;
+            // create-or-truncate, UTF-8; success is a bool so the
+            // caller can branch without a panic path
+            Ok(h.mk_bool(std::fs::write(&path, text.as_bytes()).is_ok()))
+        }
     }
 }
 

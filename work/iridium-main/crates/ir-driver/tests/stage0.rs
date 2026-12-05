@@ -213,3 +213,58 @@ local c: int = io.read_file("x")
     assert!(err.contains("io.read_file"), "missing io.read_file mention:\n{err}");
     assert!(err.matches("error[").count() >= 3, "expected 3 errors:\n{err}");
 }
+
+// ---------------------------------------------------------------------------
+// io.write_file
+// ---------------------------------------------------------------------------
+
+#[test]
+fn io_write_file_roundtrip_across_tiers() {
+    let dir = Dir::new("io_write");
+    dir.write(
+        "prog.ir",
+        r#"-- io.write_file: create-or-truncate, bool result
+print(io.write_file("out.txt", "line one\nline two\n"))
+local back = io.read_file("out.txt")
+if back == nil then
+    print("unexpected nil")
+else
+    print(back)
+end
+-- truncate: shorter content replaces longer
+print(io.write_file("out.txt", "x"))
+local short = io.read_file("out.txt")
+if short == nil then
+    print("unexpected nil")
+else
+    print(short)
+    print(#short)
+end
+-- failure is false (a path inside a missing directory)
+print(io.write_file("no-such-dir/out.txt", "y"))
+"#,
+    );
+    let (tree, _, _) = three_tiers(&dir, "prog.ir", &[]);
+    assert_eq!(tree.code, 0, "stderr: {}", tree.stderr);
+    // note: `back` is "line one\nline two\n" and print appends its own
+    // newline — hence the blank line before the second `true`
+    assert_eq!(
+        tree.stdout,
+        "true\nline one\nline two\n\ntrue\nx\n1\nfalse\n"
+    );
+}
+
+#[test]
+fn io_write_file_signature_is_checked() {
+    let dir = Dir::new("io_write_err");
+    dir.write(
+        "prog.ir",
+        r#"local a = io.write_file("x")
+local b = io.write_file("x", 42)
+"#,
+    );
+    let tree = run_ir(dir.path(), &["check", "prog.ir"]);
+    assert_eq!(tree.code, 1);
+    assert!(tree.stderr.contains("io.write_file"), "stderr:\n{}", tree.stderr);
+    assert!(tree.stderr.matches("error[").count() >= 2);
+}
