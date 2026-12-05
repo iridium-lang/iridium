@@ -1,3 +1,61 @@
+## [Unreleased] — Stage 0: self-hosting enablement
+
+The Rust runtime and front end gain everything the .ir compiler needs
+to bootstrap (Iridium self-hosting, Stage 0). Every new builtin works
+identically on all three tiers (tree interpreter, MIR interpreter,
+native builds); the differential harnesses pin them together.
+
+### Added
+- **`io.read_file(path) -> string?`** — whole-file UTF-8 read; nil on
+  any error (missing, permission, directory, not UTF-8). Errors are
+  values, not panics.
+- **`io.write_file(path, text) -> bool`** — create-or-truncate, UTF-8;
+  false on any error.
+- **`io.stderr(text) -> nil`** — raw write to standard error, no
+  newline appended (the caller owns line breaks).
+- **`os.args() -> string[]`** — program arguments: `ir run FILE.ir --
+  a b` (native executables read their own `argv[1..]`; the program
+  name is excluded).
+- **`os.exit(code: int)`** — never returns; flushes output and
+  terminates with `code` (no exit-time leak report). Interpreters
+  unwind through a new `Outcome::Exit`, so buffered prints survive.
+- **`string.codepoints(s) -> int[]`** — Unicode code points, computed
+  once (the Stage 2 self-hosted lexer's input view).
+- **`return` anywhere in a block** — a non-trailing return is an
+  ordinary statement; code after it is dead but still type-checks
+  (the SPEC §12 EBNF already allowed it).
+- **`ir run --max-steps N --max-depth N`** — configurable interpreter
+  budgets (defaults unchanged: 5,000,000 steps / 512 frames; depth
+  capped at 100,000). Native code has no step counter.
+- Stage 0 acceptance: `tests/selfhost/bootstrap-smoke.ir` exercises
+  every capability above on all three tiers
+  (`crates/ir-driver/tests/stage0.rs`).
+
+### Changed
+- **`tonumber` declared types are now true on every path**: identity
+  on numbers (`int -> int?`, `float -> float?`), and strings parse to
+  a **float** — `tonumber("42")` is `42.0`, not `42` (was: typed
+  `float?` but returned an int at runtime). Integer strings parse
+  digit-by-digit (e.g. via `string.codepoints`). This also strengthens
+  checking: `local a: int = tonumber("42")` is now a type error.
+- `ir fmt` note (pre-existing, unchanged): the Phase 8 formatter is
+  lossy (drops annotations/comments, rewrites `+=`); Stage 5 must
+  decide whether to upgrade it before porting to .ir.
+
+### Fixed
+- **Native runtime could go stale**: `ir build` embeds a prebuilt
+  `libir_rt.a` that only rebuilt when `ir-rt`'s own sources changed —
+  a stdlib change in `ir-hir` shipped a stale runtime ("unknown std
+  function" at runtime). The embedded runtime now rebuilds whenever
+  any workspace crate changes.
+- **Uncatchable empty loops**: the tree interpreter counted steps per
+  statement, so `while true do end` never ticked the budget and hung
+  forever. Loops now tick per iteration.
+- **IR0390 false positive after early returns** (latent): unreachable
+  CFG blocks (code after a mid-block return) poisoned the
+  definite-init dataflow's intersection meet; unreachable blocks no
+  longer contribute.
+
 ## [Unreleased] — editor extension + packaging fixes
 
 ### Fixed

@@ -1317,7 +1317,16 @@ fn emit_call<M: Module>(
 ///
 /// Panics inside the body call `ir-rt` helpers that print and
 /// `exit(101)`, so "unwind" paths never return to this function.
-fn compile_fn<M: Module>(module: &mut M, mir: &MirFn, user_fns: &[FuncId], sites: &mut Sites, idx: usize, is_main: bool, n_globals: usize) {
+fn compile_fn<M: Module>(
+    module: &mut M,
+    mir: &MirFn,
+    user_fns: &[FuncId],
+    sites: &mut Sites,
+    idx: usize,
+    is_main: bool,
+    n_globals: usize,
+    defined_data: &mut std::collections::HashSet<cranelift_module::DataId>,
+) {
     let ptr = module.isa().pointer_type();
     let conv = module.isa().default_call_conv();
 
@@ -1608,8 +1617,15 @@ fn compile_fn<M: Module>(module: &mut M, mir: &MirFn, user_fns: &[FuncId], sites
     cctx.compile(module.isa(), &mut cp).expect("compile fn");
     module.define_function(fid, &mut cctx).expect("define fn");
 
-    // emit string/data definitions collected along the way
+    // emit string/data definitions collected along the way. The same
+    // literal can appear in several functions (per-function contexts
+    // each collect it); declare_data is idempotent and hands out the
+    // same DataId, so defining it once is enough — a second define
+    // would panic with DuplicateDefinition.
     for (id, bytes) in str_defs {
+        if !defined_data.insert(id) {
+            continue; // already defined by an earlier function
+        }
         use cranelift_module::DataDescription;
         let mut dd = DataDescription::new();
         dd.define(bytes.into_boxed_slice());
@@ -1668,9 +1684,11 @@ pub fn compile_program<M: Module>(
     //    is the chunk since lower_program appends it)
     let main_idx = mir.main;
     let n_globals = mir.n_globals;
+    let mut defined_data: std::collections::HashSet<cranelift_module::DataId> =
+        std::collections::HashSet::new();
     for (i, f) in mir.funcs.iter().enumerate() {
         let is_main = i == main_idx;
-        compile_fn(module, f, &user_fns, &mut sites, i, is_main, n_globals);
+        compile_fn(module, f, &user_fns, &mut sites, i, is_main, n_globals, &mut defined_data);
     }
 
     // 2b. the dispatch trampoline for runtime higher-order calls

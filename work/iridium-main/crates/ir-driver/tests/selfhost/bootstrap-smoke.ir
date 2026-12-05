@@ -1,0 +1,108 @@
+-- bootstrap-smoke.ir — Stage 0 acceptance.
+--
+-- Exercises every Stage 0 capability in one program: io.write_file +
+-- io.read_file roundtrip, a miniature lexer over string.codepoints
+-- (counting digits, parsing the int literal by hand), tonumber (float
+-- parse from strings, identity on numbers), a mid-block return with
+-- dead code, os.args, io.stderr, and os.exit. Runs on the tree
+-- interpreter, the MIR interpreter and a native build; every tier must
+-- produce the same stdout, stderr and exit code (0).
+--
+-- Note the narrowing discipline (SPEC §2.5): optionals are used inside
+-- `if x ~= nil then` arms (or the else of `if x == nil then`) — the
+-- self-hosted driver follows the same shapes.
+
+-- mid-block return with dead code after it
+function classify(n: int): string
+    if n < 0 then
+        return "neg"
+        io.stderr("unreachable\n")
+    end
+    if n == 0 then
+        return "zero"
+    end
+    return "pos"
+end
+
+-- a miniature lexer: code points -> count digits, parse the int
+-- literal by hand (ints never come from tonumber)
+function smoke_lex(src: string): int
+    local cps = string.codepoints(src)
+    local n = #cps
+    local digits = 0
+    local value = 0
+    local i = 1
+    while i <= n do
+        local cp = cps[i]
+        if cp ~= nil then
+            if cp >= 48 and cp <= 57 then
+                digits += 1
+                value = value * 10 + (cp - 48)
+            end
+        end
+        i += 1
+    end
+    if digits ~= 2 then
+        io.stderr("expected 2 digits\n")
+        os.exit(1)
+    end
+    if value ~= 42 then
+        io.stderr("parse failed\n")
+        os.exit(1)
+    end
+    return value
+end
+
+-- write + read a file, then run the lexer over what came back
+local text = "local x = 42\n"
+if io.write_file("smoke-tmp.txt", text) then
+    local back = io.read_file("smoke-tmp.txt")
+    if back ~= nil then
+        if back ~= text then
+            io.stderr("content mismatch\n")
+            os.exit(1)
+        end
+        local value = smoke_lex(back)
+        if classify(value) ~= "pos" then
+            os.exit(1)
+        end
+    else
+        io.stderr("read failed\n")
+        os.exit(1)
+    end
+else
+    io.stderr("write failed\n")
+    os.exit(1)
+end
+if io.read_file("no-such-smoke-file.txt") ~= nil then
+    io.stderr("missing file must read as nil\n")
+    os.exit(1)
+end
+
+-- tonumber: floats from strings, identity on numbers (arm-narrowed)
+local f = tonumber("2.5")
+if f ~= nil then
+    if f * 2.0 ~= 5.0 then
+        os.exit(1)
+    end
+else
+    os.exit(1)
+end
+local iv = tonumber(21)
+if iv ~= nil then
+    if iv * 2 ~= 42 then
+        os.exit(1)
+    end
+else
+    os.exit(1)
+end
+
+-- the smoke run passes no program arguments
+if #os.args() ~= 0 then
+    os.exit(1)
+end
+
+-- report and exit 0 explicitly
+print("bootstrap-smoke: ok")
+io.stderr("bootstrap-smoke: stderr ok\n")
+os.exit(0)

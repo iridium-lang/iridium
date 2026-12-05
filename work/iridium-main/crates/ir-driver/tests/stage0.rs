@@ -459,3 +459,28 @@ fn budget_flags_are_validated() {
     let out = run_ir(dir.path(), &["run", "prog.ir", "--max-depth=100000"]);
     assert_eq!(out.code, 0, "stderr: {}", out.stderr);
 }
+
+// ---------------------------------------------------------------------------
+// Stage 0 acceptance: bootstrap-smoke
+// ---------------------------------------------------------------------------
+
+/// The Stage 0 gate: one program using every Stage 0 capability,
+/// passing on all three tiers with identical stdout/stderr/exit code.
+#[test]
+fn bootstrap_smoke_passes_on_all_three_tiers() {
+    let dir = Dir::new("smoke");
+    let smoke = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/selfhost/bootstrap-smoke.ir"),
+    )
+    .expect("tests/selfhost/bootstrap-smoke.ir exists");
+    dir.write("bootstrap-smoke.ir", &smoke);
+    let (tree, mir, native) = three_tiers(&dir, "bootstrap-smoke.ir", &[]);
+    assert_eq!(tree.code, 0, "tree failed:\nstdout:\n{}\nstderr:\n{}", tree.stdout, tree.stderr);
+    assert_eq!(tree.stdout, "bootstrap-smoke: ok\n");
+    assert_eq!(tree.stderr, "bootstrap-smoke: stderr ok\n");
+    // three_tiers already proved the tiers agree; assert explicitly
+    // anyway so a failure names the acceptance gate
+    assert_eq!(mir.code, 0);
+    assert_eq!(native.code, 0);
+}
