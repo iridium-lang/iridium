@@ -102,6 +102,13 @@ fn check_definite_init(f: &MirFn, diags: &mut Vec<Diagnostic>) {
     // whose predecessors have not been computed yet (no OUT state) are
     // skipped until they have one, so the empty-set bot value of an
     // uncomputed predecessor never poisons the intersection.
+    //
+    // Unreachable blocks (no predecessors at all — e.g. code after a
+    // mid-block `return`, or blocks only reachable through such code)
+    // stay None and are skipped entirely: their empty state must not
+    // poison the joins of reachable code, and dead code has already
+    // been type-checked by the HIR (IR0390 is a liveness property of
+    // reachable paths, like Rust's flow analysis).
     let n = f.blocks.len();
     let mut in_states: Vec<Option<InitSet>> = vec![None; n];
     let mut out_states: Vec<Option<InitSet>> = vec![None; n];
@@ -124,11 +131,10 @@ fn check_definite_init(f: &MirFn, diags: &mut Vec<Diagnostic>) {
                 let mut computed: Vec<&InitSet> =
                     preds.iter().filter_map(|&p| out_states[p].as_ref()).collect();
                 if computed.is_empty() {
-                    if preds.is_empty() {
-                        InitSet::new() // unreachable block
-                    } else {
-                        continue; // preds not computed yet; skip this round
-                    }
+                    // no computed predecessor: either not computed yet
+                    // (skip this round) or unreachable (skip forever —
+                    // in_states stays None and the final check skips it)
+                    continue;
                 } else {
                     let mut it = computed.drain(..);
                     let first = it.next().unwrap().clone();

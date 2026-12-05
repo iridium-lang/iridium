@@ -433,6 +433,10 @@ variant      = name [ "(" fielddecls ")" ] ;
 fielddecls   = name ":" type_expr { "," name ":" type_expr } ;
 
 block        = { stat } [ laststat ] ;
+(* `return` is both a stat and the laststat: a return that is not the
+   block's final statement is an ordinary statement — code after it is
+   dead but still type-checks (Stage 0; matches the EBNF, where return
+   appears in stat). *)
 
 explist      = exp { "," exp } ;
 exp          = nil_lit | bool_lit | int_lit | float_lit | string_lit

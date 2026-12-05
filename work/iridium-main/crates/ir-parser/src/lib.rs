@@ -203,7 +203,12 @@ impl Parser {
             if stops.contains(&self.peek().tok) {
                 break;
             }
-            // `return` is last
+            // `return`: trailing position (before end/else/elseif/
+            // until/EOF, the block's stop tokens) fills Block::ret —
+            // the shape every existing consumer expects. Any other
+            // position is a plain Stmt::Return (SPEC §12 EBNF lists
+            // `return` among stat); statements after it are dead code
+            // that still type-checks, like Rust.
             if self.at(&Tok::Return) {
                 let sp = self.bump().span;
                 let values = if self.at(&Tok::Newline) || self.at(&Tok::Eof)
@@ -214,9 +219,18 @@ impl Parser {
                 } else {
                     self.parse_exprlist()
                 };
-                ret = Some(RetStmt { values, span: sp });
+                let stmt = RetStmt { values, span: sp };
                 self.skip_newlines();
-                break;
+                let trailing = self.at_eof()
+                    || self.at(&Tok::End) || self.at(&Tok::Else) || self.at(&Tok::Elseif)
+                    || self.at(&Tok::Until)
+                    || stops.contains(&self.peek().tok);
+                if trailing {
+                    ret = Some(stmt);
+                    break;
+                }
+                stmts.push(Stmt::Return(stmt));
+                continue;
             }
             match self.parse_stmt() {
                 Some(s) => stmts.push(s),
