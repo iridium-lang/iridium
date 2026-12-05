@@ -1037,7 +1037,7 @@ impl<'a, 'p> Vm<'a, 'p> {
             if let a::Expr::Var(bn) = &**base {
                 // std namespace first (a user local shadows it —
                 // namespaces.get below only has user namespaces)
-                if !matches!(bn.name.as_str(), "string" | "math" | "table")
+                if !StdFn::NAMESPACES.contains(&bn.name.as_str())
                     || self.an.program.namespaces.contains_key(&bn.name)
                 {
                 } else if let Some(f) = StdFn::from_parts(&bn.name, &field.name) {

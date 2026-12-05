@@ -53,6 +53,8 @@ pub enum StdFn {
     TableFilter,
     TableContains,
     TableReverse,
+    // io (Stage 0 bootstrap surface)
+    IoReadFile,
 }
 
 impl StdFn {
@@ -99,13 +101,14 @@ impl StdFn {
             ("table", "filter") => TableFilter,
             ("table", "contains") => TableContains,
             ("table", "reverse") => TableReverse,
+            ("io", "read_file") => IoReadFile,
             _ => return None,
         })
     }
 
     /// The namespaces that carry std functions. A user local with
     /// one of these names shadows the namespace (locals win).
-    pub const NAMESPACES: &'static [&'static str] = &["string", "math", "table"];
+    pub const NAMESPACES: &'static [&'static str] = &["string", "math", "table", "io"];
 
     /// Method-call sugar: `s.upper()` on a string receiver,
     /// `xs.insert(v)` on an array receiver.
@@ -141,6 +144,7 @@ impl StdFn {
             | MathRandomSeed => "math",
             TableInsert | TableRemove | TableSort | TableConcat | TableMap | TableFilter
             | TableContains | TableReverse => "table",
+            IoReadFile => "io",
         }
     }
 
@@ -186,6 +190,7 @@ impl StdFn {
             TableFilter => "filter",
             TableContains => "contains",
             TableReverse => "reverse",
+            IoReadFile => "read_file",
         }
     }
 
@@ -202,6 +207,7 @@ impl StdFn {
             | TableRemove | TableContains => 2,
             StringSub | StringByte | TableConcat => 3,
             TableMap | TableFilter => 2,
+            IoReadFile => 1,
             StringFormat | StringChar => usize::MAX, // 1+ / 2+ variadic
             MathAbs | MathFloor | MathCeil | MathSqrt => 1,
             MathSin | MathCos | MathTan => 1,
@@ -266,6 +272,7 @@ impl StdFn {
             TableMap => &[Arr, Any],
             TableFilter => &[Arr, Any],
             TableContains => &[Arr, Any],
+            IoReadFile => &[Str],
         }
     }
 
@@ -292,6 +299,8 @@ impl StdFn {
             TableMap | TableFilter => Ty::Array(Box::new(Ty::Unknown)),
             TableContains => Ty::Bool,
             TableReverse => Ty::Nil,
+            // nil on any error (missing, permission, not UTF-8, ...)
+            IoReadFile => Ty::Opt(Box::new(Ty::Str)),
         }
     }
 
@@ -370,4 +379,5 @@ pub const ALL: &[StdFn] = &[
     StdFn::TableInsert, StdFn::TableRemove, StdFn::TableSort,
     StdFn::TableConcat, StdFn::TableMap, StdFn::TableFilter,
     StdFn::TableContains, StdFn::TableReverse,
+    StdFn::IoReadFile,
 ];

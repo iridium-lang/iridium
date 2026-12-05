@@ -473,7 +473,11 @@ the EBNF is the reference shape.)
 - `table`/`array`: `insert remove sort concat map filter` (checked).
 - `math`: `abs floor ceil sqrt min max pow wrapping_add checked_add sin
   cos tan` …
-- `io`: `read write open close lines` (files have drop hooks).
+- `io` (Stage 0 bootstrap surface): `read_file(path) -> string?` —
+  reads a whole UTF-8 file; nil on any error (missing file,
+  permission, directory, not valid UTF-8). Errors are values, not
+  panics: callers branch on nil. File handles (`open close lines`)
+  are a later phase.
 - `fs`, `env`, `time`, `process`, `random`.
 - `test` (for `ir test`), `fmt` (formatting, `%`-free, `{}` slots).
 

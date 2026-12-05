@@ -427,6 +427,18 @@ pub fn call_std<H: StdHost>(h: &H, f: StdFn, argv: &[H::Val]) -> Result<H::Val, 
         // map/filter are higher-order: hosts provide them (they need
         // to call back into Iridium functions)
         TableMap | TableFilter => Err("internal: map/filter are host-provided".to_string()),
+        // ---------- io (Stage 0 bootstrap surface) ----------
+        // Errors are values, not panics: read_file yields nil so the
+        // caller decides what to do (SPEC §13 io).
+        IoReadFile => {
+            let path = want_str(0)?;
+            match std::fs::read_to_string(&path) {
+                Ok(s) => Ok(h.mk_str(s)),
+                // any failure (missing, permission, directory,
+                // not UTF-8, ...) is nil — no panic path
+                Err(_) => Ok(h.mk_nil()),
+            }
+        }
     }
 }
 

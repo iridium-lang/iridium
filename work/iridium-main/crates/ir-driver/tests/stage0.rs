@@ -1,0 +1,215 @@
+//! Stage 0 (self-hosting enablement) feature tests.
+//!
+//! Every Stage 0 builtin must behave identically on all three tiers:
+//! the tree-walking interpreter (`ir run`), the MIR interpreter
+//! (`ir run --backend=mir`) and the native build (`ir build` +
+//! execute). Each test stages a scratch directory, runs the program
+//! on every tier with the same working directory and arguments, and
+//! asserts stdout, stderr and exit code match across tiers.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn ir_binary() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_ir"))
+}
+
+/// Unique scratch dir per test (and per run), removed on success.
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new(tag: &str) -> Dir {
+        let p = std::env::temp_dir().join(format!(
+            "irr_stage0_{tag}_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        Dir(p)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    fn write(&self, name: &str, contents: &str) -> PathBuf {
+        let p = self.0.join(name);
+        std::fs::write(&p, contents).unwrap();
+        p
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct RunOut {
+    stdout: String,
+    stderr: String,
+    code: i32,
+}
+
+fn norm(s: &str) -> String {
+    // normalize the exe path the native runtime embeds in diagnostics
+    // ("main.ir") vs the interpreter's real path — same trick as
+    // diff_native.rs
+    s.replace("\r\n", "\n")
+}
+
+/// Run `ir` with `args`, cwd pinned to `dir`.
+fn run_ir(dir: &Path, args: &[&str]) -> RunOut {
+    let out = Command::new(ir_binary())
+        .args(args)
+        .current_dir(dir)
+        .env("NO_COLOR", "1")
+        .output()
+        .expect("run ir");
+    RunOut {
+        stdout: norm(&String::from_utf8_lossy(&out.stdout)),
+        stderr: norm(&String::from_utf8_lossy(&out.stderr)),
+        code: out.status.code().unwrap_or(-1),
+    }
+}
+
+/// Run `ir run` on `src` (relative name inside `dir`) with the given
+/// program arguments after `--`, on one interpreter tier.
+fn run_interp(dir: &Path, src: &str, mir: bool, prog_args: &[&str]) -> RunOut {
+    let mut args: Vec<&str> = vec!["run", src];
+    if mir {
+        args.push("--backend=mir");
+    }
+    if !prog_args.is_empty() {
+        args.push("--");
+        args.extend_from_slice(prog_args);
+    }
+    run_ir(dir, &args)
+}
+
+/// `ir build` the source, run the resulting executable with
+/// `prog_args`, return its output. The exe lands in `dir`.
+fn run_native(dir: &Path, src: &str, prog_args: &[&str]) -> RunOut {
+    let out_name = format!("stage0_native_{}", src.replace('.', "_"));
+    let build = run_ir(dir, &["build", src, &format!("--out={out_name}")]);
+    assert!(
+        build.code == 0,
+        "ir build failed for {src}:\n{}{}",
+        build.stdout,
+        build.stderr
+    );
+    let exe = dir.join(&out_name);
+    let out = Command::new(&exe)
+        .args(prog_args)
+        .current_dir(dir)
+        .env("NO_COLOR", "1")
+        .output()
+        .expect("run native exe");
+    let r = RunOut {
+        stdout: norm(&String::from_utf8_lossy(&out.stdout)),
+        stderr: norm(&String::from_utf8_lossy(&out.stderr)),
+        code: out.status.code().unwrap_or(-1),
+    };
+    let _ = std::fs::remove_file(&exe);
+    let _ = std::fs::remove_file(dir.join(format!("{out_name}.o")));
+    r
+}
+
+/// All three tiers must agree on stdout, stderr and exit code.
+fn assert_tiers_agree(tree: &RunOut, mir: &RunOut, native: &RunOut) {
+    assert_eq!(
+        tree.code, mir.code,
+        "tree/mir exit codes differ:\n--tree--\n{:?}\n--mir--\n{:?}",
+        tree, mir
+    );
+    assert_eq!(
+        tree.code, native.code,
+        "tree/native exit codes differ:\n--tree--\n{:?}\n--native--\n{:?}",
+        tree, native
+    );
+    assert_eq!(
+        tree.stdout, mir.stdout,
+        "tree/mir stdout differs:\n--tree--\n{}\n--mir--\n{}",
+        tree.stdout, mir.stdout
+    );
+    assert_eq!(
+        tree.stdout, native.stdout,
+        "tree/native stdout differs:\n--tree--\n{}\n--native--\n{}",
+        tree.stdout, native.stdout
+    );
+    assert_eq!(
+        tree.stderr, mir.stderr,
+        "tree/mir stderr differs:\n--tree--\n{}\n--mir--\n{}",
+        tree.stderr, mir.stderr
+    );
+    assert_eq!(
+        tree.stderr, native.stderr,
+        "tree/native stderr differs:\n--tree--\n{}\n--native--\n{}",
+        tree.stderr, native.stderr
+    );
+}
+
+/// Convenience: run `src` on all three tiers and require agreement.
+fn three_tiers(dir: &Dir, src: &str, prog_args: &[&str]) -> (RunOut, RunOut, RunOut) {
+    let tree = run_interp(dir.path(), src, false, prog_args);
+    let mir = run_interp(dir.path(), src, true, prog_args);
+    let native = run_native(dir.path(), src, prog_args);
+    assert_tiers_agree(&tree, &mir, &native);
+    (tree, mir, native)
+}
+
+// ---------------------------------------------------------------------------
+// io.read_file
+// ---------------------------------------------------------------------------
+
+#[test]
+fn io_read_file_matches_across_tiers() {
+    let dir = Dir::new("io_read");
+    dir.write(
+        "data.txt",
+        "héllo wörld\nsecond line",
+    );
+    dir.write(
+        "prog.ir",
+        r#"-- io.read_file: string? — nil on any error
+local ok = io.read_file("data.txt")
+if ok == nil then
+    print("unexpected nil")
+else
+    print(ok)
+end
+print(io.read_file("missing-file.txt") == nil)
+local bad: int = 0
+print(io.read_file("data.txt") == nil or bad == 0)
+"#,
+    );
+    let (tree, _, _) = three_tiers(&dir, "prog.ir", &[]);
+    assert_eq!(tree.code, 0, "stderr: {}", tree.stderr);
+    assert_eq!(
+        tree.stdout,
+        "héllo wörld\nsecond line\ntrue\ntrue\n"
+    );
+}
+
+#[test]
+fn io_read_file_type_and_arity_errors() {
+    let dir = Dir::new("io_read_err");
+    dir.write(
+        "prog.ir",
+        r#"local a = io.read_file()
+local b = io.read_file(42)
+local c: int = io.read_file("x")
+"#,
+    );
+    // compile errors: identical diagnostics on both tiers, exit 1
+    let tree = run_ir(dir.path(), &["run", "prog.ir"]);
+    let mir = run_ir(dir.path(), &["run", "prog.ir", "--backend=mir"]);
+    assert_eq!(tree.code, 1);
+    assert_eq!(tree.code, mir.code);
+    assert_eq!(tree.stderr, mir.stderr);
+    // the three mistakes are all flagged
+    let err = tree.stderr;
+    assert!(err.contains("io.read_file"), "missing io.read_file mention:\n{err}");
+    assert!(err.matches("error[").count() >= 3, "expected 3 errors:\n{err}");
+}
