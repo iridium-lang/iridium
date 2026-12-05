@@ -25,6 +25,8 @@ pub enum StdFn {
     StringEnds,
     StringTrim,
     StringSplit,
+    // Stage 0 bootstrap surface
+    StringCodepoints,
     // math
     MathAbs,
     MathFloor,
@@ -80,6 +82,7 @@ impl StdFn {
             ("string", "ends") => StringEnds,
             ("string", "trim") => StringTrim,
             ("string", "split") => StringSplit,
+            ("string", "codepoints") => StringCodepoints,
             ("math", "abs") => MathAbs,
             ("math", "floor") => MathFloor,
             ("math", "ceil") => MathCeil,
@@ -146,7 +149,7 @@ impl StdFn {
         match self {
             StringLen | StringSub | StringUpper | StringLower | StringRep | StringFind
             | StringFormat | StringByte | StringChar | StringStarts | StringEnds | StringTrim
-            | StringSplit => "string",
+            | StringSplit | StringCodepoints => "string",
             MathAbs | MathFloor | MathCeil | MathSqrt | MathMin | MathMax | MathPow
             | MathWrappingAdd | MathWrappingSub | MathWrappingMul | MathCheckedAdd
             | MathCheckedSub | MathCheckedMul | MathSin | MathCos | MathTan | MathRandom
@@ -174,6 +177,7 @@ impl StdFn {
             StringEnds => "ends",
             StringTrim => "trim",
             StringSplit => "split",
+            StringCodepoints => "codepoints",
             MathAbs => "abs",
             MathFloor => "floor",
             MathCeil => "ceil",
@@ -216,7 +220,7 @@ impl StdFn {
     pub fn arity(&self) -> usize {
         use StdFn::*;
         match self {
-            StringLen | StringUpper | StringLower | StringTrim | TableSort | TableReverse => 1,
+            StringLen | StringUpper | StringLower | StringTrim | TableSort | TableReverse | StringCodepoints => 1,
             StringRep | StringFind | StringStarts | StringEnds | StringSplit | TableInsert
             | TableRemove | TableContains => 2,
             StringSub | StringByte | TableConcat => 3,
@@ -277,6 +281,7 @@ impl StdFn {
             StringChar => &[Int],
             StringStarts | StringEnds => &[Str, Str],
             StringSplit => &[Str, Str],
+            StringCodepoints => &[Str],
             MathAbs | MathFloor | MathCeil | MathSqrt => &[Num],
             MathPow | MathWrappingAdd | MathWrappingSub | MathWrappingMul | MathCheckedAdd
             | MathCheckedSub | MathCheckedMul | MathSin | MathCos | MathTan => &[Num, Num],
@@ -308,6 +313,8 @@ impl StdFn {
             | StringTrim => Ty::Str,
             StringStarts | StringEnds => Ty::Bool,
             StringSplit => Ty::Array(Box::new(Ty::Str)),
+            // Unicode code points (one int each), computed once
+            StringCodepoints => Ty::Array(Box::new(Ty::Int)),
             MathAbs | MathFloor | MathCeil | MathSqrt | MathPow | MathMin | MathMax | MathSin
             | MathCos | MathTan => Ty::Float,
             MathWrappingAdd | MathWrappingSub | MathWrappingMul => Ty::Int,
@@ -399,6 +406,7 @@ pub const ALL: &[StdFn] = &[
     StdFn::StringRep, StdFn::StringFind, StdFn::StringFormat, StdFn::StringByte,
     StdFn::StringChar, StdFn::StringStarts, StdFn::StringEnds, StdFn::StringTrim,
     StdFn::StringSplit,
+    StdFn::StringCodepoints,
     StdFn::MathAbs, StdFn::MathFloor, StdFn::MathCeil, StdFn::MathSqrt,
     StdFn::MathMin, StdFn::MathMax, StdFn::MathPow,
     StdFn::MathWrappingAdd, StdFn::MathWrappingSub, StdFn::MathWrappingMul,

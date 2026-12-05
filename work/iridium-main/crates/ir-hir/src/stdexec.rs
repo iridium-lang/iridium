@@ -166,6 +166,13 @@ pub fn call_std<H: StdHost>(h: &H, f: StdFn, argv: &[H::Val]) -> Result<H::Val, 
             let s = want_str(0)?;
             Ok(h.mk_int(s.chars().count() as i64))
         }
+        // Stage 0: the lexer's view of a source file — one int per
+        // Unicode code point, computed once, O(n)
+        StringCodepoints => {
+            let s = want_str(0)?;
+            let items: Vec<H::Val> = s.chars().map(|c| h.mk_int(c as u32 as i64)).collect();
+            Ok(h.mk_array(items))
+        }
         StringSub => {
             let s = want_str(0)?;
             let from = want_int(1)?;

@@ -469,7 +469,9 @@ the EBNF is the reference shape.)
 
 - `print`, `tostring`, `tonumber`, `copy`, `type_of` — core (Phase 1 has
   `print`, `tostring`, `tonumber`).
-- `string`: `len sub upper lower rep find format` (checked slicing).
+- `string`: `len sub upper lower rep find format` (checked slicing);
+  `codepoints(s) -> int[]` (Stage 0) — the Unicode code points of `s`,
+  one int each, computed once (the self-hosted lexer's input view).
 - `table`/`array`: `insert remove sort concat map filter` (checked).
 - `math`: `abs floor ceil sqrt min max pow wrapping_add checked_add sin
   cos tan` …

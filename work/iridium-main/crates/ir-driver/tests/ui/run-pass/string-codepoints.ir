@@ -1,0 +1,13 @@
+-- string.codepoints(s): Unicode code points as int[], computed once
+local cps = string.codepoints("héllo🙂")
+print(#cps)
+for _, cp in ipairs(cps) do
+    print(cp)
+end
+print(#string.codepoints(""))
+local plain = string.codepoints("AZ")
+local total = 0
+for _, cp in ipairs(plain) do
+    total += cp
+end
+print(total)

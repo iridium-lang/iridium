@@ -1,0 +1,19 @@
+error[IR0303]: `string.codepoints` takes 1 argument, but 0 were given
+  --> crates/ir-driver/tests/ui/compile-fail/string-codepoints.ir:2:11
+   |
+ 2 | local a = string.codepoints()
+   |           ^^^^^^^^^^^^^^^^^^
+error[IR0303]: `string.codepoints` expects string for argument 1, found int
+  --> crates/ir-driver/tests/ui/compile-fail/string-codepoints.ir:3:29
+   |
+ 3 | local b = string.codepoints(42)
+   |                             ^ this is a int
+error[IR0305]: `c` is declared as string[] but the value is int[]
+  --> crates/ir-driver/tests/ui/compile-fail/string-codepoints.ir:4:7
+   |
+ 4 | local c: string[] = string.codepoints("x")
+   |       ^ declared type
+   |                     --------------------- this value
+   |
+   = help: change the annotation or the value
+error: could not compile due to 3 previous errors
