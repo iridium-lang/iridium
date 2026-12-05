@@ -52,6 +52,22 @@ pub fn run(
     run_with_budget(analysis, file, MAX_STEPS, on_print)
 }
 
+/// Like [`run`] with the program arguments for `os.args()`
+/// (`ir run FILE.ir -- a b` passes `["a", "b"]`).
+pub fn run_with_args(
+    analysis: &Analysis,
+    file: FileId,
+    args: &[String],
+    mut on_print: impl FnMut(&str),
+) -> Outcome {
+    let mut vm = Vm::new(analysis, file, &mut on_print);
+    vm.args = args.to_vec();
+    match vm.exec_chunk() {
+        Ok(()) => Outcome::Ok,
+        Err(d) => Outcome::Panic(d),
+    }
+}
+
 /// Like [`run`] with a custom statement budget (fuzzing, tests).
 pub fn run_with_budget(
     analysis: &Analysis,
@@ -148,6 +164,8 @@ struct Vm<'a, 'p> {
     steps: Cell<u64>,
     /// Statement budget for this run (see [`run_with_budget`]).
     max_steps: u64,
+    /// Program arguments (`os.args()`): `ir run f.ir -- a b`.
+    args: Vec<String>,
 }
 
 /// Default hard cap on executed statements per run: legal programs
@@ -174,6 +192,7 @@ impl<'a, 'p> Vm<'a, 'p> {
             call_depth: Cell::new(0),
             steps: Cell::new(0),
             max_steps: MAX_STEPS,
+            args: Vec::new(),
         }
     }
 
@@ -1292,6 +1311,16 @@ impl<'a, 'p> Vm<'a, 'p> {
     fn call_std(&self, f: StdFn, argv: Vec<Value>, span: Span) -> Result<Value, Diagnostic> {
         if matches!(f, StdFn::TableMap | StdFn::TableFilter) {
             return self.call_hof(f, argv, span);
+        }
+        // os.args is host state: the arguments the driver passed
+        // after `--` (native binaries read their own argv[1..]).
+        if matches!(f, StdFn::OsArgs) {
+            let items: Vec<Value> = self
+                .args
+                .iter()
+                .map(|a| Value::Str(Rc::new(a.clone())))
+                .collect();
+            return Ok(Value::Array(Rc::new(RefCell::new(items))));
         }
         stdexec::call_std(&TreeHost, f, &argv).map_err(|msg| {
             Diagnostic::error(

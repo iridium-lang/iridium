@@ -294,3 +294,38 @@ print("out2")
     assert_eq!(tree.stdout, "out1\nout2\n");
     assert_eq!(tree.stderr, "err: bad things\nno trailing newline");
 }
+
+// ---------------------------------------------------------------------------
+// os.args
+// ---------------------------------------------------------------------------
+
+#[test]
+fn os_args_across_tiers() {
+    let dir = Dir::new("os_args");
+    dir.write(
+        "prog.ir",
+        r#"-- os.args(): program arguments as string[]
+local args = os.args()
+print(#args)
+for i, v in ipairs(args) do
+    print(tostring(i) .. ": " .. v)
+end
+"#,
+    );
+    // with arguments: `ir run prog.ir -- a "b c" d` and native exe
+    // `prog a "b c" d` must produce identical output
+    let (tree, _, _) = three_tiers(&dir, "prog.ir", &["a", "b c", "d"]);
+    assert_eq!(tree.code, 0, "stderr: {}", tree.stderr);
+    assert_eq!(tree.stdout, "3\n1: a\n2: b c\n3: d\n");
+
+    // without `--`: no arguments at all (empty array)
+    let (tree, _, _) = three_tiers(&dir, "prog.ir", &[]);
+    assert_eq!(tree.code, 0);
+    assert_eq!(tree.stdout, "0\n");
+
+    // arity is checked (os.args takes nothing)
+    dir.write("bad.ir", "local a = os.args(1)\n");
+    let check = run_ir(dir.path(), &["check", "bad.ir"]);
+    assert_eq!(check.code, 1);
+    assert!(check.stderr.contains("os.args"), "stderr:\n{}", check.stderr);
+}

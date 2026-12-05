@@ -203,6 +203,26 @@ pub extern "C" fn irrt_std(
         unsafe { *out = v };
         return;
     }
+    // os.args (Stage 0): the program arguments of the running
+    // executable — argv[1..]; argv[0] (the program name) is excluded,
+    // matching `ir run f.ir -- a b` on the interpreter tiers.
+    if matches!(f, StdFn::OsArgs) {
+        let items: Vec<Val> = std::env::args()
+            .skip(1)
+            .map(|a| RtHost.mk_str(a))
+            .collect();
+        // array_from_vec takes ownership of the fresh (refs=1) string
+        // Vals — no extra clones, so nothing leaks
+        let arr = crate::array_from_vec(items);
+        unsafe {
+            *out = Val {
+                tag: crate::TAG_ARRAY,
+                pad: [0; 7],
+                payload: arr as u64,
+            };
+        }
+        return;
+    }
     match stdexec::call_std(&RtHost, f, &args) {
         Ok(v) => unsafe {
             *out = v;

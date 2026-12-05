@@ -57,6 +57,8 @@ pub enum StdFn {
     IoReadFile,
     IoWriteFile,
     IoStderr,
+    // os (Stage 0 bootstrap surface; host-provided — not in stdexec)
+    OsArgs,
 }
 
 impl StdFn {
@@ -106,13 +108,14 @@ impl StdFn {
             ("io", "read_file") => IoReadFile,
             ("io", "write_file") => IoWriteFile,
             ("io", "stderr") => IoStderr,
+            ("os", "args") => OsArgs,
             _ => return None,
         })
     }
 
     /// The namespaces that carry std functions. A user local with
     /// one of these names shadows the namespace (locals win).
-    pub const NAMESPACES: &'static [&'static str] = &["string", "math", "table", "io"];
+    pub const NAMESPACES: &'static [&'static str] = &["string", "math", "table", "io", "os"];
 
     /// Method-call sugar: `s.upper()` on a string receiver,
     /// `xs.insert(v)` on an array receiver.
@@ -149,6 +152,7 @@ impl StdFn {
             TableInsert | TableRemove | TableSort | TableConcat | TableMap | TableFilter
             | TableContains | TableReverse => "table",
             IoReadFile | IoWriteFile | IoStderr => "io",
+            OsArgs => "os",
         }
     }
 
@@ -197,6 +201,7 @@ impl StdFn {
             IoReadFile => "read_file",
             IoWriteFile => "write_file",
             IoStderr => "stderr",
+            OsArgs => "args",
         }
     }
 
@@ -216,6 +221,7 @@ impl StdFn {
             IoReadFile => 1,
             IoWriteFile => 2,
             IoStderr => 1,
+            OsArgs => 0,
             StringFormat | StringChar => usize::MAX, // 1+ / 2+ variadic
             MathAbs | MathFloor | MathCeil | MathSqrt => 1,
             MathSin | MathCos | MathTan => 1,
@@ -283,6 +289,7 @@ impl StdFn {
             IoReadFile => &[Str],
             IoWriteFile => &[Str, Str],
             IoStderr => &[Str],
+            OsArgs => &[],
         }
     }
 
@@ -314,6 +321,8 @@ impl StdFn {
             // true on success; false on any error (values, not panics)
             IoWriteFile => Ty::Bool,
             IoStderr => Ty::Nil,
+            // program arguments: `ir run f.ir -- a b` / native argv[1..]
+            OsArgs => Ty::Array(Box::new(Ty::Str)),
         }
     }
 
@@ -395,4 +404,5 @@ pub const ALL: &[StdFn] = &[
     StdFn::IoReadFile,
     StdFn::IoWriteFile,
     StdFn::IoStderr,
+    StdFn::OsArgs,
 ];

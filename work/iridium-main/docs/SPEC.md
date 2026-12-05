@@ -481,6 +481,11 @@ the EBNF is the reference shape.)
   appending a newline (the caller owns line breaks). Errors are
   values, not panics: callers branch on nil/false. File handles
   (`open close lines`) are a later phase.
+- `os` (Stage 0 bootstrap surface): `args() -> string[]` — the
+  program's arguments. `ir run FILE.ir -- a b` passes `["a", "b"]`
+  (no `--` means none); a natively built executable sees its own
+  `argv[1..]` (the program name is excluded, matching the `ir run`
+  convention).
 - `fs`, `env`, `time`, `process`, `random`.
 - `test` (for `ir test`), `fmt` (formatting, `%`-free, `{}` slots).
 

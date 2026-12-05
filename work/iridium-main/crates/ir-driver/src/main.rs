@@ -33,11 +33,11 @@ const USAGE: &str = "\
 ir — the Iridium compiler
 
 USAGE:
-    ir run FILE.ir [OPTIONS]        type-check, then run in the checked interpreter
+    ir run FILE.ir [OPTIONS] [-- ARGS]  type-check, then run in the checked interpreter
     ir build FILE.ir [OPTIONS]      compile to a native executable
     ir check FILE.ir [OPTIONS]      type-check only
     ir fmt FILE.ir                  format in place (IRR_FMT_CHECK=1 to check only)
-    ir repl                         interactive REPL
+    ir repl [-- ARGS]               interactive REPL
     ir explain CODE                 long-form explanation of a diagnostic code
     ir --version | version          print the version
     ir --help | -h                  print this summary
@@ -53,6 +53,9 @@ OPTIONS:
     --deny-warnings                 treat warnings as errors
     --release                       (build) optimize; no leak tracking
     -o NAME | --out=NAME            (build) output executable name
+    -- ARGS                         (run/repl) program arguments, returned by
+                                  os.args() (native binaries read their own
+                                  argv[1..] instead)
 
 EXIT CODES:
     0    success (program ran, or no errors found)
@@ -90,6 +93,9 @@ struct Cli {
     release: bool,
     /// `ir build -o NAME`
     output: Option<String>,
+    /// Everything after `--`: program arguments for `os.args()`
+    /// (`ir run FILE.ir -- a b` / `ir repl -- a b`).
+    prog_args: Vec<String>,
 }
 
 /// Execution tier for `ir run` (Phase 4): the Phase 2 tree-walker
@@ -112,10 +118,17 @@ impl Cli {
         let mut deny_warnings = false;
         let mut release = false;
         let mut output = None;
+        let mut prog_args: Vec<String> = Vec::new();
 
         let mut it = args.iter();
         while let Some(a) = it.next() {
             let arg = a.as_str();
+            // `--`: everything after is a program argument (os.args),
+            // never an `ir` option — mirrors cargo test -- args
+            if arg == "--" {
+                prog_args.extend(it.cloned());
+                break;
+            }
             match arg {
                 "run" | "check" | "build" => {
                     let file = it
@@ -180,7 +193,7 @@ impl Cli {
         }
 
         let cmd = cmd.ok_or("no command given")?;
-        Ok(Cli { cmd, emit, backend, show_modes, time, json, color, deny_warnings, release, output })
+        Ok(Cli { cmd, emit, backend, show_modes, time, json, color, deny_warnings, release, output, prog_args })
     }
 
     fn run(self) -> ExitCode {
@@ -367,6 +380,7 @@ impl Cli {
 
         // run on a big-stack thread; the analysis moves into it
         let backend = self.backend;
+        let prog_args = self.prog_args.clone();
         let out = std::thread::Builder::new()
             .stack_size(512 * 1024 * 1024)
             .spawn(move || {
@@ -380,10 +394,10 @@ impl Cli {
                     }
                 };
                 match backend {
-                    Backend::Tree => ir_interp::run(&analysis, file, print),
+                    Backend::Tree => ir_interp::run_with_args(&analysis, file, &prog_args, print),
                     Backend::Mir => {
                         let mir = ir_mir::lower::lower_program(&analysis);
-                        match ir_mir::interp::run(&mir, &analysis, &mut |l: &str| print(l)) {
+                        match ir_mir::interp::run_with_args(&mir, &analysis, &prog_args, &mut |l: &str| print(l)) {
                             ir_mir::interp::Outcome::Ok => ir_interp::Outcome::Ok,
                             ir_mir::interp::Outcome::Panic(d) => ir_interp::Outcome::Panic(d),
                         }
@@ -470,7 +484,7 @@ impl Cli {
     /// `local` declarations persist across lines by accumulating them
     /// into a prelude.
     fn cmd_repl(&self) -> ExitCode {
-        crate::repl::run()
+        crate::repl::run(&self.prog_args)
     }
 
     fn print_modes(&self, an: &ir_hir::Analysis) {

@@ -180,6 +180,8 @@ pub struct MirVm<'a> {
     steps: Cell<u64>,
     max_steps: u64,
     depth: Cell<usize>,
+    /// Program arguments (`os.args()`): `ir run f.ir -- a b`.
+    args: Vec<String>,
 }
 
 impl<'a> MirVm<'a> {
@@ -197,6 +199,7 @@ impl<'a> MirVm<'a> {
             steps: Cell::new(0),
             max_steps: MAX_STEPS,
             depth: Cell::new(0),
+            args: Vec::new(),
         }
     }
 
@@ -1115,6 +1118,18 @@ impl<'a> MirVm<'a> {
     }
 
     fn call_std(&self, f: ir_hir::StdFn, argv: Vec<Value>, span: Span) -> Result<Value, Diagnostic> {
+        // os.args is host state: the arguments the driver passed
+        // after `--` (native binaries read their own argv[1..]).
+        if matches!(f, ir_hir::StdFn::OsArgs) {
+            let items: Vec<Value> = self
+                .args
+                .iter()
+                .map(|a| Value::Str(std::rc::Rc::new(a.clone())))
+                .collect();
+            return Ok(Value::Array(std::rc::Rc::new(std::cell::RefCell::new(
+                items,
+            ))));
+        }
         // table.map/filter are higher-order: call back into Iridium
         // functions (Phase 8) — same element-at-a-time semantics as
         // the tree-walker's call_hof.
@@ -1243,6 +1258,40 @@ pub fn run(
     print: &mut dyn FnMut(&str),
 ) -> Outcome {
     run_with_budget(prog, an, MAX_STEPS, print)
+}
+
+/// Like [`run`] with the program arguments for `os.args()`
+/// (`ir run FILE.ir -- a b` passes `["a", "b"]`).
+pub fn run_with_args(
+    prog: &MirProgram,
+    an: &Analysis,
+    args: &[String],
+    print: &mut dyn FnMut(&str),
+) -> Outcome {
+    // print closure must cross the thread boundary: buffer lines and
+    // forward them after (ordering preserved; the volumes are small)
+    let mut lines: Vec<String> = Vec::new();
+    let outcome = {
+        let lines = std::sync::Mutex::new(&mut lines);
+        let mut sink = move |l: &str| lines.lock().unwrap().push(l.to_string());
+        let args: Vec<String> = args.to_vec();
+        let res = std::thread::scope(|scope| {
+            let handle = std::thread::Builder::new()
+                .stack_size(NATIVE_STACK)
+                .spawn_scoped(scope, move || {
+                    let mut vm = MirVm::new(prog, an, &mut sink);
+                    vm.args = args;
+                    vm.run()
+                })
+                .expect("spawn interpreter thread");
+            handle.join().expect("interpreter thread panicked")
+        });
+        res
+    };
+    for l in lines {
+        print(&l);
+    }
+    outcome
 }
 
 /// Budgeted variant for tests/fuzzing.
