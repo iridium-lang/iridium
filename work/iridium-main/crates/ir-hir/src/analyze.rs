@@ -1820,7 +1820,20 @@ fn check_builtin_call(cx: &mut Cx, b: Builtin, args: &[a::Expr], span: Span, nam
             if args.len() != 1 {
                 arity_err(cx, "tonumber", 1, args.len(), span);
             }
-            Ty::Opt(Box::new(Ty::Float))
+            // Runtime is identity on numbers: int stays int, float
+            // stays float. Strings parse to a float (SPEC §2.4), so
+            // the declared type is true on every path. The return is
+            // refined by the argument type; anything but a known
+            // number type yields float?.
+            let t = args
+                .first()
+                .and_then(|a| cx.expr_ty(a))
+                .unwrap_or(Ty::Unknown);
+            match t {
+                Ty::Int => Ty::Opt(Box::new(Ty::Int)),
+                Ty::Float => Ty::Opt(Box::new(Ty::Float)),
+                _ => Ty::Opt(Box::new(Ty::Float)),
+            }
         }
         Builtin::Copy => {
             if args.len() != 1 {

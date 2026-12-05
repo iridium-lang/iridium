@@ -1378,8 +1378,9 @@ pub extern "C" fn irrt_tostring(v: *const Val, out: *mut Val) {
     }
 }
 
-/// tonumber(x): int→int, float→float, string→parsed (int then float),
-/// else nil — exactly the interpreter's rules.
+/// tonumber(x): int→int, float→float, string→parsed float (nil if it
+/// is not a number), else nil — the declared type (int? / float? /
+/// float?) is true on every path, on every tier.
 #[no_mangle]
 pub extern "C" fn irrt_tonumber(v: *const Val, out: *mut Val) {
     unsafe {
@@ -1389,12 +1390,9 @@ pub extern "C" fn irrt_tonumber(v: *const Val, out: *mut Val) {
         TAG_INT | TAG_FLOAT => v,
         TAG_STR => {
             let t = str_ref(v.str_ptr()).trim();
-            if let Ok(i) = t.parse::<i64>() {
-                Val::int(i)
-            } else if let Ok(f) = t.parse::<f64>() {
-                Val::float(f)
-            } else {
-                Val::nil()
+            match t.parse::<f64>() {
+                Ok(f) => Val::float(f),
+                Err(_) => Val::nil(),
             }
         }
         _ => Val::nil(),

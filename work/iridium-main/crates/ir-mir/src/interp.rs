@@ -1242,13 +1242,12 @@ impl<'a> MirVm<'a> {
                     Value::Int(i) => Value::Int(i),
                     Value::Float(f) => Value::Float(f),
                     Value::Str(s) => {
+                        // strings parse to a float (SPEC §2.4): the
+                        // declared float? is true on every path
                         let t = s.trim();
-                        if let Ok(i) = t.parse::<i64>() {
-                            Value::Int(i)
-                        } else if let Ok(f) = t.parse::<f64>() {
-                            Value::Float(f)
-                        } else {
-                            Value::Nil
+                        match t.parse::<f64>() {
+                            Ok(f) => Value::Float(f),
+                            Err(_) => Value::Nil,
                         }
                     }
                     _ => Value::Nil,

@@ -164,8 +164,12 @@ and functions; generics land in Phase 2.
 There is no implicit numeric subtyping: `int` and `float` do not mix
 (`1 + 1.5` is IR0402 with the fix `1.0 + 1.5`). Explicit conversions:
 `tofloat(n)`, `toint(f)` (truncating; IRW0110 warns if the fractional
-part is non-zero), `tostring(v)`, `tonumber(s)` (returns `int?` or
-`float?`).
+part is non-zero), `tostring(v)`, `tonumber(x)` — identity on numbers
+(`int` stays `int`, `float` stays `float`; the result is `int?` /
+`float?` accordingly), and on strings `tonumber(s) -> float?` parses
+`s` as a **float** (nil if it is not a number). Integer strings parse
+digit-by-digit (e.g. via `string.codepoints`); `tonumber("42")` is
+`42.0`, so the declared type is true on every path.
 
 ### 2.5 Optional (`nil`) discipline
 

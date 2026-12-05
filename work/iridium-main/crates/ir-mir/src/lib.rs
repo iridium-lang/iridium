@@ -719,7 +719,8 @@ mod interp_tests {
         let (l, c) = mir_run(
             "local s = \"héllo\"\nprint(#s)\nprint(s[1])\nprint(\"a\" .. \"b\" .. \"c\")\nprint(tonumber(\"42\"))\n",
         );
-        assert_eq!(l, vec!["5", "h", "abc", "42"]);
+        // tonumber on strings parses to a float (SPEC §2.4)
+        assert_eq!(l, vec!["5", "h", "abc", "42.0"]);
         assert!(c.is_none());
     }
 

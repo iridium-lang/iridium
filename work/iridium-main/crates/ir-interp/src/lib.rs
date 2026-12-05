@@ -1310,13 +1310,12 @@ impl<'a, 'p> Vm<'a, 'p> {
                     Value::Int(i) => Ok(Value::Int(i)),
                     Value::Float(f) => Ok(Value::Float(f)),
                     Value::Str(s) => {
+                        // strings parse to a float (SPEC §2.4): the
+                        // declared float? is true on every path
                         let t = s.trim();
-                        if let Ok(i) = t.parse::<i64>() {
-                            Ok(Value::Int(i))
-                        } else if let Ok(f) = t.parse::<f64>() {
-                            Ok(Value::Float(f))
-                        } else {
-                            Ok(Value::Nil)
+                        match t.parse::<f64>() {
+                            Ok(f) => Ok(Value::Float(f)),
+                            Err(_) => Ok(Value::Nil),
                         }
                     }
                     _ => Ok(Value::Nil),
