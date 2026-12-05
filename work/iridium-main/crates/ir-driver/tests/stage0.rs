@@ -329,3 +329,66 @@ end
     assert_eq!(check.code, 1);
     assert!(check.stderr.contains("os.args"), "stderr:\n{}", check.stderr);
 }
+
+// ---------------------------------------------------------------------------
+// os.exit
+// ---------------------------------------------------------------------------
+
+#[test]
+fn os_exit_across_tiers() {
+    let dir = Dir::new("os_exit");
+    dir.write(
+        "prog.ir",
+        r#"-- os.exit(code): terminate immediately, code passed through
+print("before")
+if #os.args() > 0 then
+    os.exit(7)
+end
+print("after")
+os.exit(3)
+"#,
+    );
+    // no args: falls through to os.exit(3); "after" is printed
+    let (tree, _, _) = three_tiers(&dir, "prog.ir", &[]);
+    assert_eq!(tree.code, 3, "exit code must pass through");
+    assert_eq!(tree.stdout, "before\nafter\n");
+    assert_eq!(tree.stderr, "");
+
+    // one arg: exits 7 mid-program, "after" never runs
+    let (tree, _, _) = three_tiers(&dir, "prog.ir", &["stop"]);
+    assert_eq!(tree.code, 7);
+    assert_eq!(tree.stdout, "before\n");
+    assert_eq!(tree.stderr, "");
+}
+
+#[test]
+fn os_exit_from_inside_a_function_across_tiers() {
+    // os.exit must unwind through calls on every tier (the MIR
+    // interpreter buffers print lines — they must still come out)
+    let dir = Dir::new("os_exit_fn");
+    dir.write(
+        "prog.ir",
+        r#"function die(code: int)
+    print("dying")
+    os.exit(code)
+end
+print("a")
+die(9)
+print("never")
+"#,
+    );
+    let (tree, _, _) = three_tiers(&dir, "prog.ir", &[]);
+    assert_eq!(tree.code, 9);
+    assert_eq!(tree.stdout, "a\ndying\n");
+    assert_eq!(tree.stderr, "");
+}
+
+#[test]
+fn os_exit_signature_is_checked() {
+    let dir = Dir::new("os_exit_err");
+    dir.write("prog.ir", "os.exit()\nos.exit(\"x\")\n");
+    let check = run_ir(dir.path(), &["check", "prog.ir"]);
+    assert_eq!(check.code, 1);
+    assert!(check.stderr.contains("os.exit"), "stderr:\n{}", check.stderr);
+    assert!(check.stderr.matches("error[").count() >= 2);
+}

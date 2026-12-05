@@ -40,6 +40,10 @@ pub enum Outcome {
     Ok,
     /// A runtime panic (IR06xx). Diagnostic already rendered.
     Panic(Diagnostic),
+    /// `os.exit(code)` was called: flush output, then terminate the
+    /// process with `code` (the driver performs the actual exit so
+    /// the interpreter stays testable and buffered prints survive).
+    Exit(i32),
 }
 
 /// Run a checked program (`Analysis` with no errors). `on_print`
@@ -62,10 +66,7 @@ pub fn run_with_args(
 ) -> Outcome {
     let mut vm = Vm::new(analysis, file, &mut on_print);
     vm.args = args.to_vec();
-    match vm.exec_chunk() {
-        Ok(()) => Outcome::Ok,
-        Err(d) => Outcome::Panic(d),
-    }
+    vm.finish(vm.exec_chunk())
 }
 
 /// Like [`run`] with a custom statement budget (fuzzing, tests).
@@ -77,10 +78,7 @@ pub fn run_with_budget(
 ) -> Outcome {
     let mut vm = Vm::new(analysis, file, &mut on_print);
     vm.max_steps = budget;
-    match vm.exec_chunk() {
-        Ok(()) => Outcome::Ok,
-        Err(d) => Outcome::Panic(d),
-    }
+    vm.finish(vm.exec_chunk())
 }
 
 // ---------- values ----------
@@ -166,6 +164,9 @@ struct Vm<'a, 'p> {
     max_steps: u64,
     /// Program arguments (`os.args()`): `ir run f.ir -- a b`.
     args: Vec<String>,
+    /// Set by `os.exit(code)`: the sentinel error unwinds to the
+    /// runner, which turns it into [`Outcome::Exit`].
+    exit_code: Cell<Option<i32>>,
 }
 
 /// Default hard cap on executed statements per run: legal programs
@@ -193,10 +194,23 @@ impl<'a, 'p> Vm<'a, 'p> {
             steps: Cell::new(0),
             max_steps: MAX_STEPS,
             args: Vec::new(),
+            exit_code: Cell::new(None),
         }
     }
 
     // ---- helpers ----
+
+    /// Map the chunk result to an [`Outcome`], honoring a pending
+    /// `os.exit(code)`: the sentinel error it produced is dropped.
+    fn finish(&self, r: Result<(), Diagnostic>) -> Outcome {
+        if let Some(code) = self.exit_code.get() {
+            return Outcome::Exit(code);
+        }
+        match r {
+            Ok(()) => Outcome::Ok,
+            Err(d) => Outcome::Panic(d),
+        }
+    }
 
     fn span_key(sp: Span) -> (usize, usize) {
         (sp.lo, sp.hi)
@@ -1322,6 +1336,27 @@ impl<'a, 'p> Vm<'a, 'p> {
                 .collect();
             return Ok(Value::Array(Rc::new(RefCell::new(items))));
         }
+        // os.exit never returns: record the code and unwind with a
+        // sentinel error; the runner turns it into Outcome::Exit.
+        // The sentinel is never rendered (see `finish`).
+        if matches!(f, StdFn::OsExit) {
+            let code = match argv.first() {
+                Some(Value::Int(i)) => *i as i32,
+                _ => {
+                    return Err(Diagnostic::error(
+                        code::BAD_OPERATION,
+                        "os.exit: the exit code must be an int".to_string(),
+                        span,
+                    ))
+                }
+            };
+            self.exit_code.set(Some(code));
+            return Err(Diagnostic::error(
+                code::BAD_OPERATION,
+                "os.exit".to_string(),
+                Span::dummy(),
+            ));
+        }
         stdexec::call_std(&TreeHost, f, &argv).map_err(|msg| {
             Diagnostic::error(
                 code::BAD_OPERATION,
@@ -1790,6 +1825,8 @@ mod tests {
         let out = run(&an, fid, |line| lines.push(line.to_string()));
         match out {
             Outcome::Ok => (lines, None),
+            // no test source calls os.exit; treat it as completion
+            Outcome::Exit(_) => (lines, None),
             Outcome::Panic(d) => (lines, Some(d)),
         }
     }

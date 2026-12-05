@@ -688,6 +688,8 @@ mod interp_tests {
         let out = interp::run_with_budget(&mir, &an, 200_000, &mut |l| lines.push(l.to_string()));
         let code = match out {
             Outcome::Ok => None,
+            // no test source calls os.exit; treat it as completion
+            Outcome::Exit(_) => None,
             Outcome::Panic(d) => {
                 lines.push(format!("PANIC {} at {:?}", d.code, d.primary.labels[0].span));
                 Some(d.code)

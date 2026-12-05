@@ -97,6 +97,12 @@ pub fn run(args: &[String]) -> super::ExitCode {
                 prelude.push_str(line);
                 prelude.push('\n');
             }
+            ir_interp::Outcome::Exit(code) => {
+                // os.exit in the REPL: stop the process with the code
+                use std::io::Write;
+                let _ = std::io::stdout().flush();
+                return super::ExitCode::from(code as u8);
+            }
             ir_interp::Outcome::Panic(d) => {
                 let r = ir_diag::render(&d, &sm, ir_diag::ColorMode::Never);
                 println!("{r}");

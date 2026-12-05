@@ -400,6 +400,7 @@ impl Cli {
                         match ir_mir::interp::run_with_args(&mir, &analysis, &prog_args, &mut |l: &str| print(l)) {
                             ir_mir::interp::Outcome::Ok => ir_interp::Outcome::Ok,
                             ir_mir::interp::Outcome::Panic(d) => ir_interp::Outcome::Panic(d),
+                            ir_mir::interp::Outcome::Exit(c) => ir_interp::Outcome::Exit(c),
                         }
                     }
                 }
@@ -413,6 +414,14 @@ impl Cli {
                     eprintln!("timing: run {run_t:?}... total {:?}", t0.elapsed());
                 }
                 ExitCode::SUCCESS
+            }
+            ir_interp::Outcome::Exit(code) => {
+                // os.exit(code): the program asked to stop. Flush any
+                // pending output, then pass the code through (the OS
+                // keeps the low 8 bits on Unix).
+                use std::io::Write;
+                let _ = std::io::stdout().flush();
+                ExitCode::from(code as u8)
             }
             ir_interp::Outcome::Panic(d) => {
                 let all = vec![d];

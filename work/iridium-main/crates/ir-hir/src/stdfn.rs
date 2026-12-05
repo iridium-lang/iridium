@@ -59,6 +59,7 @@ pub enum StdFn {
     IoStderr,
     // os (Stage 0 bootstrap surface; host-provided — not in stdexec)
     OsArgs,
+    OsExit,
 }
 
 impl StdFn {
@@ -109,6 +110,7 @@ impl StdFn {
             ("io", "write_file") => IoWriteFile,
             ("io", "stderr") => IoStderr,
             ("os", "args") => OsArgs,
+            ("os", "exit") => OsExit,
             _ => return None,
         })
     }
@@ -152,7 +154,7 @@ impl StdFn {
             TableInsert | TableRemove | TableSort | TableConcat | TableMap | TableFilter
             | TableContains | TableReverse => "table",
             IoReadFile | IoWriteFile | IoStderr => "io",
-            OsArgs => "os",
+            OsArgs | OsExit => "os",
         }
     }
 
@@ -202,6 +204,7 @@ impl StdFn {
             IoWriteFile => "write_file",
             IoStderr => "stderr",
             OsArgs => "args",
+            OsExit => "exit",
         }
     }
 
@@ -222,6 +225,7 @@ impl StdFn {
             IoWriteFile => 2,
             IoStderr => 1,
             OsArgs => 0,
+            OsExit => 1,
             StringFormat | StringChar => usize::MAX, // 1+ / 2+ variadic
             MathAbs | MathFloor | MathCeil | MathSqrt => 1,
             MathSin | MathCos | MathTan => 1,
@@ -290,6 +294,7 @@ impl StdFn {
             IoWriteFile => &[Str, Str],
             IoStderr => &[Str],
             OsArgs => &[],
+            OsExit => &[Int],
         }
     }
 
@@ -323,6 +328,8 @@ impl StdFn {
             IoStderr => Ty::Nil,
             // program arguments: `ir run f.ir -- a b` / native argv[1..]
             OsArgs => Ty::Array(Box::new(Ty::Str)),
+            // never returns (typed nil so callers need no special case)
+            OsExit => Ty::Nil,
         }
     }
 
@@ -405,4 +412,5 @@ pub const ALL: &[StdFn] = &[
     StdFn::IoWriteFile,
     StdFn::IoStderr,
     StdFn::OsArgs,
+    StdFn::OsExit,
 ];

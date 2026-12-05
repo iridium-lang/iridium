@@ -485,7 +485,9 @@ the EBNF is the reference shape.)
   program's arguments. `ir run FILE.ir -- a b` passes `["a", "b"]`
   (no `--` means none); a natively built executable sees its own
   `argv[1..]` (the program name is excluded, matching the `ir run`
-  convention).
+  convention). `exit(code: int)` — never returns; flushes output and
+  terminates the process with `code` (the OS keeps the low 8 bits on
+  Unix). An explicit exit does not run the exit-time leak report.
 - `fs`, `env`, `time`, `process`, `random`.
 - `test` (for `ir test`), `fmt` (formatting, `%`-free, `{}` slots).
 

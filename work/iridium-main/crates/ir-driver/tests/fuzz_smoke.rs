@@ -108,16 +108,20 @@ fn pipeline(src: &str, interpret: bool) {
             ir_mir::interp::run_with_budget(&mir, &an, 4_000, &mut |l: &str| m_lines.push(l.to_string()));
         let t_code = match &t_out {
             ir_interp::Outcome::Ok => None,
-            ir_interp::Outcome::Panic(d) => Some(d.code),
+            // os.exit: neither a panic nor clean — keyed by exit code
+            // so the tiers must agree on it too
+            ir_interp::Outcome::Exit(c) => Some(format!("exit:{c}")),
+            ir_interp::Outcome::Panic(d) => Some(d.code.to_string()),
         };
         let m_code = match &m_out {
             ir_mir::interp::Outcome::Ok => None,
-            ir_mir::interp::Outcome::Panic(d) => Some(d.code),
+            ir_mir::interp::Outcome::Exit(c) => Some(format!("exit:{c}")),
+            ir_mir::interp::Outcome::Panic(d) => Some(d.code.to_string()),
         };
         // budget exhaustion is a legitimate divergence (statement
         // counting differs between tiers); only compare when at least
         // one tier finished or panicked with a real code
-        let budget_hit = t_code == Some("IR0605") || m_code == Some("IR0605");
+        let budget_hit = t_code.as_deref() == Some("IR0605") || m_code.as_deref() == Some("IR0605");
         if !budget_hit {
             assert_eq!(
                 t_lines, m_lines,

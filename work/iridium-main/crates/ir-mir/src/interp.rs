@@ -50,6 +50,9 @@ use std::rc::Rc;
 pub enum Outcome {
     Ok,
     Panic(Diagnostic),
+    /// `os.exit(code)`: the runner flushes buffered prints, then the
+    /// process exits with `code` (the driver performs the exit).
+    Exit(i32),
 }
 
 /// Default budgets. The call depth matches the tree-walker (512) so
@@ -182,6 +185,9 @@ pub struct MirVm<'a> {
     depth: Cell<usize>,
     /// Program arguments (`os.args()`): `ir run f.ir -- a b`.
     args: Vec<String>,
+    /// Set by `os.exit(code)`; the sentinel error it returns is
+    /// dropped by the runner in favor of [`Outcome::Exit`].
+    exit_code: Cell<Option<i32>>,
 }
 
 impl<'a> MirVm<'a> {
@@ -200,6 +206,7 @@ impl<'a> MirVm<'a> {
             max_steps: MAX_STEPS,
             depth: Cell::new(0),
             args: Vec::new(),
+            exit_code: Cell::new(None),
         }
     }
 
@@ -210,6 +217,15 @@ impl<'a> MirVm<'a> {
 
     fn with_budget_inner(self, budget: u64) -> Self {
         self.with_budget(budget)
+    }
+
+    /// Map a run result to an [`Outcome`], honoring a pending
+    /// `os.exit(code)` (its sentinel error is dropped).
+    fn finish(&self, r: Outcome) -> Outcome {
+        if let Some(code) = self.exit_code.get() {
+            return Outcome::Exit(code);
+        }
+        r
     }
 
     /// Run the top-level chunk.
@@ -1118,6 +1134,29 @@ impl<'a> MirVm<'a> {
     }
 
     fn call_std(&self, f: ir_hir::StdFn, argv: Vec<Value>, span: Span) -> Result<Value, Diagnostic> {
+        // os.exit never returns: record the code and unwind with a
+        // sentinel error; the runner turns it into Outcome::Exit and
+        // the driver flushes + exits. Without this, buffered print
+        // lines would be lost (process::exit inside the VM would skip
+        // the line forwarding).
+        if matches!(f, ir_hir::StdFn::OsExit) {
+            let code = match argv.first() {
+                Some(Value::Int(i)) => *i as i32,
+                _ => {
+                    return Err(Diagnostic::error(
+                        ir_diag::code::BAD_OPERATION,
+                        "os.exit: the exit code must be an int".to_string(),
+                        span,
+                    ))
+                }
+            };
+            self.exit_code.set(Some(code));
+            return Err(Diagnostic::error(
+                ir_diag::code::BAD_OPERATION,
+                "os.exit".to_string(),
+                Span::dummy(),
+            ));
+        }
         // os.args is host state: the arguments the driver passed
         // after `--` (native binaries read their own argv[1..]).
         if matches!(f, ir_hir::StdFn::OsArgs) {
@@ -1281,7 +1320,7 @@ pub fn run_with_args(
                 .spawn_scoped(scope, move || {
                     let mut vm = MirVm::new(prog, an, &mut sink);
                     vm.args = args;
-                    vm.run()
+                    vm.finish(vm.run())
                 })
                 .expect("spawn interpreter thread");
             handle.join().expect("interpreter thread panicked")
@@ -1313,7 +1352,7 @@ pub fn run_with_budget(
                 .spawn_scoped(scope, move || {
                     let vm = MirVm::new(prog, an, &mut sink);
                     let vm = vm.with_budget_inner(budget);
-                    vm.run()
+                    vm.finish(vm.run())
                 })
                 .expect("spawn interpreter thread");
             handle.join().expect("interpreter thread panicked")

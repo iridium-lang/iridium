@@ -456,7 +456,7 @@ pub fn call_std<H: StdHost>(h: &H, f: StdFn, argv: &[H::Val]) -> Result<H::Val, 
         // os.* is host state (process arguments, exit), not a pure
         // stdexec function — each tier special-cases them before
         // dispatching here. Reaching this arm is a wiring bug.
-        OsArgs => Err("internal: os.args is host-provided".to_string()),
+        OsArgs | OsExit => Err("internal: os functions are host-provided".to_string()),
     }
 }
 

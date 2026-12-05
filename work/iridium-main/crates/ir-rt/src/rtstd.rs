@@ -223,6 +223,24 @@ pub extern "C" fn irrt_std(
         }
         return;
     }
+    // os.exit (Stage 0): never returns. Flush stdout (print output),
+    // then terminate immediately. Leak tracking does NOT run — an
+    // explicit exit is not a leak (documented SPEC §13 os).
+    if matches!(f, StdFn::OsExit) {
+        let code = match args.first() {
+            Some(v) if v.tag == crate::TAG_INT => v.as_int() as i32,
+            _ => {
+                crate::rt_std_panic(
+                    &f.full_name(),
+                    "the exit code must be an int",
+                    site,
+                );
+            }
+        };
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        std::process::exit(code);
+    }
     match stdexec::call_std(&RtHost, f, &args) {
         Ok(v) => unsafe {
             *out = v;
