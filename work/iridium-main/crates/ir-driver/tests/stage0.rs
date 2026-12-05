@@ -392,3 +392,70 @@ fn os_exit_signature_is_checked() {
     assert!(check.stderr.contains("os.exit"), "stderr:\n{}", check.stderr);
     assert!(check.stderr.matches("error[").count() >= 2);
 }
+
+// ---------------------------------------------------------------------------
+// --max-steps / --max-depth
+// ---------------------------------------------------------------------------
+
+#[test]
+fn max_steps_is_configurable_on_both_interpreters() {
+    let dir = Dir::new("max_steps");
+    dir.write("prog.ir", "while true do end\n");
+    for backend in ["--backend=tree", "--backend=mir"] {
+        let out = run_ir(
+            dir.path(),
+            &["run", "prog.ir", backend, "--max-steps", "500"],
+        );
+        assert_eq!(out.code, 101, "{backend}: budget must be a runtime panic");
+        assert!(
+            out.stderr.contains("500 steps"),
+            "{backend}: message must show the configured budget:\n{}",
+            out.stderr
+        );
+        // a small legal program runs fine within the same budget
+        dir.write("ok.ir", "print(1 + 1)\n");
+        let ok = run_ir(dir.path(), &["run", "ok.ir", backend, "--max-steps", "500"]);
+        assert_eq!(ok.code, 0, "{backend}: {}", ok.stderr);
+        assert_eq!(ok.stdout, "2\n");
+    }
+}
+
+#[test]
+fn max_depth_is_configurable_on_both_interpreters() {
+    let dir = Dir::new("max_depth");
+    dir.write(
+        "prog.ir",
+        "function rec(n)\n    return rec(n + 1)\nend\nprint(rec(1))\n",
+    );
+    for backend in ["--backend=tree", "--backend=mir"] {
+        let out = run_ir(
+            dir.path(),
+            &["run", "prog.ir", backend, "--max-depth", "64"],
+        );
+        assert_eq!(out.code, 101, "{backend}: depth must be a runtime panic");
+        assert!(
+            out.stderr.contains("more than 64 times"),
+            "{backend}: message must show the configured depth:\n{}",
+            out.stderr
+        );
+    }
+}
+
+#[test]
+fn budget_flags_are_validated() {
+    let dir = Dir::new("budget_flags");
+    dir.write("prog.ir", "print(1)\n");
+    for bad in [
+        "--max-steps=0",
+        "--max-steps=abc",
+        "--max-depth=0",
+        "--max-depth=100001",
+    ] {
+        let out = run_ir(dir.path(), &["run", "prog.ir", bad]);
+        assert_eq!(out.code, 2, "{bad} must be a CLI error, got {}", out.code);
+        assert!(out.stderr.contains("error:"), "{bad}:\n{}", out.stderr);
+    }
+    // depth up to the cap is accepted
+    let out = run_ir(dir.path(), &["run", "prog.ir", "--max-depth=100000"]);
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+}

@@ -71,6 +71,9 @@ ir --help | -h                 print this summary
 |---|---|---|
 | `--backend=tree\|mir` | `run` | execution tier (default `tree`) |
 | `--emit=tokens\|ast\|mir` | `run` | dump the requested representation instead of running |
+| `-- ARGS` | `run`, `repl` | program arguments, returned by `os.args()` (native binaries read their own `argv[1..]`) |
+| `--max-steps N` | `run` | interpreter statement budget (default 5000000; interpreters only) |
+| `--max-depth N` | `run` | interpreter call-depth budget (default 512, at most 100000; interpreters only) |
 | `--show-modes` | `check` | print inferred parameter modes |
 | `--time` | `run`, `build` | print per-stage timings to stderr |
 | `--error-format=json` | all | one JSON diagnostic per line |

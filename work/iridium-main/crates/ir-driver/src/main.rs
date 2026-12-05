@@ -56,6 +56,12 @@ OPTIONS:
     -- ARGS                         (run/repl) program arguments, returned by
                                   os.args() (native binaries read their own
                                   argv[1..] instead)
+    --max-steps N                  (run) interpreter step budget
+                                  (default 5000000; interpreters only —
+                                  native code has no step counter)
+    --max-depth N                  (run) interpreter call-depth budget
+                                  (default 512, max 100000; interpreters
+                                  only)
 
 EXIT CODES:
     0    success (program ran, or no errors found)
@@ -96,6 +102,10 @@ struct Cli {
     /// Everything after `--`: program arguments for `os.args()`
     /// (`ir run FILE.ir -- a b` / `ir repl -- a b`).
     prog_args: Vec<String>,
+    /// `--max-steps N`: interpreter statement budget.
+    max_steps: Option<u64>,
+    /// `--max-depth N`: interpreter call-depth budget.
+    max_depth: Option<usize>,
 }
 
 /// Execution tier for `ir run` (Phase 4): the Phase 2 tree-walker
@@ -119,6 +129,8 @@ impl Cli {
         let mut release = false;
         let mut output = None;
         let mut prog_args: Vec<String> = Vec::new();
+        let mut max_steps = None;
+        let mut max_depth = None;
 
         let mut it = args.iter();
         while let Some(a) = it.next() {
@@ -165,6 +177,20 @@ impl Cli {
                 "--error-format=json" => json = true,
                 "--deny-warnings" => deny_warnings = true,
                 "--release" => release = true,
+                "--max-steps" => {
+                    let v = it
+                        .next()
+                        .ok_or_else(|| "--max-steps needs a number".to_string())?
+                        .clone();
+                    max_steps = Some(v.parse::<u64>().map_err(|_| format!("--max-steps needs a number, got `{v}`"))?);
+                }
+                "--max-depth" => {
+                    let v = it
+                        .next()
+                        .ok_or_else(|| "--max-depth needs a number".to_string())?
+                        .clone();
+                    max_depth = Some(v.parse::<usize>().map_err(|_| format!("--max-depth needs a number, got `{v}`"))?);
+                }
                 _ if arg.starts_with("--out=") => {
                     output = Some(arg["--out=".len()..].to_string());
                 }
@@ -177,6 +203,14 @@ impl Cli {
                 }
                 _ if arg.starts_with("--emit=") => {
                     emit = Some(arg["--emit=".len()..].to_string());
+                }
+                _ if arg.starts_with("--max-steps=") => {
+                    let v = &arg["--max-steps=".len()..];
+                    max_steps = Some(v.parse::<u64>().map_err(|_| format!("--max-steps needs a number, got `{v}`"))?);
+                }
+                _ if arg.starts_with("--max-depth=") => {
+                    let v = &arg["--max-depth=".len()..];
+                    max_depth = Some(v.parse::<usize>().map_err(|_| format!("--max-depth needs a number, got `{v}`"))?);
                 }
                 "--backend=mir" => backend = Backend::Mir,
                 "--backend=tree" => backend = Backend::Tree,
@@ -193,7 +227,23 @@ impl Cli {
         }
 
         let cmd = cmd.ok_or("no command given")?;
-        Ok(Cli { cmd, emit, backend, show_modes, time, json, color, deny_warnings, release, output, prog_args })
+        let cli = Cli { cmd, emit, backend, show_modes, time, json, color, deny_warnings, release, output, prog_args, max_steps, max_depth };
+        // validate budgets: >= 1, and depth is capped because the
+        // interpreters recurse natively on fixed-size thread stacks
+        if let Some(n) = cli.max_steps {
+            if n == 0 {
+                return Err("--max-steps must be at least 1".to_string());
+            }
+        }
+        if let Some(n) = cli.max_depth {
+            if n == 0 {
+                return Err("--max-depth must be at least 1".to_string());
+            }
+            if n > 100_000 {
+                return Err("--max-depth must be at most 100000 (the interpreters recurse on fixed-size stacks)".to_string());
+            }
+        }
+        Ok(cli)
     }
 
     fn run(self) -> ExitCode {
@@ -381,6 +431,8 @@ impl Cli {
         // run on a big-stack thread; the analysis moves into it
         let backend = self.backend;
         let prog_args = self.prog_args.clone();
+        let max_steps = self.max_steps.unwrap_or(ir_interp::MAX_STEPS);
+        let max_depth = self.max_depth.unwrap_or(ir_interp::MAX_CALL_DEPTH);
         let out = std::thread::Builder::new()
             .stack_size(512 * 1024 * 1024)
             .spawn(move || {
@@ -394,10 +446,10 @@ impl Cli {
                     }
                 };
                 match backend {
-                    Backend::Tree => ir_interp::run_with_args(&analysis, file, &prog_args, print),
+                    Backend::Tree => ir_interp::run_full(&analysis, file, &prog_args, max_steps, max_depth, print),
                     Backend::Mir => {
                         let mir = ir_mir::lower::lower_program(&analysis);
-                        match ir_mir::interp::run_with_args(&mir, &analysis, &prog_args, &mut |l: &str| print(l)) {
+                        match ir_mir::interp::run_full(&mir, &analysis, &prog_args, max_steps, max_depth, &mut |l: &str| print(l)) {
                             ir_mir::interp::Outcome::Ok => ir_interp::Outcome::Ok,
                             ir_mir::interp::Outcome::Panic(d) => ir_interp::Outcome::Panic(d),
                             ir_mir::interp::Outcome::Exit(c) => ir_interp::Outcome::Exit(c),

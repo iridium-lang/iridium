@@ -183,6 +183,8 @@ pub struct MirVm<'a> {
     steps: Cell<u64>,
     max_steps: u64,
     depth: Cell<usize>,
+    /// Call-depth budget; default MAX_CALL_DEPTH (see `run_full`).
+    max_depth: usize,
     /// Program arguments (`os.args()`): `ir run f.ir -- a b`.
     args: Vec<String>,
     /// Set by `os.exit(code)`; the sentinel error it returns is
@@ -205,6 +207,7 @@ impl<'a> MirVm<'a> {
             steps: Cell::new(0),
             max_steps: MAX_STEPS,
             depth: Cell::new(0),
+            max_depth: MAX_CALL_DEPTH,
             args: Vec::new(),
             exit_code: Cell::new(None),
         }
@@ -326,7 +329,7 @@ impl<'a> MirVm<'a> {
     fn recursion_panic(&self, name: &str, span: Span) -> Diagnostic {
         Diagnostic::error(
             code::RECURSION_TOO_DEEP,
-            format!("`{name}` called itself more than {MAX_CALL_DEPTH} times without returning"),
+            format!("`{name}` called itself more than {} times without returning", self.max_depth),
             span,
         )
         .help("look for a missing base case in the recursion")
@@ -336,7 +339,10 @@ impl<'a> MirVm<'a> {
     fn budget_panic(&self, span: Span) -> Diagnostic {
         Diagnostic::error(
             code::RECURSION_TOO_DEEP,
-            format!("this program ran too long without finishing ({MAX_STEPS} steps)"),
+            format!(
+                "this program ran too long without finishing ({} steps)",
+                self.max_steps
+            ),
             span,
         )
         .help("check for a loop that never exits")
@@ -818,7 +824,7 @@ impl<'a> MirVm<'a> {
         if fid == usize::MAX || fid >= self.prog.funcs.len() {
             return Err(self.not_a_function(call_span));
         }
-        if self.depth.get() >= MAX_CALL_DEPTH {
+        if self.depth.get() >= self.max_depth {
             let name = if fid < self.prog.funcs.len() {
                 self.prog.funcs[fid].name.clone()
             } else {
@@ -1307,6 +1313,19 @@ pub fn run_with_args(
     args: &[String],
     print: &mut dyn FnMut(&str),
 ) -> Outcome {
+    run_full(prog, an, args, MAX_STEPS, MAX_CALL_DEPTH, print)
+}
+
+/// Fully configured run: program arguments plus the resource budgets
+/// (`ir run --max-steps N --max-depth N --backend=mir`).
+pub fn run_full(
+    prog: &MirProgram,
+    an: &Analysis,
+    args: &[String],
+    max_steps: u64,
+    max_depth: usize,
+    print: &mut dyn FnMut(&str),
+) -> Outcome {
     // print closure must cross the thread boundary: buffer lines and
     // forward them after (ordering preserved; the volumes are small)
     let mut lines: Vec<String> = Vec::new();
@@ -1320,6 +1339,8 @@ pub fn run_with_args(
                 .spawn_scoped(scope, move || {
                     let mut vm = MirVm::new(prog, an, &mut sink);
                     vm.args = args;
+                    vm.max_steps = max_steps;
+                    vm.max_depth = max_depth;
                     vm.finish(vm.run())
                 })
                 .expect("spawn interpreter thread");

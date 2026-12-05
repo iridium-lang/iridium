@@ -62,10 +62,25 @@ pub fn run_with_args(
     analysis: &Analysis,
     file: FileId,
     args: &[String],
+    on_print: impl FnMut(&str),
+) -> Outcome {
+    run_full(analysis, file, args, MAX_STEPS, MAX_CALL_DEPTH, on_print)
+}
+
+/// Fully configured run: program arguments plus the resource
+/// budgets (`ir run --max-steps N --max-depth N`).
+pub fn run_full(
+    analysis: &Analysis,
+    file: FileId,
+    args: &[String],
+    max_steps: u64,
+    max_depth: usize,
     mut on_print: impl FnMut(&str),
 ) -> Outcome {
     let mut vm = Vm::new(analysis, file, &mut on_print);
     vm.args = args.to_vec();
+    vm.max_steps = max_steps;
+    vm.max_depth = max_depth;
     vm.finish(vm.exec_chunk())
 }
 
@@ -162,6 +177,8 @@ struct Vm<'a, 'p> {
     steps: Cell<u64>,
     /// Statement budget for this run (see [`run_with_budget`]).
     max_steps: u64,
+    /// Call-depth budget (see [`run_full`]); default MAX_CALL_DEPTH.
+    max_depth: usize,
     /// Program arguments (`os.args()`): `ir run f.ir -- a b`.
     args: Vec<String>,
     /// Set by `os.exit(code)`: the sentinel error unwinds to the
@@ -193,12 +210,31 @@ impl<'a, 'p> Vm<'a, 'p> {
             call_depth: Cell::new(0),
             steps: Cell::new(0),
             max_steps: MAX_STEPS,
+            max_depth: MAX_CALL_DEPTH,
             args: Vec::new(),
             exit_code: Cell::new(None),
         }
     }
 
     // ---- helpers ----
+
+    /// Count one step against the budget; loops also tick per
+    /// iteration so an empty body cannot spin forever uncounted.
+    fn tick(&self, span: ir_span::Span) -> Result<(), Diagnostic> {
+        self.steps.set(self.steps.get() + 1);
+        if self.steps.get() > self.max_steps {
+            return Err(Diagnostic::error(
+                code::RECURSION_TOO_DEEP,
+                format!(
+                    "this program ran too long without finishing ({} steps)",
+                    self.max_steps
+                ),
+                span,
+            )
+            .help("check for a loop that never exits"));
+        }
+        Ok(())
+    }
 
     /// Map the chunk result to an [`Outcome`], honoring a pending
     /// `os.exit(code)`: the sentinel error it produced is dropped.
@@ -505,15 +541,7 @@ impl<'a, 'p> Vm<'a, 'p> {
     }
 
     fn exec_stmt(&self, stmt: &a::Stmt, frame: &Frame) -> Result<Flow, Diagnostic> {
-        self.steps.set(self.steps.get() + 1);
-        if self.steps.get() > self.max_steps {
-            return Err(Diagnostic::error(
-                code::RECURSION_TOO_DEEP,
-                "this program ran too long without finishing (5 million steps)".to_string(),
-                stmt.span(),
-            )
-            .help("check for a loop that never exits"));
-        }
+        self.tick(stmt.span())?;
         use a::Stmt as S;
         match stmt {
             S::Local { names, init, .. } => {
@@ -577,6 +605,9 @@ impl<'a, 'p> Vm<'a, 'p> {
             }
             S::While { cond, body, .. } => {
                 while self.eval(cond, frame)?.truthy() {
+                    // per-iteration tick: an empty body would otherwise
+                    // spin forever without ever counting a step
+                    self.tick(stmt.span())?;
                     match self.exec_block(body, frame)? {
                         Flow::Break => break,
                         Flow::Return(v) => return Ok(Flow::Return(v)),
@@ -587,6 +618,7 @@ impl<'a, 'p> Vm<'a, 'p> {
             }
             S::Repeat { body, cond, .. } => {
                 loop {
+                    self.tick(stmt.span())?;
                     match self.exec_block(body, frame)? {
                         Flow::Break => break,
                         Flow::Return(v) => return Ok(Flow::Return(v)),
@@ -621,6 +653,7 @@ impl<'a, 'p> Vm<'a, 'p> {
                             if let Some(res) = self.res(var.span).cloned() {
                                 self.write_var(&res, frame, Value::Int(i))?;
                             }
+                            self.tick(stmt.span())?;
                             match self.exec_block(body, frame)? {
                                 Flow::Break => break,
                                 Flow::Return(v) => return Ok(Flow::Return(v)),
@@ -653,6 +686,7 @@ impl<'a, 'p> Vm<'a, 'p> {
                                 );
                                 return Err(d);
                             }
+                            self.tick(stmt.span())?;
                             if let Some(res) = self.res(var.span).cloned() {
                                 self.write_var(&res, frame, Value::Float(f))?;
                             }
@@ -1183,11 +1217,11 @@ impl<'a, 'p> Vm<'a, 'p> {
             );
             return Err(d);
         }
-        if self.call_depth.get() >= MAX_CALL_DEPTH {
+        if self.call_depth.get() >= self.max_depth {
             let name = self.an.program.funcs[fid].name.clone();
             let d = Diagnostic::error(
                 code::RECURSION_TOO_DEEP,
-                format!("`{name}` called itself more than {MAX_CALL_DEPTH} times without returning"),
+                format!("`{name}` called itself more than {} times without returning", self.max_depth),
                 span,
             )
             .help("look for a missing base case in the recursion")
