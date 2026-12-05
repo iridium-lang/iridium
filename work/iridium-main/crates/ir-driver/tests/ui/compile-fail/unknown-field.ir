@@ -1,0 +1,2 @@
+local a = { owner = "Ada", balance = 0 }
+print(a.balnce)

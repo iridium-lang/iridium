@@ -1,0 +1,8 @@
+-- target diagnostic: IR0602_divide_by_zero [phase 1]
+error[IR0602]: attempt to divide by zero
+  --> main.ir:4:15
+   |
+ 4 | local avg = total / count
+   |               ----- ^^^^ `count` is 0 at run time
+   |
+   = help: check first: `if count ~= 0 then local avg = total / count end`

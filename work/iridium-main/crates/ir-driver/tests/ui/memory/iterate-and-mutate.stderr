@@ -1,0 +1,8 @@
+error[IR0502]: `xs` is changed while the loop is still reading it (an element of `xs`)
+  --> crates/ir-driver/tests/ui/memory/iterate-and-mutate.ir:3:5
+   |
+ 2 | for k, v in ipairs(xs) do
+   |                    - the loop reads `xs` from here
+ 3 |     xs[1] = 99
+   |     ^^^^ changed here, inside the loop
+error: could not compile due to 1 previous error

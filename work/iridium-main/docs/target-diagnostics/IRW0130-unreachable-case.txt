@@ -1,0 +1,8 @@
+-- target diagnostic: IRW0130_unreachable_case [phase 2]
+warning[IRW0130]: this case can never match: `Circle` was already handled above
+   --> main.ir:6:8
+    |
+  4 | case Circle then return 1.0
+    | ------------- first match wins
+  6 | case Circle then return 2.0
+    |        ^^^^^^ dead case

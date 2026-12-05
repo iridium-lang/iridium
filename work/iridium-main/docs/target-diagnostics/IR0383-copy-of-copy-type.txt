@@ -1,0 +1,8 @@
+-- target diagnostic: IR0383_copy_of_copy_type [phase 1]
+error[IR0383]: `copy(n)` is not needed: ints are always copied
+  --> main.ir:2:15
+   |
+ 2 | local m = copy(n)
+   |               ^ `n` is an int; assignment already copies it
+   |
+   = help: write `local m = n`

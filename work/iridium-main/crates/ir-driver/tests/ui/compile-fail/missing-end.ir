@@ -1,0 +1,3 @@
+if x then
+    print(x)
+local y = 2

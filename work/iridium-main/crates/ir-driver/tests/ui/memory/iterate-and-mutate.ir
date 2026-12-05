@@ -1,0 +1,5 @@
+local xs = { 1, 2, 3 }
+for k, v in ipairs(xs) do
+    xs[1] = 99
+end
+print(xs[1])

@@ -1,0 +1,13 @@
+-- Runtime panics are rustc-style diagnostics with exit code 101.
+-- (Commented out so this example runs clean; uncomment to see them.)
+--
+-- local max = 9223372036854775807
+-- print(max + 1)                       -- IR0601 arithmetic overflow
+--
+-- local xs = { 10, 20, 30 }
+-- xs[7] = 1                            -- IR0603 out of range (write)
+--
+-- local c = 0
+-- print(10 / c)                        -- IR0602 divide by zero
+
+print("run ir run examples/panics.ir to see the panic examples")

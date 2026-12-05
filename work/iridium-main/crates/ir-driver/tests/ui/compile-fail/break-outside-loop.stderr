@@ -1,0 +1,8 @@
+error[IR0008]: `break` is not inside a loop
+  --> crates/ir-driver/tests/ui/compile-fail/break-outside-loop.ir:3:9
+   |
+ 3 |         break
+   |         ^^^^ nothing to break out of here
+   |
+   = help: move it inside a `for` or `while` block, or use `return` to leave the function
+error: could not compile due to 1 previous error

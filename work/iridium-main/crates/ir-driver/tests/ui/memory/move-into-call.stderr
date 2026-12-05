@@ -1,0 +1,18 @@
+error[IR0382]: `xs` was moved and can no longer be used
+  --> crates/ir-driver/tests/ui/memory/move-into-call.ir:6:6
+   |
+ 6 | keep(xs)
+   |      ^ `xs` is used here after the move
+   |      - moved here (tables are not copied automatically)
+   |
+   = help: if you need both, copy it: `local b = copy(xs)`
+error[IR0382]: `xs` was moved and can no longer be used
+  --> crates/ir-driver/tests/ui/memory/move-into-call.ir:7:7
+   |
+ 6 | keep(xs)
+   |      - moved here (tables are not copied automatically)
+ 7 | print(xs[1])
+   |       ^ `xs` is used here after the move
+   |
+   = help: if you need both, copy it: `local b = copy(xs)`
+error: could not compile due to 2 previous errors

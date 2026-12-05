@@ -1,0 +1,11 @@
+error[IR0382]: `rows` was moved and can no longer be used
+  --> crates/ir-driver/tests/ui/memory/drop-during-iteration.ir:5:8
+   |
+ 3 |     drop(rows)
+   |     --------- moved here (tables are not copied automatically)
+    ...
+ 5 | print(#rows)
+   |        ^^^ `rows` is used here after the move
+   |
+   = help: if you need both, copy it: `local b = copy(rows)`
+error: could not compile due to 1 previous error

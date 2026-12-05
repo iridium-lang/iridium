@@ -1,0 +1,11 @@
+-- target diagnostic: IR0430_missing_case [phase 2]
+error[IR0430]: this match is missing the case `Rect`
+  --> main.ir:8:5
+   |
+ 3 |  match s with
+ 4 |  case Circle then return area_c
+   |  ------------- `Circle` handled here
+ 8 |  end
+   |  ^^ `Rect` is never handled
+   |
+   = help: add `case Rect then ...` or a final `else` branch

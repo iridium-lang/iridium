@@ -1,0 +1,10 @@
+-- target diagnostic: IR0421_index_const_out_of_range [phase 1]
+error[IR0421]: index 5 is out of range for this array of 3 elements
+  --> main.ir:3:5
+   |
+ 2 | local xs = { 10, 20, 30 }
+   |             ------------- 3 elements (valid: 1..3)
+ 3 | xs[5] = 1
+   |    ^ provably out of range
+   |
+   = help: use an index in 1..3, or grow the array first: `xs[#xs + 1] = 1`

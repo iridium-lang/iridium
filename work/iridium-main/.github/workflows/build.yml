@@ -1,0 +1,340 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          # windows-latest ships an MSVC toolchain by default, but the
+          # `ir build` link step uses the MinGW `cc` from PATH (C:\mingw64).
+          # Build `ir` for the gnu target so the embedded runtime
+          # matches the linker (see crates/ir-codegen/build.rs).
+          targets: ${{ matrix.os == 'windows-latest' && 'x86_64-pc-windows-gnu' || '' }}
+      - uses: msys2/setup-msys2@v2
+        if: matrix.os == 'windows-latest'
+        with:
+          # a guaranteed, modern MinGW-w64 gcc on PATH for `ir build`
+          msystem: MingW64
+          install: mingw-w64-x86_64-gcc
+          path-type: inherit
+          cache: true
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "test-${{ matrix.os }}"
+      - name: Build
+        run: cargo build --workspace --locked ${{ matrix.os == 'windows-latest' && '--target x86_64-pc-windows-gnu' || '' }}
+      - name: Test
+        run: cargo test --workspace --locked ${{ matrix.os == 'windows-latest' && '--target x86_64-pc-windows-gnu' || '' }}
+
+  version:
+    name: create tag
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    outputs:
+      should_release: ${{ steps.bump.outputs.should_release }}
+      version: ${{ steps.bump.outputs.version }}
+      tag: ${{ steps.bump.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Compute and push tag
+        id: bump
+        shell: bash
+        run: |
+          MSG=$(git log -1 --pretty=%B)
+          if echo "$MSG" | grep -qiF '[skip release]'; then
+            echo "Skipping tag and release ([skip release] found in commit message)."
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          LATEST_TAG=$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n1)
+          if [ -z "$LATEST_TAG" ]; then
+            NEXT_VER="1.0.0"
+          else
+            VER="${LATEST_TAG#v}"
+            IFS='.' read -r MAJOR MINOR PATCH <<< "$VER"
+            if [ "$MAJOR" -lt 1 ]; then
+              NEXT_VER="1.0.0"
+            elif echo "$MSG" | grep -qiE '(^|[[:space:]])(new|feat|added):'; then
+              MINOR=$((MINOR + 1))
+              NEXT_VER="${MAJOR}.${MINOR}.0"
+            else
+              PATCH=$((PATCH + 1))
+              NEXT_VER="${MAJOR}.${MINOR}.${PATCH}"
+            fi
+          fi
+
+          NEXT_TAG="v${NEXT_VER}"
+          echo "Creating and pushing tag ${NEXT_TAG}"
+          git tag "$NEXT_TAG"
+          git push origin "$NEXT_TAG"
+
+          echo "should_release=true" >> "$GITHUB_OUTPUT"
+          echo "version=${NEXT_VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=${NEXT_TAG}" >> "$GITHUB_OUTPUT"
+
+  release:
+    name: release (${{ matrix.os }})
+    needs: [test, version]
+    if: >-
+      always() &&
+      needs.test.result == 'success' &&
+      (startsWith(github.ref, 'refs/tags/v') ||
+       (needs.version.result == 'success' && needs.version.outputs.should_release == 'true'))
+    permissions:
+      contents: write
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            binary: ir
+            archive: iridium-linux-x86_64
+            suffix: ''
+          - os: windows-latest
+            binary: ir.exe
+            archive: iridium-windows-x86_64
+            suffix: '.exe'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.os == 'windows-latest' && 'x86_64-pc-windows-gnu' || '' }}
+      - uses: msys2/setup-msys2@v2
+        if: matrix.os == 'windows-latest'
+        with:
+          msystem: MingW64
+          install: mingw-w64-x86_64-gcc
+          path-type: inherit
+          cache: true
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "release-${{ matrix.os }}"
+      - name: Build release binary
+        run: cargo build --release --locked -p ir-driver ${{ matrix.os == 'windows-latest' && '--target x86_64-pc-windows-gnu' || '' }}
+      - name: Package
+        shell: bash
+        run: |
+          mkdir -p pkg
+          BIN_DIR=target/release
+          if [ -d "target/x86_64-pc-windows-gnu/release" ]; then
+            BIN_DIR=target/x86_64-pc-windows-gnu/release
+          fi
+          cp "$BIN_DIR/${{ matrix.binary }}" pkg/
+          cp -r examples pkg/examples
+          cp -r editors pkg/editors
+          cp README.md LICENSE pkg/ 2>/dev/null || true
+          cd pkg && 7z a ../${{ matrix.archive }}.zip . || zip -r ../${{ matrix.archive }}.zip .
+      - name: Build Windows .exe setup
+        if: matrix.os == 'windows-latest'
+        shell: bash
+        run: |
+          export IRIDIUM_PKGVER="${{ needs.version.outputs.version || '' }}"
+          if [ -z "$IRIDIUM_PKGVER" ]; then
+            IRIDIUM_PKGVER="${GITHUB_REF_NAME#v}"
+          fi
+          python packaging/windows/build-setup.py --out dist --skip-build
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.archive }}
+          path: |
+            ${{ matrix.archive }}.zip
+            dist/*.exe
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.version.outputs.tag || github.ref_name }}
+          files: |
+            ${{ matrix.archive }}.zip
+            dist/*.exe
+          overwrite_files: true
+
+  release-arch:
+    name: release (arch linux)
+    needs: [test, version]
+    if: >-
+      always() &&
+      needs.test.result == 'success' &&
+      (startsWith(github.ref, 'refs/tags/v') ||
+       (needs.version.result == 'success' && needs.version.outputs.should_release == 'true'))
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "release-ubuntu-latest"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-zstandard
+          restore-keys: |
+            ${{ runner.os }}-pip-
+      - name: Install packaging dependencies
+        run: |
+          python3 -m venv "$RUNNER_TEMP/pkgvenv"
+          "$RUNNER_TEMP/pkgvenv/bin/pip" install zstandard
+      - name: Build Zed grammar (lua.wasm)
+        run: sh scripts/build-zed-grammar.sh
+      - name: Build and test Arch package
+        run: |
+          export PATH="$RUNNER_TEMP/pkgvenv/bin:$PATH"
+          PKGVER="${{ needs.version.outputs.version || '' }}"
+          if [ -z "$PKGVER" ]; then
+            PKGVER="${GITHUB_REF_NAME#v}"
+          fi
+          IRIDIUM_PKGVER="$PKGVER" python packaging/arch/build-package.py --out dist --skip-tests
+          bash packaging/arch/test-package.sh dist/*.pkg.tar.zst
+      - name: Generate pacman repository database
+        run: |
+          export PATH="$RUNNER_TEMP/pkgvenv/bin:$PATH"
+          python3 - <<'PYEOF'
+          import hashlib, io, shutil, tarfile, zstandard
+          from pathlib import Path
+
+          repo_dir = Path("arch-repo/x86_64")
+          repo_dir.mkdir(parents=True, exist_ok=True)
+          pkgs = sorted(Path("dist").glob("*.pkg.tar.zst"))
+          assert pkgs, "no .pkg.tar.zst found in dist/"
+
+          db_buf = io.BytesIO()
+          files_buf = io.BytesIO()
+          with tarfile.open(fileobj=db_buf, mode="w:gz") as db_tf, \
+               tarfile.open(fileobj=files_buf, mode="w:gz") as files_tf:
+              for pkg in pkgs:
+                  shutil.copy2(pkg, repo_dir / pkg.name)
+                  raw = pkg.read_bytes()
+                  md5 = hashlib.md5(raw).hexdigest()
+                  sha256 = hashlib.sha256(raw).hexdigest()
+                  blob = zstandard.ZstdDecompressor().stream_reader(io.BytesIO(raw)).read()
+
+                  meta = {}
+                  optdepends = []
+                  pkg_files = []
+                  with tarfile.open(fileobj=io.BytesIO(blob), mode="r:") as tf:
+                      pkginfo = tf.extractfile(".PKGINFO").read().decode()
+                      for line in pkginfo.splitlines():
+                          if " = " not in line:
+                              continue
+                          k, v = line.split(" = ", 1)
+                          if k == "optdepend":
+                              optdepends.append(v)
+                          else:
+                              meta[k] = v
+                      for m in tf.getmembers():
+                          if m.name in (".PKGINFO", ".INSTALL", ".MTREE"):
+                              continue
+                          pkg_files.append(m.name.rstrip("/") + ("/" if m.isdir() else ""))
+
+                  entry = f"{meta['pkgname']}-{meta['pkgver']}"
+                  desc_lines = [
+                      f"%FILENAME%\n{pkg.name}",
+                      f"%NAME%\n{meta['pkgname']}",
+                      f"%BASE%\n{meta.get('pkgbase', meta['pkgname'])}",
+                      f"%VERSION%\n{meta['pkgver']}",
+                      f"%DESC%\n{meta['pkgdesc']}",
+                      f"%CSIZE%\n{len(raw)}",
+                      f"%ISIZE%\n{meta['size']}",
+                      f"%MD5SUM%\n{md5}",
+                      f"%SHA256SUM%\n{sha256}",
+                      f"%URL%\n{meta['url']}",
+                      f"%LICENSE%\n{meta['license']}",
+                      f"%ARCH%\n{meta['arch']}",
+                      f"%BUILDDATE%\n{meta['builddate']}",
+                      f"%PACKAGER%\n{meta['packager']}",
+                  ]
+                  if optdepends:
+                      desc_lines.append("%OPTDEPENDS%\n" + "\n".join(optdepends))
+                  desc_bytes = ("\n\n".join(desc_lines) + "\n\n").encode()
+
+                  files_bytes = ("%FILES%\n" + "\n".join(sorted(pkg_files)) + "\n\n").encode()
+
+                  for tf in (db_tf, files_tf):
+                      ti = tarfile.TarInfo(f"{entry}/desc")
+                      ti.size = len(desc_bytes)
+                      tf.addfile(ti, io.BytesIO(desc_bytes))
+                  ti_f = tarfile.TarInfo(f"{entry}/files")
+                  ti_f.size = len(files_bytes)
+                  files_tf.addfile(ti_f, io.BytesIO(files_bytes))
+
+          (repo_dir / "iridium.db.tar.gz").write_bytes(db_buf.getvalue())
+          (repo_dir / "iridium.db").write_bytes(db_buf.getvalue())
+          (repo_dir / "iridium.files.tar.gz").write_bytes(files_buf.getvalue())
+          (repo_dir / "iridium.files").write_bytes(files_buf.getvalue())
+          PYEOF
+
+      - name: Generate pacman repo index.html
+        run: |
+          cat > arch-repo/index.html <<'EOF'
+          <!doctype html>
+          <html>
+          <head><meta charset="utf-8"><title>Iridium pacman repository</title></head>
+          <body style="font-family:system-ui,sans-serif;max-width:720px;margin:2rem auto;padding:0 1rem">
+            <h1>Iridium pacman repository</h1>
+            <p>Add this to <code>/etc/pacman.conf</code> (at the end):</p>
+            <pre style="background:#f4f4f5;padding:1rem;border-radius:6px">[iridium]
+          SigLevel = Optional TrustAll
+          Server = https://iridium-lang.github.io/arch/x86_64</pre>
+            <p>Then install, and update with the rest of the system:</p>
+            <pre style="background:#f4f4f5;padding:1rem;border-radius:6px">sudo pacman -Sy iridium
+          sudo pacman -Syu</pre>
+            <p><a href="https://iridium-lang.github.io">Iridium website</a> &middot;
+               <a href="https://github.com/corecommit/iridium">Source on GitHub</a></p>
+          </body>
+          </html>
+          EOF
+
+      # Publishes the packages + pacman db to the iridium-lang.github.io site
+      # repo under /arch (so the website's own files at the root are untouched).
+      # Needs a repo secret PAGES_DEPLOY_TOKEN: a fine-grained PAT (or classic
+      # PAT with `repo` scope) with "Contents: read & write" on
+      # iridium-lang/iridium-lang.github.io. The default GITHUB_TOKEN cannot
+      # push to another repository.
+      - name: Upload Arch packages to iridium-lang.github.io
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          personal_token: ${{ secrets.PAGES_DEPLOY_TOKEN }}
+          external_repository: iridium-lang/iridium-lang.github.io
+          publish_branch: main
+          publish_dir: ./arch-repo
+          destination_dir: arch
+          keep_files: true
+          user_name: github-actions[bot]
+          user_email: 41898282+github-actions[bot]@users.noreply.github.com
+          commit_message: "arch: iridium ${{ needs.version.outputs.version || github.ref_name }}"
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: iridium-arch-x86_64
+          path: dist/*.pkg.tar.zst
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.version.outputs.tag || github.ref_name }}
+          files: dist/*.pkg.tar.zst
+          overwrite_files: true

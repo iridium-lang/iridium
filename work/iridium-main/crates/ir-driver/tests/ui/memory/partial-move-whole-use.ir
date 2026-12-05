@@ -1,0 +1,7 @@
+local r = { owner = "Ada", balance = 0 }
+local o = r.owner
+consume(r)
+
+function consume(x)
+    print(x.balance)
+end

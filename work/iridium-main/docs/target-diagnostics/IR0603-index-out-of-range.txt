@@ -1,0 +1,13 @@
+-- target diagnostic: IR0603_index_out_of_range [phase 1]
+error[IR0603]: index 7 is out of range (the array has 3 elements, valid 1..3)
+  --> main.ir:5:5
+   |
+ 5 | print(xs[i])
+   |       ^^ accessed here
+   |
+   = help: check the range first: `if i >= 1 and i <= #xs then ... end`
+note: the array was created here:
+  --> main.ir:2:14
+   |
+ 2 | local xs = { 10, 20, 30 }
+   |              ^^^^^^^^^^^ 3 elements

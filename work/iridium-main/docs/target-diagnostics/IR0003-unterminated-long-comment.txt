@@ -1,0 +1,8 @@
+-- target diagnostic: IR0003_unterminated_long_comment [phase 1]
+error[IR0003]: this long comment is never closed
+  --> main.ir:5:1
+   |
+ 5 | --[[ todo: fix the loop below
+   | ^^^^^^ the comment opens with `--[[` here
+   |
+   = help: close it with `]]` on the same level: `--[==[ ... ]==]` needs `]==]`

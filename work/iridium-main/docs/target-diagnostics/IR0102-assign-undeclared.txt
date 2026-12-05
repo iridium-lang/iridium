@@ -1,0 +1,8 @@
+-- target diagnostic: IR0102_assign_undeclared [phase 1]
+error[IR0102]: `total` is used before it is declared
+  --> main.ir:2:1
+   |
+ 2 | total = 0
+   | ^^^^^ nothing named `total` exists yet
+   |
+   = help: declare it first: `local total = 0`

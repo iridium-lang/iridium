@@ -1,0 +1,21 @@
+[package]
+name = "ir-driver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "the ir CLI"
+
+[[bin]]
+name = "ir"
+path = "src/main.rs"
+
+[dependencies]
+ir-span = { path = "../ir-span" }
+ir-diag = { path = "../ir-diag" }
+ir-lexer = { path = "../ir-lexer" }
+ir-parser = { path = "../ir-parser" }
+ir-hir = { path = "../ir-hir" }
+ir-codegen = { path = "../ir-codegen" }
+ir-mir = { path = "../ir-mir" }
+ir-interp = { path = "../ir-interp" }

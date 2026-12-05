@@ -1,0 +1,15 @@
+-- target diagnostic: IR0601_overflow [phase 1]
+error[IR0601]: arithmetic overflow: 9223372036854775807 + 1 does not fit in an int
+  --> main.ir:3:14
+   |
+ 3 | print(max_int + 1)
+   |              ^ ^^ overflows here
+   |
+   = help: use `math.wrapping_add(max_int, 1)` if wrapping is what you want
+   |
+note: run with overflow checks off in Iridium.toml to wrap silently (not recommended)
+note: interpreter backtrace:
+  --> main.ir:3:5
+   | print(max_int + 1)
+  --> main.ir:1:1
+   | overflow_demo()

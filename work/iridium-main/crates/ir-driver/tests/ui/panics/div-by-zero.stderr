@@ -1,0 +1,8 @@
+error[IR0602]: attempt to divide by zero
+  --> crates/ir-driver/tests/ui/panics/div-by-zero.ir:2:7
+   |
+ 2 | print(10 / c)
+   |       ^^^^^
+   |
+   = help: check the divisor first: `if count ~= 0 then ... end`
+error: could not compile due to 1 previous error

@@ -1,0 +1,10 @@
+error[IR0383]: `copy` is not needed: ints are always copied
+  --> crates/ir-driver/tests/ui/compile-fail/copy-of-int.ir:2:16
+   |
+ 2 | local m = copy(n)
+   |                ^ this is a int
+   |           --- `copy` here
+   |
+   = help: assignment already copies it; write the value directly
+   = help: remove the `copy(...)`
+error: could not compile due to 1 previous error

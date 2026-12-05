@@ -1,0 +1,24 @@
+[package]
+name = "ir-codegen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Iridium native backend: MIR -> Cranelift -> object file (Phase 5)"
+
+[dependencies]
+ir-mir = { path = "../ir-mir" }
+ir-hir = { path = "../ir-hir" }
+ir-parser = { path = "../ir-parser" }
+ir-span = { path = "../ir-span" }
+ir-diag = { path = "../ir-diag" }
+cranelift = { version = "0.122", features = ["native"] }
+cranelift-module = "0.122"
+cranelift-object = "0.122"
+target-lexicon = "0.13"
+
+[build-dependencies]
+# (none: build.rs shells out to cargo for the runtime staticlib)
+
+# The runtime static library is rebuilt into OUT_DIR by build.rs so the
+# `ir` binary can embed it (IRR_RT_STATICLIB env at compile time).

@@ -1,0 +1,8 @@
+-- target diagnostic: IR0006_malformed_number [phase 1]
+error[IR0006]: `12.` is not a valid number
+  --> main.ir:2:15
+   |
+ 2 | local x = 12. + 1
+   |             ^^ a dot must be followed by digits
+   |
+   = help: write `12.0` (a float) or `12` (an int)

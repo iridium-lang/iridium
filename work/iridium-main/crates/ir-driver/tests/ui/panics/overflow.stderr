@@ -1,0 +1,8 @@
+error[IR0601]: arithmetic overflow: 9223372036854775807 + 1 does not fit in an int (checked arithmetic)
+  --> crates/ir-driver/tests/ui/panics/overflow.ir:2:7
+   |
+ 2 | print(max + 1)
+   |       ^^^^^^
+   |
+   = help: use `math.wrapping_add(...)`-style functions if wrapping is intended (Phase 6)
+error: could not compile due to 1 previous error

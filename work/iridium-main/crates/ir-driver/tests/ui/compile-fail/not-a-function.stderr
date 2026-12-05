@@ -1,0 +1,6 @@
+error[IR0304]: `total` is a int, not a function
+  --> crates/ir-driver/tests/ui/compile-fail/not-a-function.ir:2:1
+   |
+ 2 | total(1)
+   | ^^^^^^^
+error: could not compile due to 1 previous error

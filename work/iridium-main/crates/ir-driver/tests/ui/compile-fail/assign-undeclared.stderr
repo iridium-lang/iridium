@@ -1,0 +1,8 @@
+error[IR0101]: `total` is not defined
+  --> crates/ir-driver/tests/ui/compile-fail/assign-undeclared.ir:2:7
+   |
+ 2 | print(total)
+   |       ^^^^ not defined before this line
+   |
+   = help: define it first with `local`
+error: could not compile due to 1 previous error

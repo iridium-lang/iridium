@@ -1,0 +1,466 @@
+//! Stdlib execution semantics, shared by the MIR interpreter and the
+//! native runtime (`ir-rt`) so both tiers produce identical output.
+//! The tree-walker (`ir-interp`) mirrors the same semantics with its
+//! own `Value` type (kept in sync by the differential suite).
+//!
+//! All string handling is UTF-8 by **code point**, 1-based, checked —
+//! identical to the indexing rules in SPEC §6/§7.
+
+use crate::stdfn::StdFn;
+
+/// What a std function needs from its host.
+pub trait StdHost {
+    type Val: Clone;
+
+    fn as_int(&self, v: &Self::Val) -> Option<i64>;
+    fn as_float(&self, v: &Self::Val) -> Option<f64>;
+    /// Strings by value (hosts store them ref-counted/owned).
+    fn as_str(&self, v: &Self::Val) -> Option<String>;
+    fn as_array(&self, v: &Self::Val) -> Option<Vec<Self::Val>>;
+    fn array_len(&self, v: &Self::Val) -> Option<i64>;
+    /// Push one element onto the array carried by `v` (mutates in
+    /// place — the argument is a variable).
+    fn array_push(&self, v: &Self::Val, elem: Self::Val) -> Result<(), String>;
+    /// Remove and return the element at 1-based `i`.
+    fn array_remove(&self, v: &Self::Val, i: i64) -> Result<Self::Val, String>;
+    /// Sort in place (ascending; ints/floats/strings; mixed → error).
+    fn array_sort(&self, v: &Self::Val) -> Result<(), String>;
+    /// Reverse in place.
+    fn array_reverse(&self, v: &Self::Val) -> Result<(), String>;
+
+    fn mk_int(&self, i: i64) -> Self::Val;
+    fn mk_float(&self, f: f64) -> Self::Val;
+    fn mk_str(&self, s: String) -> Self::Val;
+    fn mk_bool(&self, b: bool) -> Self::Val;
+    fn mk_nil(&self) -> Self::Val;
+    /// `Opt(int)`: `None` renders as nil.
+    fn mk_opt_int(&self, o: Option<i64>) -> Self::Val;
+    fn mk_array(&self, items: Vec<Self::Val>) -> Self::Val;
+    /// Display form (same as `print`/`tostring`).
+    fn show(&self, v: &Self::Val) -> String;
+    /// Deep structural equality (for `table.contains`).
+    fn val_eq(&self, a: &Self::Val, b: &Self::Val) -> bool;
+}
+
+/// Float rendering identical to `print`/`tostring`
+/// (`50.0` keeps the `.0`, others use the shortest round-trip).
+pub fn fmt_float(f: f64) -> String {
+    if f.fract() == 0.0 && f.is_finite() {
+        format!("{f:.1}")
+    } else {
+        format!("{f}")
+    }
+}
+
+/// `{}`-slot formatting (SPEC §13 `string.format`): every `{}` is
+/// replaced by the next argument's display form; `{{`/`}}` escape.
+pub fn format_slots(fmt: &str, args: &[String]) -> Result<String, String> {
+    let mut out = String::new();
+    let mut chars = fmt.chars().peekable();
+    let mut next = 0usize;
+    while let Some(c) = chars.next() {
+        match c {
+            '{' => {
+                if chars.peek() == Some(&'{') {
+                    chars.next();
+                    out.push('{');
+                } else if chars.peek() == Some(&'}') {
+                    chars.next();
+                    if next >= args.len() {
+                        return Err(format!(
+                            "not enough values for the format string: slot {} of {}",
+                            next + 1,
+                            args.len()
+                        ));
+                    }
+                    out.push_str(&args[next]);
+                    next += 1;
+                } else {
+                    return Err("format string expects `{}` or `{{`".to_string());
+                }
+            }
+            '}' => {
+                if chars.peek() == Some(&'}') {
+                    chars.next();
+                    out.push('}');
+                } else {
+                    return Err("a single `}` in a format string must be written `}}`".to_string());
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    Ok(out)
+}
+
+/// Checked 1-based inclusive slice over code points (string.sub
+/// semantics: clamping like Lua's, never a panic).
+fn cps_sub(s: &[char], from: i64, to: Option<i64>) -> String {
+    let n = s.len() as i64;
+    let from = from.clamp(1, n + 1);
+    let to = to.unwrap_or(n).clamp(from - 1, n);
+    if from > to {
+        return String::new();
+    }
+    s[(from - 1) as usize..to as usize].iter().collect()
+}
+
+/// Total-order comparison for `table.sort`: ints/floats numerically,
+/// strings lexicographically; mixed types are an error.
+fn sort_cmp<H: StdHost>(h: &H, a: &H::Val, b: &H::Val) -> Result<std::cmp::Ordering, String> {
+    use std::cmp::Ordering;
+    let fa = h.as_float(a);
+    let fb = h.as_float(b);
+    if let (Some(x), Some(y)) = (fa, fb) {
+        return Ok(x.partial_cmp(&y).unwrap_or(Ordering::Equal));
+    }
+    let sa = h.as_str(a);
+    let sb = h.as_str(b);
+    if let (Some(x), Some(y)) = (sa, sb) {
+        return Ok(x.cmp(&y));
+    }
+    let na = h.as_int(a);
+    let nb = h.as_int(b);
+    if let (Some(x), Some(y)) = (na, nb) {
+        return Ok(x.cmp(&y));
+    }
+    Err("table.sort can only order numbers or strings of one kind".to_string())
+}
+
+/// Host-callable comparison used by `table.sort` implementations.
+pub fn std_cmp_vals<H: StdHost>(h: &H, a: &H::Val, b: &H::Val) -> Result<std::cmp::Ordering, String> {
+    sort_cmp(h, a, b)
+}
+
+/// Call a std function. `argv` includes the receiver for method-form
+/// calls. Errors are runtime panics (IR0604) with plain text.
+pub fn call_std<H: StdHost>(h: &H, f: StdFn, argv: &[H::Val]) -> Result<H::Val, String> {
+    use StdFn::*;
+    let arg = |i: usize| argv.get(i);
+    let want_str = |i: usize| -> Result<String, String> {
+        let v = arg(i).ok_or_else(|| format!("missing argument {}", i + 1))?;
+        h.as_str(v).ok_or_else(|| format!("argument {} must be a string", i + 1))
+    };
+    let want_int = |i: usize| -> Result<i64, String> {
+        let v = arg(i).ok_or_else(|| format!("missing argument {}", i + 1))?;
+        h.as_int(v).ok_or_else(|| format!("argument {} must be an int", i + 1))
+    };
+    let want_num = |i: usize| -> Result<f64, String> {
+        let v = arg(i).ok_or_else(|| format!("missing argument {}", i + 1))?;
+        h.as_float(v)
+            .or_else(|| h.as_int(v).map(|i| i as f64))
+            .ok_or_else(|| format!("argument {} must be a number", i + 1))
+    };
+    let want_arr = |i: usize| -> Result<&H::Val, String> {
+        let v = arg(i).ok_or_else(|| format!("missing argument {}", i + 1))?;
+        if h.array_len(v).is_some() {
+            Ok(v)
+        } else {
+            Err(format!("argument {} must be an array", i + 1))
+        }
+    };
+
+    match f {
+        // ---------- string ----------
+        StringLen => {
+            let s = want_str(0)?;
+            Ok(h.mk_int(s.chars().count() as i64))
+        }
+        StringSub => {
+            let s = want_str(0)?;
+            let from = want_int(1)?;
+            let to = match arg(2) {
+                Some(v) => {
+                    if h.as_int(v).is_some() {
+                        h.as_int(v)
+                    } else if h.as_str(v).as_deref() == Some("") {
+                        None // trailing "" means "to the end" (Lua habit)
+                    } else {
+                        return Err("argument 3 must be an int or empty".to_string());
+                    }
+                }
+                None => None,
+            };
+            let cs: Vec<char> = s.chars().collect();
+            Ok(h.mk_str(cps_sub(&cs, from, to)))
+        }
+        StringUpper => {
+            let s = want_str(0)?;
+            Ok(h.mk_str(s.to_uppercase()))
+        }
+        StringLower => {
+            let s = want_str(0)?;
+            Ok(h.mk_str(s.to_lowercase()))
+        }
+        StringRep => {
+            let s = want_str(0)?;
+            let n = want_int(1)?;
+            if n < 0 {
+                return Err("string.rep count cannot be negative".to_string());
+            }
+            if s.len() as i64 * n > 1_000_000 {
+                return Err("string.rep result too large".to_string());
+            }
+            Ok(h.mk_str(s.repeat(n as usize)))
+        }
+        StringFind => {
+            let s = want_str(0)?;
+            let pat = want_str(1)?;
+            if pat.is_empty() {
+                return Ok(h.mk_int(1));
+            }
+            // code-point index of the first match
+            let hay: Vec<char> = s.chars().collect();
+            let needle: Vec<char> = pat.chars().collect();
+            if needle.len() > hay.len() {
+                return Ok(h.mk_int(0));
+            }
+            for i in 0..=(hay.len() - needle.len()) {
+                if hay[i..i + needle.len()] == needle[..] {
+                    return Ok(h.mk_int(i as i64 + 1));
+                }
+            }
+            Ok(h.mk_int(0))
+        }
+        StringFormat => {
+            let fmt = want_str(0)?;
+            let args: Vec<String> = argv.iter().skip(1).map(|v| h.show(v)).collect();
+            Ok(h.mk_str(format_slots(&fmt, &args)?))
+        }
+        StringByte => {
+            let s = want_str(0)?;
+            let i = want_int(1)?;
+            let cs: Vec<char> = s.chars().collect();
+            let n = cs.len() as i64;
+            if i < 1 || i > n {
+                return Err(format!(
+                    "index {i} is out of range (this string has {n} character(s))"
+                ));
+            }
+            let cp = cs[(i - 1) as usize] as u32;
+            if cp > 0x10FFFF || (0xD800..=0xDFFF).contains(&cp) {
+                return Err("not a valid code point".to_string());
+            }
+            Ok(h.mk_int(cp as i64))
+        }
+        StringChar => {
+            let mut out = String::new();
+            for i in 0..argv.len() {
+                let cp = want_int(i)?;
+                if !(0..=0x10FFFF).contains(&cp) || (0xD800..=0xDFFF).contains(&cp) {
+                    return Err(format!("string.char: {cp} is not a valid code point"));
+                }
+                out.push(char::from_u32(cp as u32).ok_or("not a valid code point")?);
+            }
+            Ok(h.mk_str(out))
+        }
+        StringStarts => {
+            let s = want_str(0)?;
+            let p = want_str(1)?;
+            Ok(h.mk_bool(s.starts_with(&p)))
+        }
+        StringEnds => {
+            let s = want_str(0)?;
+            let p = want_str(1)?;
+            Ok(h.mk_bool(s.ends_with(&p)))
+        }
+        StringTrim => {
+            let s = want_str(0)?;
+            Ok(h.mk_str(s.trim().to_string()))
+        }
+        StringSplit => {
+            let s = want_str(0)?;
+            let sep = want_str(1)?;
+            let parts: Vec<H::Val> = if sep.is_empty() {
+                // split into code points
+                s.chars().map(|c| h.mk_str(c.to_string())).collect()
+            } else {
+                s.split(sep.as_str())
+                    .map(|p| h.mk_str(p.to_string()))
+                    .collect()
+            };
+            Ok(h.mk_array(parts))
+        }
+
+        // ---------- math ----------
+        MathAbs => {
+            let x = want_num(0)?;
+            Ok(h.mk_float(x.abs()))
+        }
+        MathFloor => {
+            let x = want_num(0)?;
+            Ok(h.mk_float(x.floor()))
+        }
+        MathCeil => {
+            let x = want_num(0)?;
+            Ok(h.mk_float(x.ceil()))
+        }
+        MathSqrt => {
+            let x = want_num(0)?;
+            if x < 0.0 {
+                return Err("math.sqrt of a negative number".to_string());
+            }
+            Ok(h.mk_float(x.sqrt()))
+        }
+        MathMin => {
+            let mut m = want_num(0)?;
+            for i in 1..argv.len() {
+                let x = want_num(i)?;
+                if x < m {
+                    m = x;
+                }
+            }
+            Ok(h.mk_float(m))
+        }
+        MathMax => {
+            let mut m = want_num(0)?;
+            for i in 1..argv.len() {
+                let x = want_num(i)?;
+                if x > m {
+                    m = x;
+                }
+            }
+            Ok(h.mk_float(m))
+        }
+        MathPow => {
+            let b = want_num(0)?;
+            let e = want_num(1)?;
+            Ok(h.mk_float(b.powf(e)))
+        }
+        MathWrappingAdd => {
+            let a = want_int(0)?;
+            let b = want_int(1)?;
+            Ok(h.mk_int(a.wrapping_add(b)))
+        }
+        MathWrappingSub => {
+            let a = want_int(0)?;
+            let b = want_int(1)?;
+            Ok(h.mk_int(a.wrapping_sub(b)))
+        }
+        MathWrappingMul => {
+            let a = want_int(0)?;
+            let b = want_int(1)?;
+            Ok(h.mk_int(a.wrapping_mul(b)))
+        }
+        MathCheckedAdd => {
+            let a = want_int(0)?;
+            let b = want_int(1)?;
+            Ok(h.mk_opt_int(a.checked_add(b)))
+        }
+        MathCheckedSub => {
+            let a = want_int(0)?;
+            let b = want_int(1)?;
+            Ok(h.mk_opt_int(a.checked_sub(b)))
+        }
+        MathCheckedMul => {
+            let a = want_int(0)?;
+            let b = want_int(1)?;
+            Ok(h.mk_opt_int(a.checked_mul(b)))
+        }
+        MathSin => Ok(h.mk_float(want_num(0)?.sin())),
+        MathCos => Ok(h.mk_float(want_num(0)?.cos())),
+        MathTan => Ok(h.mk_float(want_num(0)?.tan())),
+        MathRandom => {
+            // math.random(n) → uniform int in 1..=n;
+            // math.random(a, b) → uniform int in a..=b
+            let (lo, hi) = if argv.len() >= 2 {
+                (want_int(0)?, want_int(1)?)
+            } else {
+                (1, want_int(0)?)
+            };
+            if lo > hi {
+                return Err(format!("math.random: empty range {lo}..{hi}"));
+            }
+            let span = (hi - lo + 1) as u64;
+            let r = crate::stdexec::next_random(span);
+            Ok(h.mk_int(lo + r as i64))
+        }
+        MathRandomSeed => {
+            let s = want_int(0)?;
+            crate::stdexec::seed_random(s);
+            Ok(h.mk_nil())
+        }
+
+        // ---------- table ----------
+        TableInsert => {
+            let xs = want_arr(0)?;
+            let v = arg(1).cloned().ok_or("missing value to insert")?;
+            h.array_push(xs, v)?;
+            Ok(h.mk_nil())
+        }
+        TableRemove => {
+            let xs = want_arr(0)?;
+            let i = want_int(1)?;
+            h.array_remove(xs, i)
+        }
+        TableSort => {
+            let xs = want_arr(0)?;
+            h.array_sort(xs)?;
+            Ok(h.mk_nil())
+        }
+        TableReverse => {
+            let xs = want_arr(0)?;
+            h.array_reverse(xs)?;
+            Ok(h.mk_nil())
+        }
+        TableConcat => {
+            let xs = want_arr(0)?;
+            let sep = arg(1)
+                .and_then(|v| h.as_str(v))
+                .unwrap_or_default();
+            let from = arg(2).and_then(|v| h.as_int(v)).unwrap_or(1);
+            let items = h.as_array(xs).unwrap_or_default();
+            let n = items.len() as i64;
+            let from = from.clamp(1, n + 1);
+            let parts: Vec<String> = items[(from - 1) as usize..]
+                .iter()
+                .map(|v| h.show(v))
+                .collect();
+            Ok(h.mk_str(parts.join(&sep)))
+        }
+        TableContains => {
+            let xs = want_arr(0)?;
+            let v = arg(1).cloned().ok_or("missing value to look for")?;
+            let items = h.as_array(xs).unwrap_or_default();
+            Ok(h.mk_bool(items.iter().any(|x| h.val_eq(x, &v))))
+        }
+        // map/filter are higher-order: hosts provide them (they need
+        // to call back into Iridium functions)
+        TableMap | TableFilter => Err("internal: map/filter are host-provided".to_string()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic PRNG (xorshift64*) — identical output on every tier,
+// every platform. `math.random_seed(n)` reseeds; the default seed is
+// fixed so programs are reproducible by default.
+// ---------------------------------------------------------------------------
+use std::cell::Cell;
+
+thread_local! {
+    static RNG_STATE: Cell<u64> = const { Cell::new(0x9E3779B97F4A7C15) };
+}
+
+/// Reseed the deterministic PRNG.
+pub fn seed_random(seed: i64) {
+    let s = seed as u64 ^ 0x2545F4914F6CDD1D;
+    RNG_STATE.with(|c| c.set(if s == 0 { 0x9E3779B97F4A7C15 } else { s }));
+}
+
+/// Next uniform value in `0..span` (span > 0).
+pub fn next_random(span: u64) -> u64 {
+    let r = RNG_STATE.with(|c| {
+        let mut x = c.get();
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        c.set(x);
+        x.wrapping_mul(0x2545F4914F6CDD1D)
+    });
+    if span <= 1 {
+        0
+    } else {
+        // scale without modulo bias for small spans
+        ((r >> 11) as f64 / (1u64 << 53) as f64 * span as f64) as u64
+    }
+}

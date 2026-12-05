@@ -1,0 +1,16 @@
+local t = 0
+for i = 1, 5 do t += i end
+print(t)
+local j = 0
+while true do
+    j += 1
+    if j >= 3 then break end
+end
+print(j)
+local evens = {}
+for k, v in ipairs({ 1, 2, 3, 4 }) do
+    if v % 2 == 0 then
+        evens[#evens + 1] = v
+    end
+end
+print(evens[1], evens[2])

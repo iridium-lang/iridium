@@ -1,0 +1,3 @@
+local n = 5
+local m = copy(n)
+print(m)

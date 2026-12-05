@@ -1,0 +1,9 @@
+-- target diagnostic: IR0530_return_borrow_of_arg [phase 3]
+error[IR0530]: this returns a part of `xs`, which would dangle after the call
+  --> main.ir:2:12
+   |
+ 2 |     return xs[1]
+   |            ----- part of the argument `xs`
+   |
+   = help: choose one: return a copy (`copy(xs[1])`), return the index (an int),
+           or take the whole array (`consume` mode: callers pass ownership)

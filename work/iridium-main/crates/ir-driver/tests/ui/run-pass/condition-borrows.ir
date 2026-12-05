@@ -1,0 +1,15 @@
+-- Regression (Phase 5): an owning value used as a condition is
+-- BORROWED, not moved — `if t then` / `while r do` must leave the
+-- value usable afterwards (matches the tree-walker).
+local t = { 1, 2 }
+if t then
+    print("yes")
+end
+print(#t)
+
+local r = { owner = "Ada" }
+while r do
+    print(r.owner)
+    r = nil
+end
+print("done")

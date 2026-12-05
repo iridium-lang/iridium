@@ -1,0 +1,6 @@
+local xs = { 1, 2, 3 }
+local ys = copy(xs)
+for k, v in ipairs(xs) do
+    ys[1] = 99
+end
+print(xs[1], ys[1])

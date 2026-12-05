@@ -1,0 +1,9 @@
+-- bench: string building + stdlib (concat/format/upper)
+local out = ""
+local i = 0
+while i < 2000 do
+    out = string.upper(string.format("{}-{}", i, i % 7))
+    out = string.sub(out, 2)
+    i = i + 1
+end
+print(#out > 0)

@@ -1,0 +1,19 @@
+-- bench: higher-order std calls (Phase 8)
+function double(x)
+    return x * 2
+end
+
+local function even(x)
+    return x % 2 == 0
+end
+
+local total = 0
+local run = 0
+while run < 100 do
+    local ns = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 }
+    local d = table.map(ns, double)
+    local e = table.filter(d, even)
+    total = total + #e
+    run = run + 1
+end
+print(total)

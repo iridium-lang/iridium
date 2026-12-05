@@ -1,0 +1,8 @@
+-- target diagnostic: IR0008_break_outside_loop [phase 1]
+error[IR0008]: `break` is not inside a loop
+  --> main.ir:6:5
+   |
+ 6 |     break
+   |     ^^^^^ nothing to break out of here
+   |
+   = help: move it inside a `for` or `while` block, or use `return` to leave the function

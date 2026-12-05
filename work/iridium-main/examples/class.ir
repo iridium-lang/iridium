@@ -1,0 +1,19 @@
+-- The Lua "class" idiom, made static: a table namespace + methods.
+local Account = {}
+
+function Account.new(owner)
+    return { owner = owner, balance = 0 }
+end
+
+function Account:deposit(amount)
+    self.balance = self.balance + amount
+end
+
+function Account:describe()
+    return self.owner .. " has " .. tostring(self.balance)
+end
+
+local a = Account.new("Ada")
+a:deposit(50)
+a:deposit(25)
+print(a:describe())                     -- Ada has 75

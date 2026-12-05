@@ -1,0 +1,10 @@
+-- target diagnostic: IR0620_leak [phase 4]
+warning[IR0620]: 2 allocations were never freed (a `shared` cycle)
+  --> main.ir:9:18
+   |
+ 9 | local b = shared({ prev = a })
+   |                  ^------------ `a` points back to `b` on line 8
+   |
+   = help: break the cycle before dropping: set `b.prev = nil`
+note: allocation 1 (record, 48 bytes) at main.ir:8:13
+note: allocation 2 (record, 48 bytes) at main.ir:9:18

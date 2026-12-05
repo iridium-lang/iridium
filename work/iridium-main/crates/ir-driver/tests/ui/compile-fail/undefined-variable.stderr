@@ -1,0 +1,8 @@
+error[IR0101]: `scroe` is not defined
+  --> crates/ir-driver/tests/ui/compile-fail/undefined-variable.ir:2:7
+   |
+ 2 | print(scroe)
+   |       ^^^^ not defined before this line
+   |
+   = help: did you mean `score`?
+error: could not compile due to 1 previous error

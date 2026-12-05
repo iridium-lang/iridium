@@ -1,0 +1,12 @@
+-- target diagnostic: IR0303_wrong_arg_type [phase 1]
+error[IR0303]: `deposit` expects `amount` to be an int, but this is a string
+  --> main.ir:9:14
+   |
+ 3 | function deposit(acct, amount)
+   |                            ----- parameter declared here
+ 4 |     acct.balance = acct.balance + amount
+   |                    ---------------------- used as an int here
+ 9 | deposit(a, "50")
+   |              ^^^ a string
+   |
+   = help: convert it: `deposit(a, tonumber("50") or 0)`

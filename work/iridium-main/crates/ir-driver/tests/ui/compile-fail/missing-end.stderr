@@ -1,0 +1,22 @@
+error[IR0002]: this `if` block is never closed
+  --> crates/ir-driver/tests/ui/compile-fail/missing-end.ir:4:1
+   |
+ 4 | 
+   | ^ block body ends here, but `if` is missing
+   |
+   = help: add `end` on its own line after the last statement
+error[IR0101]: `x` is not defined
+  --> crates/ir-driver/tests/ui/compile-fail/missing-end.ir:1:4
+   |
+ 1 | if x then
+   |    ^ not defined before this line
+   |
+   = help: define it first with `local`
+error[IR0101]: `x` is not defined
+  --> crates/ir-driver/tests/ui/compile-fail/missing-end.ir:2:11
+   |
+ 2 |     print(x)
+   |           ^ not defined before this line
+   |
+   = help: define it first with `local`
+error: could not compile due to 3 previous errors

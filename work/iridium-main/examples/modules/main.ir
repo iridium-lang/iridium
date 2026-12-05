@@ -1,0 +1,5 @@
+-- Modules (SPEC §9): local M = require("./util")
+-- A file is a module; top-level non-`local` = exported.
+local util = require("./util")
+print(util.greet("ada"))
+print(util.shout("ada"))

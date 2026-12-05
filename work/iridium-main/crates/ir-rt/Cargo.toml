@@ -1,0 +1,22 @@
+[package]
+name = "ir-rt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Iridium native runtime: value model, checked operations, panic machinery, tracking allocator (Phase 5)"
+
+[dependencies]
+ir-span = { path = "../ir-span" }
+ir-diag = { path = "../ir-diag" }
+# stdlib semantics are shared with the interpreters through ir-hir's
+# stdexec module (single source of truth; keeps all tiers identical)
+ir-hir = { path = "../ir-hir" }
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+# The runtime references symbols that only generated programs define
+# (irr_main, IRR_KEYS, ...), so a libtest executable for it cannot link
+# on MSVC. It has no unit tests anyway.
+test = false
+doctest = false

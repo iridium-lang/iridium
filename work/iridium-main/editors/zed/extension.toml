@@ -1,0 +1,11 @@
+id = "iridium"
+name = "Iridium"
+version = "1.0.0"
+schema_version = 1
+authors = ["Iridium contributors"]
+description = "Iridium language support with syntax highlighting, snippets, and fuzzy autocomplete"
+repository = "https://github.com/iridium/iridium"
+
+[grammars.lua]
+repository = "https://github.com/tree-sitter-grammars/tree-sitter-lua"
+rev = "v0.2.0"

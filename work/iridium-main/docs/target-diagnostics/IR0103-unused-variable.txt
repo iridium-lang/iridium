@@ -1,0 +1,8 @@
+-- target diagnostic: IR0103_unused_variable [phase 1]
+warning[IRW0103]: `tmp` is declared but never used
+  --> main.ir:3:7
+   |
+ 3 | local tmp = compute(x)
+   |       ^^^ never read
+   |
+   = help: remove it, or prefix with `_` (`_tmp`) if you keep it for a reason

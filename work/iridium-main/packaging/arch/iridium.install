@@ -1,0 +1,191 @@
+# Iridium package install hooks (run by pacman).
+
+_iridium_ext_ver() {
+    sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+        /usr/share/iridium/editors/vscode/package.json 2>/dev/null | head -n1
+}
+
+_target_users() {
+    local u=""
+    if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ]; then
+        u="$SUDO_USER"
+    elif [ -n "${DOAS_USER:-}" ] && [ "${DOAS_USER}" != "root" ]; then
+        u="$DOAS_USER"
+    elif [ -n "${PKEXEC_UID:-}" ] && [ "${PKEXEC_UID}" != "0" ]; then
+        u=$(getent passwd "$PKEXEC_UID" | cut -d: -f1)
+    fi
+
+    if [ -n "$u" ]; then
+        printf '%s\n' "$u"
+        return
+    fi
+
+    # Fallback: any regular user with a home directory under /home
+    local home_dir
+    for home_dir in /home/*; do
+        [ -d "$home_dir" ] || continue
+        basename "$home_dir"
+    done
+}
+
+_VSIX=/usr/share/iridium/editors/iridium.vsix
+_VSCODE_CLIS="code code-oss codium vscodium cursor"
+
+# Run a command as the target user with that user's HOME.
+_as_user() {
+    local user=$1 home_dir=$2
+    shift 2
+    if command -v runuser >/dev/null 2>&1; then
+        runuser -u "$user" -- env HOME="$home_dir" "$@"
+    else
+        su -s /bin/sh "$user" -c 'exec "$@"' sh env HOME="$home_dir" "$@"
+    fi
+}
+
+# Last-resort fallback when no VS Code CLI is on PATH: copy the folder AND
+# register it in extensions.json. A bare folder copy is ignored by current
+# VS Code (it only loads extensions listed in extensions.json).
+_register_vscode_folder() {
+    local user=$1 grp=$2 base=$3 ver=$4
+    local ext_root="$base/extensions"
+    local dir="$ext_root/iridium-lang.iridium-$ver"
+    rm -rf "$ext_root"/iridium-lang.iridium-* 2>/dev/null || true
+    mkdir -p "$dir"
+    cp -a /usr/share/iridium/editors/vscode/. "$dir/"
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - "$ext_root" "$dir" "$ver" <<'PYEOF' || true
+import json, os, sys, time
+root, d, ver = sys.argv[1:4]
+path = os.path.join(root, "extensions.json")
+try:
+    data = json.load(open(path))
+    if not isinstance(data, list):
+        data = []
+except Exception:
+    data = []
+data = [e for e in data if e.get("identifier", {}).get("id") != "iridium-lang.iridium"]
+data.append({
+    "identifier": {"id": "iridium-lang.iridium"},
+    "version": ver,
+    "location": {"$mid": 1, "path": d, "scheme": "file"},
+    "relativeLocation": os.path.basename(d),
+    "metadata": {"installedTimestamp": int(time.time() * 1000), "pinned": False, "source": "vsix"},
+})
+json.dump(data, open(path, "w"))
+PYEOF
+        # drop any "obsolete" marker left by a previous uninstall
+        [ -f "$ext_root/.obsolete" ] && sed -i '/iridium-lang\.iridium/d' "$ext_root/.obsolete" 2>/dev/null || true
+    fi
+    chown -R "$user:$grp" "$ext_root" 2>/dev/null || true
+}
+
+_install_editor_extensions() {
+    local ver
+    ver=$(_iridium_ext_ver)
+    ver=${ver:-0.5.0}
+
+    local user home_dir grp cli installed vscode_base zed_data
+    while IFS= read -r user; do
+        [ -n "$user" ] || continue
+        home_dir=$(getent passwd "$user" | cut -d: -f6)
+        [ -n "$home_dir" ] && [ -d "$home_dir" ] || continue
+        grp=$(id -gn "$user" 2>/dev/null || printf '%s' "$user")
+
+        # --- VS Code family: install the real .vsix through the editor's CLI.
+        # The CLI knows the right data dir (~/.vscode for VS Code,
+        # ~/.vscode-oss for Code - OSS, VSCodium, Cursor, ...).
+        installed=0
+        if [ -f "$_VSIX" ]; then
+            for cli in $_VSCODE_CLIS; do
+                command -v "$cli" >/dev/null 2>&1 || continue
+                # remove stale hand-copied folders from older Iridium packages
+                for vscode_base in "$home_dir/.vscode" "$home_dir/.vscode-oss"; do
+                    rm -rf "$vscode_base/extensions"/iridium-lang.iridium-* 2>/dev/null || true
+                done
+                if _as_user "$user" "$home_dir" timeout 120 "$cli" --install-extension "$_VSIX" --force >/dev/null 2>&1; then
+                    installed=1
+                fi
+            done
+        fi
+
+        if [ "$installed" -eq 0 ] && [ -d /usr/share/iridium/editors/vscode ]; then
+            for vscode_base in "$home_dir/.vscode" "$home_dir/.vscode-oss"; do
+                if [ "$vscode_base" = "$home_dir/.vscode" ] || [ -d "$vscode_base" ]; then
+                    _register_vscode_folder "$user" "$grp" "$vscode_base" "$ver"
+                fi
+            done
+        fi
+
+        # --- Zed: loads installed extensions straight from
+        # extensions/installed/<id>, but only highlights if the prebuilt
+        # grammar (grammars/lua.wasm) ships with it - Zed never compiles
+        # grammars for installed extensions.
+        if [ -f /usr/share/iridium/editors/zed/grammars/lua.wasm ]; then
+            for zed_data in "$home_dir/.local/share/zed" "$home_dir/.var/app/dev.zed.Zed/data/zed"; do
+                [ -d "$zed_data" ] || continue
+                rm -rf "$zed_data/extensions/installed/iridium" 2>/dev/null || true
+                mkdir -p "$zed_data/extensions/installed/iridium"
+                cp -a /usr/share/iridium/editors/zed/. "$zed_data/extensions/installed/iridium/"
+                chown -R "$user:$grp" "$zed_data/extensions/installed/iridium" 2>/dev/null || true
+            done
+        fi
+    done < <(_target_users)
+}
+
+_remove_editor_extensions() {
+    local user home_dir cli
+    while IFS= read -r user; do
+        [ -n "$user" ] || continue
+        home_dir=$(getent passwd "$user" | cut -d: -f6)
+        [ -n "$home_dir" ] && [ -d "$home_dir" ] || continue
+        for cli in $_VSCODE_CLIS; do
+            command -v "$cli" >/dev/null 2>&1 || continue
+            _as_user "$user" "$home_dir" timeout 60 "$cli" --uninstall-extension iridium-lang.iridium >/dev/null 2>&1 || true
+        done
+        rm -rf "$home_dir/.vscode/extensions"/iridium-lang.iridium-* 2>/dev/null || true
+        rm -rf "$home_dir/.vscode-oss/extensions"/iridium-lang.iridium-* 2>/dev/null || true
+        rm -rf "$home_dir/.local/share/zed/extensions/installed/iridium" 2>/dev/null || true
+        rm -rf "$home_dir/.var/app/dev.zed.Zed/data/zed/extensions/installed/iridium" 2>/dev/null || true
+    done < <(_target_users)
+}
+
+post_install() {
+    _install_editor_extensions
+    show_note
+}
+
+post_upgrade() {
+    _install_editor_extensions
+    show_note
+}
+
+post_remove() {
+    _remove_editor_extensions
+}
+
+show_note() {
+    cat <<'EOF'
+Iridium is installed.
+
+  compiler : /usr/bin/ir        (run `ir --help`)
+  examples : /usr/share/iridium/examples
+  docs     : /usr/share/doc/iridium
+
+  VS Code / Code - OSS / VSCodium / Cursor:
+    the extension was installed for your user automatically.
+    Restart the editor (or run "Developer: Reload Window") and open a .ir file.
+    If it did not install, run:
+      code --install-extension /usr/share/iridium/editors/iridium.vsix
+
+  Zed:
+    installed for your user automatically (only if Zed has been run once).
+    Restart Zed and open a .ir file. If not, add it by hand:
+    "zed: install dev extension" -> /usr/share/iridium/editors/zed
+
+`ir run` works out of the box. Native builds (`ir build`) additionally
+need a C linker: install gcc if you plan to use them.
+
+Get started and read the documentation at:
+  https://iridium-lang.github.io
+EOF
+}

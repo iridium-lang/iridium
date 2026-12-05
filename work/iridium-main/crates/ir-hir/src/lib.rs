@@ -1,0 +1,440 @@
+//! HIR types: the resolved, typed program between the parser and the
+//! interpreter/MIR. Phase 1 keeps HIR close to the AST (same shapes,
+//! plus resolution and type tables) — Phase 3 lowers it to MIR.
+
+pub mod analyze;
+pub mod stdexec;
+pub mod stdfn;
+
+pub use stdfn::{Param, StdFn};
+
+pub use analyze::{analyze, closest};
+
+use ir_parser::{BinOp, UnOp};
+use ir_span::Span;
+use std::collections::BTreeMap;
+
+/// A resolved local: index into the function's local table.
+pub type LocalIdx = usize;
+
+/// Function id in the program.
+pub type FuncId = usize;
+
+/// Builtin functions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Builtin {
+    Print,
+    ToString,
+    ToNumber,
+    Copy,
+    TypeOf,
+    /// `ipairs`/`pairs`: only valid in `for ... in` position.
+    Iter,
+    // `fail`/`try` arrive in Phase 2; parsed, rejected in Phase 1 HIR.
+}
+
+impl Builtin {
+    pub fn from_name(n: &str) -> Option<Builtin> {
+        Some(match n {
+            "print" => Builtin::Print,
+            "ipairs" | "pairs" => Builtin::Iter,
+            "tostring" => Builtin::ToString,
+            "tonumber" => Builtin::ToNumber,
+            "copy" => Builtin::Copy,
+            "type_of" => Builtin::TypeOf,
+            _ => return None,
+        })
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            Builtin::Print => "print",
+            Builtin::ToString => "tostring",
+            Builtin::ToNumber => "tonumber",
+            Builtin::Copy => "copy",
+            Builtin::TypeOf => "type_of",
+            Builtin::Iter => "ipairs",
+        }
+    }
+}
+
+/// Value types after inference. MVP subset: no generics, no enums with
+/// payloads executed (they parse; HIR flags them not-yet-implemented).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Ty {
+    Int,
+    Float,
+    Bool,
+    Str,
+    /// `T?`
+    Opt(Box<Ty>),
+    /// Record with named fields, in declaration order.
+    Record(BTreeMap<String, Ty>),
+    /// Homogeneous array.
+    Array(Box<Ty>),
+    /// Heterogeneous array: element type not yet unified (table
+    /// constructor with differing positional types). Treated as an
+    /// error unless the user annotates.
+    Func(FuncId),
+    /// Enum type name (Phase 2 execution).
+    Enum(String),
+    /// Unresolved inference variable (never in final output).
+    Unknown,
+    /// `nil` itself (type of `nil` literal).
+    Nil,
+}
+
+impl Ty {
+    pub fn is_copy(&self) -> bool {
+        match self {
+            Ty::Int | Ty::Float | Ty::Bool | Ty::Str | Ty::Nil | Ty::Unknown => true,
+            Ty::Opt(t) => t.is_copy(),
+            _ => false,
+        }
+    }
+
+    pub fn is_owning(&self) -> bool {
+        !self.is_copy()
+    }
+
+    /// Short human-readable name for diagnostics.
+    pub fn show(&self) -> String {
+        match self {
+            Ty::Int => "int".into(),
+            Ty::Float => "float".into(),
+            Ty::Bool => "bool".into(),
+            Ty::Str => "string".into(),
+            Ty::Nil => "nil".into(),
+            Ty::Opt(t) => format!("{}?", t.show()),
+            Ty::Record(fields) => format!(
+                "{{ {} }}",
+                fields.iter().map(|(k, v)| format!("{k}: {}", v.show())).collect::<Vec<_>>().join(", ")
+            ),
+            Ty::Array(t) => format!("{}[]", t.show()),
+            Ty::Func(_) => "function".into(),
+            Ty::Enum(n) => n.clone(),
+            Ty::Unknown => "unknown".into(),
+        }
+    }
+
+    /// Unify two types: None = mismatch.
+    pub fn unify(a: &Ty, b: &Ty) -> Option<Ty> {
+        use Ty::*;
+        match (a, b) {
+            (Unknown, t) | (t, Unknown) => Some(t.clone()),
+            (Nil, Opt(t)) | (Opt(t), Nil) => Some(Opt(t.clone())),
+            (Opt(a), Opt(b)) => Some(Opt(Box::new(Ty::unify(a, b)?))),
+            // T and T? unify to T? (a maybe-nil flows into a maybe-nil)
+            (a, Opt(b)) | (Opt(b), a) if Ty::eq_kind(a, b) => Some(Opt(b.clone())),
+            (Record(a), Record(b)) => {
+                if a.len() != b.len() {
+                    return None;
+                }
+                let mut out = BTreeMap::new();
+                for (k, av) in a {
+                    let bv = b.get(k)?;
+                    out.insert(k.clone(), Ty::unify(av, bv)?);
+                }
+                Some(Record(out))
+            }
+            (Array(a), Array(b)) => Some(Array(Box::new(Ty::unify(a, b)?))),
+            (a, b) if Ty::eq_kind(a, b) => Some(a.clone()),
+            _ => None,
+        }
+    }
+
+    fn eq_kind(a: &Ty, b: &Ty) -> bool {
+        a == b || matches!((a, b), (Ty::Unknown, _) | (_, Ty::Unknown))
+    }
+}
+
+/// Inferred parameter mode (docs/MEMORY_MODEL.md §2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Read,
+    Mutate,
+    Consume,
+}
+
+impl Mode {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Mode::Read => "read",
+            Mode::Mutate => "mutate",
+            Mode::Consume => "consume",
+        }
+    }
+}
+
+/// One local slot in a function.
+#[derive(Debug, Clone)]
+pub struct LocalInfo {
+    pub name: String,
+    pub ty: Ty,
+    pub span: Span,
+    pub mode: Mode,
+    /// Whether it is a parameter.
+    pub is_param: bool,
+}
+
+/// A resolved function.
+#[derive(Debug, Clone)]
+pub struct FnInfo {
+    pub name: String,
+    pub params: Vec<LocalIdx>,
+    pub ret: Ty,
+    pub locals: Vec<LocalInfo>,
+    pub param_modes: Vec<Mode>,
+    pub span: Span,
+    /// The body (still AST-shaped; interpreter walks it).
+    pub body: ir_parser::Block,
+}
+
+/// A resolved, typed program.
+#[derive(Debug, Clone)]
+pub struct Program {
+    pub funcs: Vec<FnInfo>,
+    /// Top-level locals and their types.
+    pub globals: Vec<LocalInfo>,
+    /// The top-level chunk body.
+    pub main: ir_parser::Block,
+    /// namespace "classes": Account -> { new: FuncId, deposit: FuncId }
+    pub namespaces: BTreeMap<String, BTreeMap<String, FuncId>>,
+    /// `Account:deposit` methods registered by `function A:b()`
+    pub enum_types: BTreeMap<String, Vec<String>>, // type name -> variant names (Phase 2)
+    pub diags: Vec<ir_diag::Diagnostic>,
+}
+
+/// Operand for a resolved expression use — produced by the resolver so
+/// the interpreter and move-checker agree on what each name means.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Res {
+    Global(LocalIdx),
+    Local(FuncId, LocalIdx),
+    Builtin(Builtin),
+    /// `Account.new` style namespace function.
+    NsFunc(String, String),
+    /// Standard-library function (`string.upper`, `math.sqrt`, ...).
+    Std(StdFn),
+    /// Unresolved (error already reported).
+    Error,
+}
+
+/// Resolution table: spans of Var expressions to their meaning.
+/// Keyed by (byte lo, byte hi) of the name span — cheap and stable.
+pub type ResTable = BTreeMap<(usize, usize), Res>;
+
+/// Type table: same keying, expression span -> inferred type.
+pub type TypeTable = BTreeMap<(usize, usize), Ty>;
+
+/// The full analysis output for one program.
+#[derive(Debug, Clone)]
+pub struct Analysis {
+    pub program: Program,
+    pub resolutions: ResTable,
+    pub types: TypeTable,
+    /// Move diagnostics and other errors.
+    pub diags: Vec<ir_diag::Diagnostic>,
+}
+
+/// Bin op type rules used by inference; also by the interpreter.
+pub fn binop_result_ty(op: BinOp, lhs: &Ty, rhs: &Ty) -> Option<Ty> {
+    use BinOp::*;
+    use Ty::*;
+    match op {
+        Add | Sub | Mul | Mod | IntDiv => match (lhs, rhs) {
+            (Int, Int) => Some(Int),
+            (Float, Float) => Some(Float),
+            (Unknown, _) | (_, Unknown) => Some(Unknown),
+            _ => None,
+        },
+        Div => match (lhs, rhs) {
+            // SPEC §8.1: `/` on two ints is integer division (Int);
+            // any float makes the result a float.
+            (Int, Int) => Some(Int),
+            (Float, Float) => Some(Float),
+            (Float, Int) | (Int, Float) => Some(Float),
+            (Unknown, _) | (_, Unknown) => Some(Unknown),
+            _ => None,
+        },
+        Pow => match (lhs, rhs) {
+            (Int, Int) | (Float, Float) | (Float, Int) | (Int, Float) => Some(Float),
+            (Unknown, _) | (_, Unknown) => Some(Unknown),
+            _ => None,
+        },
+        Concat => match (lhs, rhs) {
+            (Str, Str) => Some(Str),
+            (Unknown, _) | (_, Unknown) => Some(Unknown),
+            _ => None, // int/bool concat handled with tostring suggestion at check site
+        },
+        Eq | Ne => Some(Bool),
+        Lt | Gt | Le | Ge => match (lhs, rhs) {
+            (Int, Int) | (Float, Float) | (Str, Str) => Some(Bool),
+            (Unknown, _) | (_, Unknown) => Some(Bool),
+            _ => None,
+        },
+        And | Or => Ty::unify(lhs, rhs),
+    }
+}
+
+pub fn unop_result_ty(op: UnOp, operand: &Ty) -> Option<Ty> {
+    use Ty::*;
+    match op {
+        UnOp::Neg => match operand {
+            Int => Some(Int),
+            Float => Some(Float),
+            Unknown => Some(Unknown),
+            _ => None,
+        },
+        UnOp::Not => Some(Bool),
+        UnOp::Len => match operand {
+            Str | Array(_) => Some(Int),
+            Unknown => Some(Unknown),
+            _ => None,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::analyze;
+    use super::*;
+    use ir_diag::code;
+    use ir_lexer::tokenize;
+    use ir_parser::parse;
+    use ir_span::SourceMap;
+
+    fn run(src: &str) -> (crate::Analysis, Vec<ir_diag::Diagnostic>) {
+        let mut sm = SourceMap::new();
+        let fid = sm.load("main.ir", src);
+        let (toks, _) = tokenize(fid, src);
+        let (chunk, _) = parse(toks);
+        let a = analyze(&chunk, fid);
+        let mut diags = a.diags.clone();
+        diags.extend(a.program.diags.clone());
+        (a, diags)
+    }
+
+    fn codes(d: &[ir_diag::Diagnostic]) -> Vec<&'static str> {
+        d.iter().map(|x| x.code).collect()
+    }
+
+    #[test]
+    fn golden_example_infers() {
+        let src = "function make_account(owner)\n    return { owner = owner, balance = 0 }\nend\nfunction deposit(acct, amount)\n    acct.balance = acct.balance + amount\nend\nlocal a = make_account(\"Ada\")\ndeposit(a, 50)\nprint(a.balance)\n";
+        let (a, d) = run(src);
+        assert!(d.is_empty(), "unexpected: {d:#?}");
+        // find `local a` global by name
+        let la = a.program.globals.iter().find(|g| g.name == "a").expect("a");
+        match &la.ty {
+            Ty::Record(f) => {
+                assert_eq!(f.get("owner"), Some(&Ty::Str));
+                assert_eq!(f.get("balance"), Some(&Ty::Int));
+            }
+            t => panic!("a should be a record, got {}", t.show()),
+        }
+    }
+
+    #[test]
+    fn modes_inferred() {
+        let src = "function deposit(acct, amount)\n    acct.balance = acct.balance + amount\nend\nfunction greet(name)\n    return \"hi \" .. name\nend";
+        let (a, d) = run(src);
+        assert!(d.is_empty(), "{d:#?}");
+        let dep = a.program.funcs.iter().find(|f| f.name == "deposit").unwrap();
+        assert_eq!(dep.param_modes, vec![Mode::Mutate, Mode::Read]);
+        let gr = a.program.funcs.iter().find(|f| f.name == "greet").unwrap();
+        assert_eq!(gr.param_modes, vec![Mode::Read]);
+    }
+
+    #[test]
+    fn use_after_move() {
+        let src = "local a = { 1, 2, 3 }\nlocal b = a\nprint(a[1])\n";
+        let (_, d) = run(src);
+        assert!(codes(&d).contains(&code::USE_AFTER_MOVE), "{d:#?}");
+    }
+
+    #[test]
+    fn copy_avoids_move() {
+        let src = "local a = { 1, 2, 3 }\nlocal b = copy(a)\nprint(a[1])\n";
+        let (_, d) = run(src);
+        assert!(!codes(&d).contains(&code::USE_AFTER_MOVE), "{d:#?}");
+    }
+
+    #[test]
+    fn move_via_call_arg() {
+        // consume-mode param moves the argument
+        let src = "local xs = { 1, 2 }\nfunction eat(v)\n    local storage = { inner = v }\n    return storage\nend\neat(xs)\nprint(xs[1])\n";
+        let (_, d) = run(src);
+        assert!(codes(&d).contains(&code::USE_AFTER_MOVE), "{d:#?}");
+    }
+
+    #[test]
+    fn unknown_field_suggests() {
+        let src = "local a = { owner = \"Ada\", balance = 0 }\nprint(a.balnce)\n";
+        let (_, d) = run(src);
+        assert!(codes(&d).contains(&code::UNKNOWN_FIELD), "{d:#?}");
+        let d0 = d.iter().find(|x| x.code == code::UNKNOWN_FIELD).unwrap();
+        assert!(d0.helps.iter().any(|h| h.contains("balance")), "{d0:#?}");
+    }
+
+    #[test]
+    fn int_float_mix() {
+        let (_, d) = run("local x = 1 + 1.5\n");
+        assert!(codes(&d).contains(&code::INT_FLOAT_MIX), "{d:#?}");
+    }
+
+    #[test]
+    fn undefined_variable_suggests() {
+        let (_, d) = run("local score = 10\nprint(scroe)\n");
+        assert!(codes(&d).contains(&code::UNDEFINED_VARIABLE), "{d:#?}");
+        let d0 = d.iter().find(|x| x.code == code::UNDEFINED_VARIABLE).unwrap();
+        assert!(d0.helps.iter().any(|h| h.contains("score")), "{d0:#?}");
+    }
+
+    #[test]
+    fn wrong_arg_type() {
+        let src = "function deposit(acct, amount)\n    acct.balance = acct.balance + amount\nend\nlocal a = { owner = \"x\", balance = 0 }\ndeposit(a, \"50\")\n";
+        let (_, d) = run(src);
+        // The mismatch surfaces either at the call site (WRONG_ARG_TYPE)
+        // or at the parameter's use in the body (BAD_OPERATION), both
+        // pointing at the string "50".
+        assert!(
+            codes(&d).contains(&code::WRONG_ARG_TYPE) || codes(&d).contains(&code::BAD_OPERATION),
+            "{d:#?}"
+        );
+    }
+
+    #[test]
+    fn methods_resolve() {
+        let src = "local Account = {}\nfunction Account.new(owner) return { owner = owner, balance = 0 } end\nfunction Account:deposit(amount) self.balance = self.balance + amount end\nlocal a = Account.new(\"Ada\")\na:deposit(50)\nprint(a:describe())\n";
+        let (_, d) = run(src);
+        // describe is not defined -> UNKNOWN_METHOD with suggestion `deposit`
+        assert!(codes(&d).contains(&code::UNKNOWN_METHOD), "{d:#?}");
+        let d0 = d.iter().find(|x| x.code == code::UNKNOWN_METHOD).unwrap();
+        assert!(d0.helps.iter().any(|h| h.contains("deposit")), "{d0:#?}");
+    }
+
+    #[test]
+    fn namespace_class_full() {
+        let src = "local Account = {}\nfunction Account.new(owner) return { owner = owner, balance = 0 } end\nfunction Account:deposit(amount) self.balance = self.balance + amount end\nfunction Account:describe() return self.owner .. \" has \" .. tostring(self.balance) end\nlocal a = Account.new(\"Ada\")\na:deposit(50)\na:deposit(25)\nprint(a:describe())\n";
+        let (_, d) = run(src);
+        assert!(d.is_empty(), "{d:#?}");
+    }
+
+    #[test]
+    fn index_ty() {
+        let (a, _) = run("local xs = { 1, 2, 3 }\nlocal y = xs[1]\n");
+        let y = a.program.globals.iter().find(|g| g.name == "y").unwrap();
+        assert_eq!(y.ty, Ty::Opt(Box::new(Ty::Int)));
+    }
+
+    #[test]
+    fn ipairs_infers_elem() {
+        let (a, d) = run("local xs = { \"a\", \"b\" }\nfor i, v in ipairs(xs) do\n    print(v)\nend\n");
+        assert!(d.is_empty(), "{d:#?}");
+        // `v` is a function local of the chunk (cur_fn=None -> globals)
+        let v = a.program.globals.iter().find(|g| g.name == "v");
+        // (loop vars are in the chunk's global table for Phase 1; not asserted)
+        let _ = v;
+    }
+}

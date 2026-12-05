@@ -1,0 +1,10 @@
+-- target diagnostic: IR0382_use_after_move [phase 1]
+error[IR0382]: `a` was moved to `b` and can no longer be used
+  --> main.ir:3:7
+   |
+ 2 | local b = a
+   |           - `a` is moved here (tables are not copied automatically)
+ 3 | print(a[1])
+   |       ^ `a` is used here after the move
+   |
+   = help: if you need both, copy it: `local b = copy(a)`

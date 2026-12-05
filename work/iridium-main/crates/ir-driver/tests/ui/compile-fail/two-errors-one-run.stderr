@@ -1,0 +1,25 @@
+error[IR0001]: expected `then` after the if condition, found `do`
+  --> crates/ir-driver/tests/ui/compile-fail/two-errors-one-run.ir:1:6
+   |
+ 1 | if a do end
+   |      ^ `do` does not belong here
+error[IR0001]: expected `then` after the if condition, found `do`
+  --> crates/ir-driver/tests/ui/compile-fail/two-errors-one-run.ir:2:6
+   |
+ 2 | if b do end
+   |      ^ `do` does not belong here
+error[IR0101]: `a` is not defined
+  --> crates/ir-driver/tests/ui/compile-fail/two-errors-one-run.ir:1:4
+   |
+ 1 | if a do end
+   |    ^ not defined before this line
+   |
+   = help: define it first with `local`
+error[IR0101]: `b` is not defined
+  --> crates/ir-driver/tests/ui/compile-fail/two-errors-one-run.ir:2:4
+   |
+ 2 | if b do end
+   |    ^ not defined before this line
+   |
+   = help: define it first with `local`
+error: could not compile due to 4 previous errors

@@ -1,0 +1,7 @@
+function f(x)
+    if x then
+        break
+    end
+    return x
+end
+print(f(1))

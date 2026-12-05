@@ -1,0 +1,14 @@
+[package]
+name = "ir-interp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Iridium checked-memory tree-walking interpreter (Phase 2; replaced by the MIR interpreter in Phase 4)"
+
+[dependencies]
+ir-span = { path = "../ir-span" }
+ir-diag = { path = "../ir-diag" }
+ir-lexer = { path = "../ir-lexer" }
+ir-parser = { path = "../ir-parser" }
+ir-hir = { path = "../ir-hir" }

@@ -1,0 +1,20 @@
+-- Sieve of Eratosthenes (SYNTAX.md P12).
+local function sieve(limit)
+    local flags = {}
+    for i = 1, limit do flags[i] = true end
+    local primes = {}
+    for i = 2, limit do
+        if flags[i] then
+            primes[#primes + 1] = i
+            for j = i * i, limit, i do
+                flags[j] = false
+            end
+        end
+    end
+    return primes
+end
+
+local ps = sieve(30)
+for _, p in ipairs(ps) do
+    print(p)
+end

@@ -1,0 +1,4 @@
+function loop(n)
+    return loop(n + 1)
+end
+print(loop(1))

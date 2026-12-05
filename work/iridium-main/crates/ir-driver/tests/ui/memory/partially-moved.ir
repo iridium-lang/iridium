@@ -1,0 +1,3 @@
+local r = { owner = "Ada", balance = 0 }
+local o = r.owner
+print(r)

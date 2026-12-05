@@ -1,0 +1,5 @@
+-- requires a sibling module (relative path); exports via record
+local util = require("./data/util")
+print(util.version)
+print(util.greet("ada"))
+print(util.shout("ada"))

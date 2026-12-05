@@ -1,0 +1,11 @@
+function make_account(owner)
+    return { owner = owner, balance = 0 }
+end
+
+function deposit(acct, amount)
+    acct.balance = acct.balance + amount
+end
+
+local a = make_account("Ada")
+deposit(a, 50)
+print(a.balance)

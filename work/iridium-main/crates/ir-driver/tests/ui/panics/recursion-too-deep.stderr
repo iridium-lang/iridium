@@ -1,0 +1,9 @@
+error[IR0605]: `loop` called itself more than 512 times without returning
+  --> crates/ir-driver/tests/ui/panics/recursion-too-deep.ir:2:12
+   |
+ 2 |     return loop(n + 1)
+   |            ^^^^^^^^^^
+   |
+   = help: look for a missing base case in the recursion
+   note: nested call depth: 512
+error: could not compile due to 1 previous error

@@ -1,0 +1,9 @@
+error[IR0440]: no method `withdraw` is defined
+  --> crates/ir-driver/tests/ui/compile-fail/unknown-method.ir:5:3
+   |
+ 5 | a:withdraw(10)
+   |   ^^^^^^^ no method with this name
+   |
+   = help: use one of the defined methods: `deposit`, `new`
+   note: defined methods: `deposit`, `new`
+error: could not compile due to 1 previous error

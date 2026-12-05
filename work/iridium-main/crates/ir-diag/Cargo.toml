@@ -1,0 +1,10 @@
+[package]
+name = "ir-diag"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Iridium diagnostics: codes, spans, labels, notes, helps, suggestions, renderers (terminal + JSON), explain database"
+
+[dependencies]
+ir-span = { path = "../ir-span" }

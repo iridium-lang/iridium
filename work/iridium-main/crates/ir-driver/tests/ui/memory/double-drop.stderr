@@ -1,0 +1,8 @@
+error[IR0384]: `f` was already moved, so it cannot be dropped here
+  --> crates/ir-driver/tests/ui/memory/double-drop.ir:3:1
+   |
+ 2 | drop(f)
+   | ------ moved here
+ 3 | drop(f)
+   | ^^^^^^ dropped again here
+error: could not compile due to 1 previous error

@@ -1,0 +1,10 @@
+-- target diagnostic: IR0305_wrong_return_type [phase 1]
+error[IR0305]: this function returns a `string`, but its body returns an `int` on this path
+  --> main.ir:2:12
+   |
+ 1 | function label(n: int): string
+   |                            ----- declared to return a string
+ 2 |     if n < 0 then return -1 end
+   |                 ^^^^^^ ^^ returns an int
+   |
+   = help: return `"-1"` if the string form is meant

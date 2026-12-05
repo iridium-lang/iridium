@@ -1,0 +1,10 @@
+-- Indexing yields T?; the compiler makes you handle the nil case.
+local names = { "Ada", "Alan" }
+
+local first = names[3]                  -- string? (might be missing)
+print(first or "nobody")                -- nobody
+
+local second = names[2]
+if second ~= nil then
+    print(second)                       -- Alan
+end

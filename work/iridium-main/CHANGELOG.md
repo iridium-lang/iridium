@@ -1,0 +1,319 @@
+## [Unreleased] — editor extension + packaging fixes
+
+### Fixed
+- **VS Code extension did nothing after `pacman -S iridium`** (listed, but no
+  highlighting/autocomplete). The hook copied a bare folder into
+  `~/.vscode/extensions`, which current VS Code does not load. The package now
+  ships `/usr/share/iridium/editors/iridium.vsix` and the hook installs it with
+  the editor's own CLI (`code`, `code-oss`, `codium`, `vscodium`, `cursor`),
+  falling back to a folder copy that is registered in `extensions.json`.
+- Completion provider no longer restricted to `file:` documents; added
+  `configurationDefaults` so the suggest dropdown opens while typing.
+- **Zed showed the extension but never highlighted**: Zed only loads a prebuilt
+  `grammars/<name>.wasm` for installed extensions. CI now builds `lua.wasm`
+  (`scripts/build-zed-grammar.sh`) into the package, and the hook installs the
+  Zed extension (native + Flatpak) only when it is present.
+- Extension bumped to 0.5.0.
+
+### Changed
+- Website is now <https://iridium-lang.github.io> (package URL, install note,
+  extension homepage, docs).
+- CI publishes the pacman repo + Arch packages to the
+  `iridium-lang/iridium-lang.github.io` repo under `/arch`
+  (`Server = https://iridium-lang.github.io/arch/x86_64`). Requires the
+  `PAGES_DEPLOY_TOKEN` repository secret.
+
+## [0.4.0] — Phase 8: tooling, NLL borrows, HOF execution
+
+### Added
+- **`table.map` / `table.filter` execute on all three tiers** (were
+  type-checked only): interpreters call back element-at-a-time; the
+  native tier dispatches through a generated `irr_dispatch` trampoline.
+  Functions as values (`print(f)`, `local g = f`, map/filter
+  callbacks) print `function` and lower to `Const::Func` on MIR.
+- **NLL-style borrow checking (IR0503)**: `ipairs`/`pairs` snapshots
+  create loans whose region runs from creation to the snapshot's last
+  use through the CFG (loops keep the loan live across the body).
+  Moving the borrowed value inside the region is a compile error with
+  the borrow point and the move site labelled.
+- **`ir fmt`**: AST-level formatter (4-space indent, canonical
+  spacing, idempotent). `IRR_FMT_CHECK=1` for check-only mode.
+  `local function f()` declarations are preserved (not rewritten to
+  `local f = function`, which would break name hoisting/recursion).
+- **`ir repl`**: line-oriented REPL; state persists across lines
+  (whole-program re-check on a growing prelude), bare expressions
+  echo their value, errors do not kill the session.
+- **Benchmarks**: `benchmarks/` (fib, sieve, strings, map/filter) +
+  `scripts/bench.sh` — times all three tiers and cross-checks their
+  outputs (mismatch = failure).
+- **`ir --help`**: prints the command and option summary.
+- **Arch Linux packaging**: `packaging/arch/` builds a deterministic
+  `iridium-<version>-<pkgrel>-x86_64.pkg.tar.zst` (PKGBUILD and a
+  makepkg-free builder). Release CI publishes it with the Linux and
+  Windows archives; the install hook points users at
+  <https://iridium-lang.github.io>. `gcc` is only an **optional** dependency
+  (needed solely by `ir build` for linking).
+
+### Fixed
+- **MIR/native read the wrong slot for chunk globals inside function
+  bodies** (Phase 7 limitation #2): `place_for` mapped `Res::Global`
+  to `Place::Local`, but slot ids inside a function are its own
+  locals — module exports read a neighbouring slot (e.g. `version`
+  showing a parameter's value). Globals in function bodies now lower
+  to `Place::Global` backed by a runtime global store (MIR: mirrored
+  `globals` vec; native: `irrt_galloc/gget/gset` + main-chunk
+  publish/mirror). The native tier releases the store before the
+  leak report (globals held values are not IR0620 leaks, matching
+  the interpreters' drop-at-exit).
+- Function values materialized as `nil` on MIR/native (module export
+  records showed `greet = nil`).
+- `table.map`/`table.filter` arity was 3, should be 2.
+
+### Tests
+- 115 total (from 107): modules now in BOTH differential suites
+  (tree↔mir, interp↔native) — the missing net that let the globals
+  bug through; NLL unit + UI snapshot; fmt/repl integration (4);
+  map/filter UI snapshot.
+
+## [0.3.0] — Phase 6+7: standard library and modules
+
+### Added
+- **Standard library** (SPEC §13): `string` (len sub upper lower rep
+  find format byte char starts ends trim split), `math` (abs floor
+  ceil sqrt min max pow sin cos tan, wrapping_/checked_ int ops,
+  deterministic seedable random, pi/e constants), `table` (insert
+  remove sort concat contains reverse). Dotted form (`string.upper(s)`)
+  and method sugar (`s.upper()`, `xs.insert(v)`, `x.abs()`), with
+  typed arity/param diagnostics. Identical semantics on the
+  tree-walker, MIR interpreter and native backend (shared
+  `ir-hir::stdexec`; native dispatch via one `irrt_std` C-ABI entry).
+- **Modules** (SPEC §9): `local M = require("./util")`. A file is a
+  module; top-level non-`local` assignments and `function name()`
+  declarations are exported. Static paths only; cycles are rejected
+  with the require span; module sources render in diagnostics.
+- `examples/stdlib.ir`, `examples/modules/`, UI tests for every
+  stdlib namespace and module loading.
+- GitHub Actions workflow: test matrix (ubuntu/windows), release
+  packaging on `v*` tags.
+
+### Fixed
+- Native tier: comparisons always `true` and loops hanging
+  (`irrt_val_bool`/`val_float` by-value leftovers) — Phase 5 debts.
+- ipairs value variables typed `Opt(elem)` with in-body narrowing
+  (exit-iteration nil no longer becomes `0`).
+- The last native leak-report cases: `copy()`/ipairs snapshots now
+  borrow their base; `sieve.ir` and `iterate-copy.ir` pass the native
+  differential suite unmarked.
+- Calling a function-valued record field (`u.greet(...)`) works on
+  all tiers; `local function` inside a function no longer panics the
+  analyzer in re-analysis rounds.
+
+### Known limitations
+- `table.map`/`table.filter` are type-checked but not executed
+  (higher-order calls across tiers are the next step).
+- MIR/native reading a module-level exported variable from inside an
+  exported function can resolve to the wrong slot in some shapes
+  (tree-walker is correct); see the report for the repro.
+
+## [0.2.1] — Phase 6 (slice 1): native-tier hardening
+
+### Fixed (all found by the native differential suite)
+- `irrt_val_bool` / `irrt_val_float` still had by-value signatures
+  from before the pointer-ABI rework: every comparison read the
+  pointer bits as the payload, so `4 > 5` was `true` and every
+  `while i <= n` loop hung forever (native tier).
+- ipairs loop value variables were typed as the element type, but
+  the iterator protocol assigns nil on the exiting iteration; the
+  unboxed int slot turned that nil into `0` and `p ~= nil` never
+  terminated. Value variables are now `Opt(elem)` with flow
+  narrowing to `elem` inside the body (front end, all tiers).
+- `copy(x)` leaked/double-cloned through the argv buffer; it is now
+  a pure borrow + fresh deep copy (interpreter semantics).
+- Read-only builtins (`copy`/`ipairs`/`tostring`/`tonumber`/
+  `type_of`) borrow their arguments; `print` and user functions
+  consume + release them (parameter-mode table in MEMORY_MODEL §2).
+- `ir build` raced on a fixed `libir_rt.a` path when builds ran
+  concurrently; the runtime archive now gets a unique name per link.
+- The native differential harness itself: absolute per-process
+  output paths, and build diagnostics concatenated with the
+  program's runtime output (compile-time vs run-time detection
+  sites now compare correctly).
+
+### Known issues (marked `-- skip-native`)
+- `iterate-copy.ir` and `examples/sieve.ir` exit with a correct
+  output but report a leaked array at exit (IR0620) on the native
+  tier; root cause narrowed to the `Stmt::Assign` Copy-clone
+  lifetime, minimal repro preserved in the report.
+
+### Tests
+- 107/107 green, including the now-green 3-way native differential
+  suite (run-pass + panics + examples) and the 2-way interpreter
+  differential suite.
+
+## [0.2.0] — Phase 5: native compiler (Cranelift)
+
+### Added
+- `ir build FILE.ir [--release] [-o NAME]`: compile to a standalone
+  native executable. Cranelift (0.122) lowers the checked MIR to an
+  object file; the system `cc` links it with the embedded
+  `libir_rt.a` runtime. Debug profile (default) enables the leak
+  registry (IR0620 at exit); `--release` optimizes (`opt_level=speed`)
+  and disables tracking.
+- `ir-rt` crate: native runtime — 16-byte tagged `Val`, refcounted
+  arrays/records/strings mirroring the interpreter's `Rc` semantics,
+  the full checked operation set (overflow IR0601, div-by-zero
+  IR0602, OOB IR0603 with creation-site notes, moved-value IR0382,
+  unknown-field IR0410) with byte-identical diagnostic rendering
+  from the embedded `IRR_SRC`/`IRR_SITES` source+span table, leak
+  registry, 512-frame depth budget (IR0605), and the `irr_boot`
+  entry shim.
+- `ir-codegen` crate: MIR→Cranelift lowering. Pointer ABI (all Vals
+  through `*const/*mut` stack slots — no struct-by-value ABI
+  hazards), unboxed int/float/bool locals (inline checked int
+  arithmetic, IEEE float ops), per-function arity+depth prologue,
+  move poisoning, epilogue slot release, uniform
+  `fn(argc, argv, ret)` user-function ABI.
+- Flow-sensitive nil-narrowing in the analyzer (SPEC §2.5):
+  `if x ~= nil then` now types `x` as `T` inside the arm (and the
+  else-arm of `x == nil`). Previously only documented, not enforced.
+- `IR0620` leak-at-exit diagnostic (code, explain entry, renderer).
+- `tests/diff_native.rs`: native-vs-interpreter differential harness
+  (run-pass + panics + examples; byte-identical stdout/exit code,
+  stderr modulo the file path).
+
+### Fixed
+- MIR lowering: branch conditions (`if t then`, `while r do`,
+  `repeat ... until`) borrowed owning values instead of moving them
+  (they poisoned the value and diverged from the tree-walker).
+- Native tier bugs found while bringing up codegen: I64X2 vector
+  `iconst` (verifier), prologue/entry-block collision (dedicated
+  prologue block), `irrt_check_arity` argument types, missing `ret`
+  buffer in `irr_boot`→`irr_main` (garbage pointer crash), RecPair
+  24-byte stride, leaked clones for branch conditions and `#xs`.
+
+### Known gaps (honest)
+- The native differential suite currently FAILS on several cases
+  while the underlying programs run correctly when built manually:
+  the harness invokes `ir build` in a way that still needs debugging
+  (environment/path), and two real divergences are being fixed
+  (`copy-is-a-word.ir` exits 101 natively; `class.ir` method idiom).
+- `--emit=asm`, `--sanitize`, release-profile benchmarks vs Rust
+  (bench/ suite), Windows linking story: NOT implemented in this
+  phase slice; documented in the release notes.
+
+# Changelog
+
+## 0.1.0 — Phase 4: MIR interpreter + differential testing
+
+### Added
+- ir-mir/src/interp.rs: executes the lowered MIR with the exact
+  checked-memory semantics of the tree-walker (same values, same
+  panic texts, same OOB/append rules, same budgets)
+- `ir run --backend=tree|mir` (default tree; UI snapshots pinned to
+  the tree-walker)
+- differential test suite (tests/diff_backends.rs): every UI
+  run-pass/panics case and every example must produce byte-identical
+  stdout/stderr/exit codes on both backends
+- fuzz smoke now diffs both backends on every clean program
+
+### Fixed
+- MIR: finish() overwrote function bodies sealed by explicit returns
+  (bodies lowered to nothing); loop-exit placeholder self-loops hung
+  programs (sieve); borrowing uses (#xs, copy, comparisons, reads,
+  read-mode args) wrongly moved; plain function calls failed to
+  resolve (IR0304)
+- HIR: `local function f` could not recurse (body saw a blank scope);
+  local-function FnInfos were re-pushed per analysis round desyncing
+  function ids; recursion.ir had silently failed since Phase 2 (its
+  snapshot recorded the compile error as expected output) — now runs
+- IR0384: whole-record reads count as uses of a partially-moved record
+
+
+## 0.1.0 — Phase 3: MIR (lowering, drop elaboration, ownership analyses)
+
+### Added
+- ir-mir crate: place-based MIR (CFG basic blocks, single-def temps,
+  Copy/Move operands), HIR→MIR lowering for all structured control
+  flow, drop elaboration (scope exits, loop bodies, break/continue/
+  return), `--emit=mir` dump
+- IR0390 definite initialization: forward dataflow to fixpoint,
+  intersection meet (static rejection in check/run)
+- IR0384 partial moves: field move-out + whole-record use, with
+  move-site and use-site labels; field write re-initializes
+- IR0502 iterator invalidation: mutation of the iterated root inside
+  the loop cycle, with loop-read-site and mutation-site labels
+- fuzz smoke now lowers + analyzes MIR for every clean program
+- 5 UI cases (37 total); 14 ir-mir unit tests; 89 workspace tests
+
+### Fixed
+- HIR globals table accumulated duplicate entries across analysis
+  rounds (loop vars hoisted once per round) — truncated to the
+  hoisted set before the final rounds
+- MIR block ids and slot binding discipline rewritten (entry block
+  pre-allocated, ids == indices, slots mirror HIR tables)
+
+
+## 0.1.0 — Phase 2: checked-memory interpreter + `ir` CLI
+
+### Added
+- ir-interp: tree-walking checked-memory interpreter — move poisoning
+  (IR0382 at run time), overflow (IR0601), divide-by-zero (IR0602),
+  out-of-range write with creation-site note (IR0603), recursion
+  budget (IR0605, 512), global step budget (5M), class idiom,
+  ipairs snapshots, `local function`, structural equality
+- ir-driver: `ir run|check|explain`, `--show-modes`, `--emit=tokens|ast`,
+  `--time`, `--error-format=json`, `--color`, `--deny-warnings`;
+  exit codes 0/1/101; diagnostics on stderr; SIGPIPE-safe
+- tests/ui: rustc-style snapshot harness (IRR_UI_BLESS=1), 32 cases
+  across compile-fail / run-pass / panics / memory
+- fuzz smoke: 200 randomized cases; found + fixed a parser resync
+  hang on stray block terminators (`end`/`else` at top level)
+- examples/: 8 verified programs; CI runs them per push
+- CI: test → win/linux release matrix → packaging placeholder
+- 36 documented error codes (docs/ERRORS.md)
+
+### Fixed
+- parser: recovery no longer treats `end`/`else`/`elseif`/`until` as
+  sync points (hang on `end \n else`)
+- hir: locals truncated between analysis rounds (index drift); loop
+  vars / `drop` / `local` declarations now recorded in resolutions;
+  break/continue outside a loop is IR0008/IR0009; int `/` int is
+  integer division; `{}` and positional tables are arrays; string
+  indexing yields `string?`
+
+## 0.1.0 — Phase 0 + Phase 1 (partial)
+
+### Phase 0 (design, complete)
+- docs/SPEC.md: full EBNF grammar, type system, ownership/move rules,
+  drop order, integer semantics, panics, modules outline, stdlib outline
+- docs/SYNTAX.md: answers to all 10 open syntax questions with
+  alternatives + 12 full example programs
+- docs/MEMORY_MODEL.md: per-mode guarantees, leak policy (`shared`
+  cycles reported in checked modes), the cannot-express list
+- docs/ARCHITECTURE.md: crate graph, MIR design, Cranelift decision
+  with comparison table
+- docs/target-diagnostics/: 40 target diagnostic files
+
+### Phase 1 (front end MVP)
+- ir-span: FileId/Span/SourceMap, char-count columns, UTF-8 safe
+- ir-diag: stable IRxxxx codes, Diagnostic values with primary +
+  secondary labels, multi-line spans, notes/helps, machine-applicable
+  suggestions, rustc-style terminal renderer (NO_COLOR aware), JSON
+  renderer, explain DB (exhaustiveness unit-tested)
+- ir-lexer: Lua 5.4 tokens + compound assignment, levelled long
+  comments/strings, full error recovery, never panics
+- ir-parser: recursive descent + Pratt, Lua precedence, statement
+  recovery with error budget, methods (`A:b`), enum `type` decls,
+  `is` expressions, `continue`, `drop`
+- ir-hir: block-scope resolution with hoisting, record/array/optional
+  inference, return-type inference, call-site→parameter propagation,
+  inferred parameter modes (read/mutate/consume), use-after-move
+  checking incl. consume-mode call arguments, `copy()` validation,
+  did-you-mean suggestions (variables, fields, methods)
+
+### Known limitations
+- IR0502 iterator invalidation: target only, check lands with MIR (P3)
+- Closures parsed, rejected until Phase 2
+- Recursive functions keep Unknown types (no fixpoint through cycles)
+- Definite-initialization check lands with MIR (P3)
+- ir-interp / ir-driver / UI harness / CI port: next session

@@ -1,0 +1,10 @@
+error[IR0503]: `xs` is moved while the loop is still reading it
+  --> crates/ir-driver/tests/ui/memory/borrow-conflict-move.ir:5:5
+   |
+ 4 | for k, v in ipairs(xs) do
+   |                    - the iteration borrows `xs` from here
+ 5 |     sink = xs
+   |     ^^^ `xs` is moved here, inside the iteration
+   |
+   = help: finish the loop first, or iterate over a copy: `for i, v in ipairs(copy(xs)) do`
+error: could not compile due to 1 previous error

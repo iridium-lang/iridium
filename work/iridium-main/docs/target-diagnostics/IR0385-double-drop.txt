@@ -1,0 +1,10 @@
+-- target diagnostic: IR0385_double_drop [phase 3]
+error[IR0385]: `f` is dropped a second time here
+  --> main.ir:6:5
+   |
+ 4 | drop(f)
+   | ------ `f` was released here
+ 6 | drop(f)
+   | ^^^^^^ and again here
+   |
+   = help: remove one of the two `drop` calls

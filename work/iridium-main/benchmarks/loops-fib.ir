@@ -1,0 +1,21 @@
+-- bench: integer + call-heavy loop (fibonacci, iterative)
+local function fib(n)
+    local a = 0
+    local b = 1
+    local i = 0
+    while i < n do
+        local t = a + b
+        a = b
+        b = t
+        i = i + 1
+    end
+    return a
+end
+
+local r = 0
+local i = 0
+while i < 4000 do
+    r = fib(60) % 1000
+    i = i + 1
+end
+print(r)

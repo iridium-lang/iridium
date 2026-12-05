@@ -1,0 +1,5 @@
+local s = "héllo"
+print(#s)
+print(s[1])
+print("a" .. "b" .. "c")
+print(tonumber("42"))

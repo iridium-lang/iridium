@@ -1,0 +1,10 @@
+-- target diagnostic: IR0301_integer_float_mix [phase 1]
+error[IR0301]: `int` and `float` cannot be added directly
+  --> main.ir:2:13
+   |
+ 2 | local x = 1 + 1.5
+   |             - ^-- this is a float
+   |             |
+   |             this is an int
+   |
+   = help: make both the same kind: `1.0 + 1.5` (float) or use `toint(1.5)` if you meant integer math

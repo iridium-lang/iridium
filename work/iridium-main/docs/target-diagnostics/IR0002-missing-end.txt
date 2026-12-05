@@ -1,0 +1,9 @@
+-- target diagnostic: IR0002_missing_end [phase 1]
+error[IR0002]: this `end` is missing: the block opened here is never closed
+  --> main.ir:2:14
+   |
+ 2 | if x > 5 then
+   |           -- the block starts here
+ 3 |     print(x)
+   |
+   = help: add `end` on its own line after the last statement of the block

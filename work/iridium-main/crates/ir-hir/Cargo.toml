@@ -1,0 +1,13 @@
+[package]
+name = "ir-hir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Iridium HIR: name resolution, type inference, parameter modes, move checking"
+
+[dependencies]
+ir-span = { path = "../ir-span" }
+ir-diag = { path = "../ir-diag" }
+ir-lexer = { path = "../ir-lexer" }
+ir-parser = { path = "../ir-parser" }

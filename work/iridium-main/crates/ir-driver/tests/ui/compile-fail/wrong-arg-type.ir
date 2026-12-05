@@ -1,0 +1,6 @@
+function deposit(acct, amount)
+    acct.balance = acct.balance + amount
+end
+local a = { owner = "x", balance = 0 }
+deposit(a, "50")
+print(a.balance)

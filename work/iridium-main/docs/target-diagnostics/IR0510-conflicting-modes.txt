@@ -1,0 +1,10 @@
+-- target diagnostic: IR0510_conflicting_modes [phase 3]
+error[IR0510]: `deposit` changes `a` in place, but `a` is already being read
+  --> main.ir:6:1
+   |
+ 5 | local s = a.balance
+   |           -------- `a` is read here (the read lasts until line 7)
+ 6 | deposit(a, 10)
+   | ^^^^^^^^ changes `a` while that read is still live
+   |
+   = help: compute `s` after the call, or pass a copy: `deposit(copy(a), 10)`

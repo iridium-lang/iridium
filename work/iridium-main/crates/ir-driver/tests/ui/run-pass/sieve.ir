@@ -1,0 +1,12 @@
+local flags = {}
+for i = 1, 30 do flags[i] = true end
+local primes = {}
+for i = 2, 30 do
+    if flags[i] then
+        primes[#primes + 1] = i
+        for j = i * i, 30, i do
+            flags[j] = false
+        end
+    end
+end
+print(primes[1], primes[2], primes[10])

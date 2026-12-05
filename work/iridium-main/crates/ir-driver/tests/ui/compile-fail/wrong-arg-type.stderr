@@ -1,0 +1,6 @@
+error[IR0604]: `+` cannot be applied to int and string
+  --> crates/ir-driver/tests/ui/compile-fail/wrong-arg-type.ir:2:20
+   |
+ 2 |     acct.balance = acct.balance + amount
+   |                    ^^^^^^^^^^^^^^^^^^^^
+error: could not compile due to 1 previous error

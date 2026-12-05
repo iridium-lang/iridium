@@ -1,0 +1,7 @@
+local xs = { 1, 2 }
+local function keep(v)
+    local storage = { inner = v }
+    return storage
+end
+keep(xs)
+print(xs[1])

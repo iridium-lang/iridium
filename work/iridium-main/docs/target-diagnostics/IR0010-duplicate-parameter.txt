@@ -1,0 +1,10 @@
+-- target diagnostic: IR0010_duplicate_parameter [phase 1]
+error[IR0010]: the parameter name `x` is used twice in this function
+  --> main.ir:1:26
+   |
+ 1 | function area(x, x) return x * x end
+   |                -  ^ first use
+   |                   |
+   |                   second use
+   |
+   = help: give each parameter its own name

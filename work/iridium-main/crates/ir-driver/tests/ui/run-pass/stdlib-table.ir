@@ -1,0 +1,18 @@
+-- table namespace: insert/remove/sort/concat/contains/reverse,
+-- dotted + method forms
+local xs = { 3, 1 }
+table.insert(xs, 2)
+xs:insert(9)
+print(#xs)
+print(table.concat(xs, "-"))
+print(xs:concat(","))
+local removed = table.remove(xs, 1)
+print(removed)
+print(xs[1])
+table.sort(xs)
+print(table.concat(xs, ","))
+table.reverse(xs)
+print(xs:concat())
+print(table.contains(xs, 3))
+print(table.contains({ 1, 2 }, 5))
+print(table.concat({ "a", "b" }, "+" , 2))

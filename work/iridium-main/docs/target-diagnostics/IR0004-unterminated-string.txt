@@ -1,0 +1,8 @@
+-- target diagnostic: IR0004_unterminated_string [phase 1]
+error[IR0004]: this string is never closed
+  --> main.ir:7:13
+   |
+ 7 | print("hello
+   |       ^^^^^^ the string opens here and never ends
+   |
+   = help: add the closing `"` — to include a quote, escape it: `\"`

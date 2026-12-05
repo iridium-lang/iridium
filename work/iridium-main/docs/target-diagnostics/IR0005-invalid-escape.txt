@@ -1,0 +1,8 @@
+-- target diagnostic: IR0005_invalid_escape [phase 1]
+error[IR0005]: unknown escape `\q` in this string
+  --> main.ir:1:8
+   |
+ 1 | local s = "ab\qc"
+   |            ^^ not a valid escape sequence
+   |
+   = help: valid escapes are \n \t \r \\ \" \' \0 \u{...}

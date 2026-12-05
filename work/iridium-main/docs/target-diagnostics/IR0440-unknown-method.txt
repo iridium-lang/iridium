@@ -1,0 +1,8 @@
+-- target diagnostic: IR0440_unknown_method [phase 1]
+error[IR0440]: the record `{ owner: string, balance: int }` has no method `withdraw`
+  --> main.ir:7:4
+   |
+ 7 | a:withdraw(10)
+   |    ^^^^^^^^ not defined on `Account`
+   |
+   = help: did you mean `deposit`? Defined methods: `deposit`, `describe`

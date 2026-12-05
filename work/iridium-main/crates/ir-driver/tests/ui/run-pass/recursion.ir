@@ -1,0 +1,5 @@
+local function count(n)
+    if n == 0 then return 0 end
+    return 1 + count(n - 1)
+end
+print(count(100))

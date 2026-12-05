@@ -1,0 +1,10 @@
+error[IR0410]: this record has no field `balnce`
+  --> crates/ir-driver/tests/ui/compile-fail/unknown-field.ir:2:9
+   |
+ 2 | print(a.balnce)
+   |         ^^^^^ no field `balnce`
+   |       - this value is a { balance: int, owner: string }
+   |
+   = help: did you mean `balance`?
+   note: fields: `balance`, `owner`
+error: could not compile due to 1 previous error

@@ -1,0 +1,8 @@
+-- target diagnostic: IR0009_continue_outside_loop [phase 1]
+error[IR0009]: `continue` is not inside a loop
+  --> main.ir:3:5
+   |
+ 3 |     continue
+   |     ^^^^^^^^ nothing to skip to here
+   |
+   = help: move it inside a `for` or `while` block

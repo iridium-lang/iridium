@@ -1,0 +1,9 @@
+-- target diagnostic: IR0106_missing_public_annotation [phase 2]
+warning[IRW0106]: exported function `parse` has no type annotations
+  --> main.ir:1:10
+   |
+ 1 | function parse(text)
+   |          ^^^^^ parameters and return type are inferred, not written
+   |
+   = help: library functions should say what they take and return:
+           `function parse(text: string): int?`

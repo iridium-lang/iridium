@@ -1,0 +1,11 @@
+-- target diagnostic: IR0502_mutate_during_iteration [phase 3]
+error[IR0502]: cannot change `list` while the loop is still reading it
+  --> main.ir:4:9
+   |
+ 2 | for i, item in ipairs(list) do
+   |                       ---- `list` is being read by this loop
+ 3 |     if item == 0 then
+ 4 |         list:remove(i)
+   |         ^^^^^^^^^^^^^^ `list` is changed here
+   |
+   = help: build a new list instead, or collect the positions first and remove them after the loop

@@ -1,0 +1,4 @@
+local name = "ada"
+if name < 10 then
+    print("less")
+end

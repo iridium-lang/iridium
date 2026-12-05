@@ -1,0 +1,7 @@
+("(" @open ")" @close)
+("[" @open "]" @close)
+("{" @open "}" @close)
+("do" @open "end" @close)
+("then" @open "end" @close)
+("repeat" @open "until" @close)
+("function" @open "end" @close)

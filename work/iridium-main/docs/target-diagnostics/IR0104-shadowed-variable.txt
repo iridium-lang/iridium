@@ -1,0 +1,10 @@
+-- target diagnostic: IR0104_shadowed_variable [phase 1]
+warning[IRW0104]: `x` declared here shadows an outer `x`
+  --> main.ir:6:11
+   |
+ 2 | local x = 1
+   |       - outer `x` declared here
+ 6 | for x = 1, 10 do
+   |     ^ shadows it
+   |
+   = help: rename the loop variable if you need both, e.g. `for i = 1, 10 do`

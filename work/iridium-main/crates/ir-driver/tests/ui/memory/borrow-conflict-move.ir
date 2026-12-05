@@ -1,0 +1,7 @@
+-- Phase 8 IR0503: moving a value while an iteration still borrows it
+local xs = { 1, 2, 3 }
+local sink
+for k, v in ipairs(xs) do
+    sink = xs
+    print(v)
+end

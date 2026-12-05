@@ -1,0 +1,10 @@
+-- target diagnostic: IR0384_partially_moved [phase 1]
+error[IR0384]: the field `owner` was moved out, so the whole record cannot be used
+  --> main.ir:4:9
+   |
+ 3 | local o = r.owner
+   |             ----- `owner` moved out of `r` here
+ 4 | print(r.balance)
+   |         ^^^^^^^^ `balance` is still there, but `r` as a whole is not complete
+   |
+   = help: use the remaining fields by name, or `copy(r)` first

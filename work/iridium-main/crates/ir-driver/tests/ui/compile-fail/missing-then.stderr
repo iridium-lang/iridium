@@ -1,0 +1,13 @@
+error[IR0001]: expected `then` after the if condition, found `do`
+  --> crates/ir-driver/tests/ui/compile-fail/missing-then.ir:1:10
+   |
+ 1 | if x > 5 do
+   |          ^ `do` does not belong here
+error[IR0101]: `x` is not defined
+  --> crates/ir-driver/tests/ui/compile-fail/missing-then.ir:1:4
+   |
+ 1 | if x > 5 do
+   |    ^ not defined before this line
+   |
+   = help: define it first with `local`
+error: could not compile due to 2 previous errors

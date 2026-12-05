@@ -1,0 +1,10 @@
+-- target diagnostic: IR0007_unexpected_character [phase 1]
+error[IR0007]: unexpected character `;` — statements are not separated by semicolons
+  --> main.ir:4:11
+   |
+ 4 | print(x); print(y)
+   |          ^ one statement per line is enough
+   |
+   = help: put each statement on its own line
+   |
+note: a lone `;` is allowed as an empty statement, but two statements cannot share a line this way

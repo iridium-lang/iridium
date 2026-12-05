@@ -1,0 +1,9 @@
+error[IR0301]: `int` and `float` cannot be combined directly
+  --> crates/ir-driver/tests/ui/compile-fail/int-float-mix.ir:1:11
+   |
+ 1 | local x = 1 + 1.5
+   |           ^^^^^^ this is a int
+   |               -- this is a float
+   |
+   = help: make both the same kind: `1.0 + 1.5` (float)
+error: could not compile due to 1 previous error

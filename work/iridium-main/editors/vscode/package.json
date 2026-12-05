@@ -1,0 +1,90 @@
+{
+  "name": "iridium",
+  "displayName": "Iridium",
+  "description": "Iridium language support: syntax highlighting, snippets, hover docs, and fuzzy dropdown autocomplete",
+  "version": "0.5.0",
+  "publisher": "iridium-lang",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/corecommit/iridium"
+  },
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Snippets"
+  ],
+  "keywords": [
+    "iridium",
+    "ir",
+    "lua"
+  ],
+  "activationEvents": [
+    "onLanguage:iridium"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "iridium",
+        "aliases": [
+          "Iridium",
+          "iridium",
+          "ir"
+        ],
+        "extensions": [
+          ".ir"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "iridium",
+        "scopeName": "source.iridium",
+        "path": "./syntaxes/iridium.tmLanguage.json"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "iridium",
+        "path": "./snippets/iridium.json"
+      }
+    ],
+    "configuration": {
+      "title": "Iridium",
+      "properties": {
+        "iridium.compilerPath": {
+          "type": "string",
+          "default": "ir",
+          "description": "Path to the Iridium (`ir`) compiler executable used for diagnostics."
+        },
+        "iridium.diagnostics.enable": {
+          "type": "boolean",
+          "default": true,
+          "description": "Run `ir check` on save/open when the `ir` compiler is available."
+        }
+      }
+    },
+    "configurationDefaults": {
+      "[iridium]": {
+        "editor.quickSuggestions": {
+          "other": true,
+          "comments": false,
+          "strings": false
+        },
+        "editor.suggestOnTriggerCharacters": true,
+        "editor.snippetSuggestions": "inline",
+        "editor.suggest.snippetsPreventQuickSuggestions": false,
+        "editor.wordBasedSuggestions": "off",
+        "editor.tabSize": 4
+      }
+    }
+  },
+  "homepage": "https://iridium-lang.github.io",
+  "bugs": {
+    "url": "https://github.com/corecommit/iridium/issues"
+  }
+}

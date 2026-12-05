@@ -1,0 +1,12 @@
+error[IR0384]: `r` is missing `r.owner` because a field was moved out of it
+  --> crates/ir-driver/tests/ui/memory/partial-move-whole-use.ir:3:1
+   |
+ 1 | local r = { owner = "Ada", balance = 0 }
+   |       - `r` is declared here
+ 2 | local o = r.owner
+   |           ------ `r.owner` was moved here
+ 3 | consume(r)
+   | ^^^^^^^^^ `r` is used as a whole here
+   |
+   = help: move the whole record instead, or copy the field: `local o = copy(r.owner)`
+error: could not compile due to 1 previous error

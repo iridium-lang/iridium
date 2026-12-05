@@ -1,0 +1,12 @@
+-- Each statement here demonstrates one runtime check. The program
+-- stops at the first panic with a rustc-style diagnostic + exit 101.
+-- Run it repeatedly, advancing the start line, to see each one.
+
+local max = 9223372036854775807
+print(max + 1)                          -- IR0601: overflow
+
+-- local xs = { 10, 20, 30 }
+-- xs[7] = 1                            -- IR0603: write out of range
+
+-- local c = 0
+-- print(10 / c)                        -- IR0602: divide by zero

@@ -1,0 +1,8 @@
+-- target diagnostic: IR0410_unknown_field [phase 1]
+error[IR0410]: the record `{ owner: string, balance: int }` has no field `balnce`
+  --> main.ir:4:9
+   |
+ 4 | print(a.balnce)
+   |         ^^^^^^ no such field
+   |
+   = help: did you mean `balance`?

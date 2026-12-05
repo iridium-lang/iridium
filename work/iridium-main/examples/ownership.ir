@@ -1,0 +1,10 @@
+-- Ownership in one screen: move by default, copy is a word.
+local a = { 1, 2, 3 }
+
+local b = copy(a)                       -- explicit deep copy
+b[1] = 99
+print(a[1], b[1])                       -- 1 99
+
+-- local c = a                          -- would MOVE a: using a afterwards
+-- print(a[1])                          -- is error IR0382 at compile time
+print("a is still usable:", #a)         -- 3

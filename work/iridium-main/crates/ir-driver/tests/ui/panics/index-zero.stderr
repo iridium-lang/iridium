@@ -1,0 +1,13 @@
+error[IR0603]: index 0 is out of range (the array has 3 elements, valid 1..3)
+  --> crates/ir-driver/tests/ui/panics/index-zero.ir:2:1
+   |
+ 2 | xs[0] = 1
+   | ^^^^ accessed here
+  --> crates/ir-driver/tests/ui/panics/index-zero.ir:1:12
+   |
+ 1 | local xs = { 10, 20, 30 }
+   |            ^^^^^^^^^^^^^ the array was created here
+   |
+   = help: check the range first: `if i >= 1 and i <= #xs then ... end`
+   note: the array was created with 3 elements
+error: could not compile due to 1 previous error

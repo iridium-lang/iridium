@@ -1,0 +1,9 @@
+error[IR0604]: array elements must all have the same type
+  --> crates/ir-driver/tests/ui/compile-fail/heterogeneous-array.ir:1:17
+   |
+ 1 | local xs = { 1, "two", 3 }
+   |                 ^^^^ this is a string
+   |                 ---- this is a int
+   |
+   = help: arrays hold one kind of value; use a record for different kinds
+error: could not compile due to 1 previous error

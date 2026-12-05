@@ -1,0 +1,7 @@
+local names = { "Ada", "Alan" }
+local first = names[3]
+print(first or "nobody")
+local second = names[2]
+if second ~= nil then
+    print(second)
+end

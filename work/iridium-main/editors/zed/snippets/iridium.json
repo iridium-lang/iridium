@@ -1,0 +1,159 @@
+{
+  "Function": {
+    "prefix": "function",
+    "body": [
+      "function ${1:name}(${2:args})",
+      "\t${0:-- body}",
+      "end"
+    ],
+    "description": "Define a function"
+  },
+  "Local Function": {
+    "prefix": "lfun",
+    "body": [
+      "local function ${1:name}(${2:args})",
+      "\t${0:-- body}",
+      "end"
+    ],
+    "description": "Define a local function"
+  },
+  "Method": {
+    "prefix": "method",
+    "body": [
+      "function ${1:Type}:${2:method}(${3:args})",
+      "\t${0:-- body}",
+      "end"
+    ],
+    "description": "Define a namespace method"
+  },
+  "Class / Namespace": {
+    "prefix": "class",
+    "body": [
+      "local ${1:Name} = {}",
+      "",
+      "function ${1:Name}.new(${2:args})",
+      "\treturn { ${3:field = value} }",
+      "end",
+      "",
+      "$0"
+    ],
+    "description": "Iridium table-namespace class idiom"
+  },
+  "If": {
+    "prefix": "if",
+    "body": [
+      "if ${1:cond} then",
+      "\t${0:-- body}",
+      "end"
+    ],
+    "description": "If statement"
+  },
+  "If-Else": {
+    "prefix": "ifelse",
+    "body": [
+      "if ${1:cond} then",
+      "\t${2:-- then}",
+      "else",
+      "\t${0:-- else}",
+      "end"
+    ],
+    "description": "If-else statement"
+  },
+  "For Numeric": {
+    "prefix": "for",
+    "body": [
+      "for ${1:i} = ${2:1}, ${3:n} do",
+      "\t${0:-- body}",
+      "end"
+    ],
+    "description": "Numeric for loop"
+  },
+  "For ipairs": {
+    "prefix": "forin",
+    "body": [
+      "for ${1:i}, ${2:v} in ipairs(${3:xs}) do",
+      "\t${0:-- body}",
+      "end"
+    ],
+    "description": "Iterate array with ipairs"
+  },
+  "While": {
+    "prefix": "while",
+    "body": [
+      "while ${1:cond} do",
+      "\t${0:-- body}",
+      "end"
+    ],
+    "description": "While loop"
+  },
+  "Repeat": {
+    "prefix": "repeat",
+    "body": [
+      "repeat",
+      "\t${0:-- body}",
+      "until ${1:cond}"
+    ],
+    "description": "Repeat-until loop"
+  },
+  "Match": {
+    "prefix": "match",
+    "body": [
+      "match ${1:value} with",
+      "case ${2:Variant} then ${3:result}",
+      "else ${0:default}",
+      "end"
+    ],
+    "description": "Exhaustive match statement"
+  },
+  "Type": {
+    "prefix": "type",
+    "body": "type ${1:Name} = ${2:VariantA}(${3:field: type}) | ${4:VariantB}",
+    "description": "Define a tagged union type"
+  },
+  "print": { "prefix": "print", "body": "print(${1:value})", "description": "Print values to stdout" },
+  "tostring": { "prefix": "tostring", "body": "tostring(${1:value})", "description": "Convert value to string" },
+  "tonumber": { "prefix": "tonumber", "body": "tonumber(${1:text})", "description": "Parse string to number or nil" },
+  "copy": { "prefix": "copy", "body": "copy(${1:value})", "description": "Deep copy owned value" },
+  "type_of": { "prefix": "type_of", "body": "type_of(${1:value})", "description": "Get runtime type name" },
+  "require": { "prefix": "require", "body": "require(\"${1:./module}\")", "description": "Import local module" },
+  "shared": { "prefix": "shared", "body": "shared(${1:value})", "description": "Create reference-counted shared handle" },
+  "fail": { "prefix": "fail", "body": "fail(\"${1:message}\")", "description": "Return typed failure" },
+  "string.len": { "prefix": "string.len", "body": "string.len(${1:s})", "description": "Code point count of string" },
+  "string.sub": { "prefix": "string.sub", "body": "string.sub(${1:s}, ${2:i}, ${3:j})", "description": "1-based code-point substring" },
+  "string.upper": { "prefix": "string.upper", "body": "string.upper(${1:s})", "description": "Uppercase string" },
+  "string.lower": { "prefix": "string.lower", "body": "string.lower(${1:s})", "description": "Lowercase string" },
+  "string.rep": { "prefix": "string.rep", "body": "string.rep(${1:s}, ${2:n})", "description": "Repeat string n times" },
+  "string.find": { "prefix": "string.find", "body": "string.find(${1:s}, ${2:pattern})", "description": "Find pattern in string" },
+  "string.format": { "prefix": "string.format", "body": "string.format(${1:fmt}, ${2:args})", "description": "Format string with {} placeholders" },
+  "string.byte": { "prefix": "string.byte", "body": "string.byte(${1:s}, ${2:i})", "description": "Code point at index" },
+  "string.char": { "prefix": "string.char", "body": "string.char(${1:code})", "description": "String from Unicode code point" },
+  "string.starts": { "prefix": "string.starts", "body": "string.starts(${1:s}, ${2:prefix})", "description": "Check string prefix" },
+  "string.ends": { "prefix": "string.ends", "body": "string.ends(${1:s}, ${2:suffix})", "description": "Check string suffix" },
+  "string.trim": { "prefix": "string.trim", "body": "string.trim(${1:s})", "description": "Trim surrounding whitespace" },
+  "string.split": { "prefix": "string.split", "body": "string.split(${1:s}, ${2:sep})", "description": "Split string into array" },
+  "math.pi": { "prefix": "math.pi", "body": "math.pi", "description": "Pi constant (3.14159...)" },
+  "math.e": { "prefix": "math.e", "body": "math.e", "description": "Euler's number (2.71828...)" },
+  "math.abs": { "prefix": "math.abs", "body": "math.abs(${1:x})", "description": "Absolute value" },
+  "math.floor": { "prefix": "math.floor", "body": "math.floor(${1:x})", "description": "Floor to integer" },
+  "math.ceil": { "prefix": "math.ceil", "body": "math.ceil(${1:x})", "description": "Ceil to integer" },
+  "math.sqrt": { "prefix": "math.sqrt", "body": "math.sqrt(${1:x})", "description": "Square root" },
+  "math.min": { "prefix": "math.min", "body": "math.min(${1:a}, ${2:b})", "description": "Minimum value" },
+  "math.max": { "prefix": "math.max", "body": "math.max(${1:a}, ${2:b})", "description": "Maximum value" },
+  "math.pow": { "prefix": "math.pow", "body": "math.pow(${1:base}, ${2:exp})", "description": "Exponentiation" },
+  "math.sin": { "prefix": "math.sin", "body": "math.sin(${1:x})", "description": "Sine (radians)" },
+  "math.cos": { "prefix": "math.cos", "body": "math.cos(${1:x})", "description": "Cosine (radians)" },
+  "math.tan": { "prefix": "math.tan", "body": "math.tan(${1:x})", "description": "Tangent (radians)" },
+  "math.random": { "prefix": "math.random", "body": "math.random(${1:low}, ${2:high})", "description": "Pseudo-random number" },
+  "math.random_seed": { "prefix": "math.random_seed", "body": "math.random_seed(${1:seed})", "description": "Seed PRNG" },
+  "math.checked_add": { "prefix": "math.checked_add", "body": "math.checked_add(${1:a}, ${2:b})", "description": "Checked int addition (nil on overflow)" },
+  "math.checked_sub": { "prefix": "math.checked_sub", "body": "math.checked_sub(${1:a}, ${2:b})", "description": "Checked int subtraction (nil on overflow)" },
+  "math.checked_mul": { "prefix": "math.checked_mul", "body": "math.checked_mul(${1:a}, ${2:b})", "description": "Checked int multiplication (nil on overflow)" },
+  "table.insert": { "prefix": "table.insert", "body": "table.insert(${1:xs}, ${2:value})", "description": "Append value to array" },
+  "table.remove": { "prefix": "table.remove", "body": "table.remove(${1:xs}, ${2:index})", "description": "Remove element at 1-based index" },
+  "table.sort": { "prefix": "table.sort", "body": "table.sort(${1:xs})", "description": "Sort array in place" },
+  "table.concat": { "prefix": "table.concat", "body": "table.concat(${1:xs}, ${2:sep})", "description": "Join array elements into string" },
+  "table.map": { "prefix": "table.map", "body": "table.map(${1:xs}, ${2:fn})", "description": "Map function over array" },
+  "table.filter": { "prefix": "table.filter", "body": "table.filter(${1:xs}, ${2:pred})", "description": "Filter array by predicate" },
+  "table.contains": { "prefix": "table.contains", "body": "table.contains(${1:xs}, ${2:value})", "description": "Check if array contains value" },
+  "table.reverse": { "prefix": "table.reverse", "body": "table.reverse(${1:xs})", "description": "Reverse array in place" }
+}

@@ -1,0 +1,8 @@
+-- target diagnostic: IR0302_bad_comparison [phase 1]
+error[IR0302]: cannot compare `string` with `int` using `<`
+  --> main.ir:3:18
+   |
+ 3 | if name < 10 then
+   |         ^  ^^ `string` < `int` has no meaning
+   |
+   = help: compare with a string (`name < "m"`) or convert first (`tonumber(name)`)

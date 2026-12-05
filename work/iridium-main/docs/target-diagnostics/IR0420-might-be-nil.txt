@@ -1,0 +1,12 @@
+-- target diagnostic: IR0420_might_be_nil [phase 1]
+error[IR0420]: `first` might be nil here
+  --> main.ir:7:7
+   |
+ 4 | local first = names[3]
+   |               -------- `names[3]` might be missing, so `first` is a `string?`
+ 5 | if first ~= nil then
+ 6 |     print(first)
+ 7 | print(first)
+   |       ^^^^^ the `if` check only covers lines 5-6
+   |
+   = help: check again here (`if first ~= nil then ... end`) or give a fallback: `first or ""`

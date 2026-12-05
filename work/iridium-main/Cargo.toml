@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ir-span",
+    "crates/ir-diag",
+    "crates/ir-lexer",
+    "crates/ir-parser",
+    "crates/ir-hir",
+    "crates/ir-interp",
+    "crates/ir-mir",
+    "crates/ir-rt",
+    "crates/ir-codegen",
+    "crates/ir-driver",
+]
+
+# Iridium: Lua's syntax, Rust's guarantees.
+# Workspace for the compiler front end, interpreters, native runtime and
+# Cranelift code generator.
+
+[workspace.package]
+version = "0.4.0"
+edition = "2021"
+license = "MIT"
+authors = ["Iridium contributors"]
+
+[profile.release]
+opt-level = 3

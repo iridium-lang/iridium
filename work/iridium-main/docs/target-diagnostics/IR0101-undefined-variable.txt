@@ -1,0 +1,8 @@
+-- target diagnostic: IR0101_undefined_variable [phase 1]
+error[IR0101]: `scroe` is not defined
+  --> main.ir:4:9
+   |
+ 4 | print(scroe)
+   |       ^^^^^ not defined before this line
+   |
+   = help: did you mean `score` (defined on line 2)?

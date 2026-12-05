@@ -1,0 +1,65 @@
+# Iridium — Arch Linux package.
+#
+# Build from a repository checkout:
+#   cd packaging/arch && makepkg -si
+#
+# The PKGBUILD copies the repository it lives in (two levels up), builds
+# the `ir` compiler with cargo, and stages the binary, examples, docs,
+# editor extensions (VS Code .vsix + Zed), and license. The install hook
+# installs the VS Code extension through the editor CLI and prints the
+# documentation URL.
+
+pkgname=iridium
+pkgver=$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$startdir/../../Cargo.toml" | head -n1)
+pkgrel=3
+pkgdesc="Iridium: Lua-like syntax with Rust-like memory safety — interpreter and native compiler"
+arch=('x86_64')
+url="https://iridium-lang.github.io"
+license=('MIT')
+optdepends=('gcc: link native executables produced by ir build')
+makedepends=('rust' 'python')
+install=iridium.install
+source=()
+sha256sums=()
+
+_repo_root="$startdir/../.."
+
+prepare() {
+    rm -rf "$srcdir/iridium"
+    mkdir -p "$srcdir/iridium"
+    # Copy the repository: no git internals, no build output, no packaged
+    # artifacts.
+    tar -C "$_repo_root" \
+        --exclude='./.git' \
+        --exclude='./target' \
+        --exclude='*/target' \
+        --exclude='./dist' \
+        -cf - . | tar -C "$srcdir/iridium" -xf -
+}
+
+build() {
+    cd "$srcdir/iridium"
+    cargo build --release --locked -p ir-driver
+}
+
+package() {
+    cd "$srcdir/iridium"
+
+    install -Dm755 target/release/ir "$pkgdir/usr/bin/ir"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/iridium/LICENSE"
+
+    install -dm755 "$pkgdir/usr/share/doc/iridium"
+    install -m644 README.md docs/*.md "$pkgdir/usr/share/doc/iridium/"
+
+    install -dm755 "$pkgdir/usr/share/iridium/examples"
+    cp -a examples/. "$pkgdir/usr/share/iridium/examples/"
+
+    python3 packaging/arch/make-vsix.py "$srcdir/iridium.vsix"
+    install -Dm644 "$srcdir/iridium.vsix" "$pkgdir/usr/share/iridium/editors/iridium.vsix"
+
+    install -dm755 "$pkgdir/usr/share/iridium/editors/vscode"
+    cp -a editors/vscode/. "$pkgdir/usr/share/iridium/editors/vscode/"
+
+    install -dm755 "$pkgdir/usr/share/iridium/editors/zed"
+    cp -a editors/zed/. "$pkgdir/usr/share/iridium/editors/zed/"
+}

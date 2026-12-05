@@ -1,0 +1,22 @@
+-- table.map / table.filter: higher-order std calls (Phase 8)
+function double(x)
+    return x * 2
+end
+
+local function even(x)
+    return x % 2 == 0
+end
+
+local ns = { 1, 2, 3, 4, 5 }
+local doubled = table.map(ns, double)
+print(#doubled)
+print(doubled[1])
+print(doubled[5])
+
+local evens = table.filter(ns, even)
+print(#evens)
+print(evens[1])
+print(evens[2])
+
+-- a top-level function used as a value
+print(double)

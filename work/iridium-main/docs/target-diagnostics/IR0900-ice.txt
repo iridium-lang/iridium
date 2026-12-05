@@ -1,0 +1,10 @@
+-- target diagnostic: IR0900_ice [phase 1]
+error[IR0900]: internal compiler error: this is a bug in Iridium, not in your code
+  --> main.ir:5:1
+   |
+ 5 | <the construct that triggered it>
+   | ^^^^
+   |
+thread 'main' panicked at 'invariant violated: place index out of range'
+   = help: please report this at https://github.com/example/iridium/issues
+           and include the source file plus the note above

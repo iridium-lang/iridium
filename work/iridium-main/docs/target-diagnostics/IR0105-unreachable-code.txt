@@ -1,0 +1,9 @@
+-- target diagnostic: IR0105_unreachable_code [phase 1]
+warning[IRW0105]: this code can never run
+   --> main.ir:7:5
+    |
+  5 |     return "done"
+    |     ------------- the function returns here
+  6 |
+  7 |     print("after")
+    |     ^^^^^^^^^^^^^^ unreachable

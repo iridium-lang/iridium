@@ -1,0 +1,11 @@
+-- module: exports are top-level non-local (SPEC §9)
+version = "1.0"
+local secret = "hidden"
+
+function greet(name)
+    return "hello, " .. name .. " (v" .. version .. ")"
+end
+
+function shout(name)
+    return string.upper(greet(name))
+end
