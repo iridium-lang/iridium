@@ -56,6 +56,7 @@ pub enum StdFn {
     // io (Stage 0 bootstrap surface)
     IoReadFile,
     IoWriteFile,
+    IoStderr,
 }
 
 impl StdFn {
@@ -104,6 +105,7 @@ impl StdFn {
             ("table", "reverse") => TableReverse,
             ("io", "read_file") => IoReadFile,
             ("io", "write_file") => IoWriteFile,
+            ("io", "stderr") => IoStderr,
             _ => return None,
         })
     }
@@ -146,7 +148,7 @@ impl StdFn {
             | MathRandomSeed => "math",
             TableInsert | TableRemove | TableSort | TableConcat | TableMap | TableFilter
             | TableContains | TableReverse => "table",
-            IoReadFile | IoWriteFile => "io",
+            IoReadFile | IoWriteFile | IoStderr => "io",
         }
     }
 
@@ -194,6 +196,7 @@ impl StdFn {
             TableReverse => "reverse",
             IoReadFile => "read_file",
             IoWriteFile => "write_file",
+            IoStderr => "stderr",
         }
     }
 
@@ -212,6 +215,7 @@ impl StdFn {
             TableMap | TableFilter => 2,
             IoReadFile => 1,
             IoWriteFile => 2,
+            IoStderr => 1,
             StringFormat | StringChar => usize::MAX, // 1+ / 2+ variadic
             MathAbs | MathFloor | MathCeil | MathSqrt => 1,
             MathSin | MathCos | MathTan => 1,
@@ -278,6 +282,7 @@ impl StdFn {
             TableContains => &[Arr, Any],
             IoReadFile => &[Str],
             IoWriteFile => &[Str, Str],
+            IoStderr => &[Str],
         }
     }
 
@@ -308,6 +313,7 @@ impl StdFn {
             IoReadFile => Ty::Opt(Box::new(Ty::Str)),
             // true on success; false on any error (values, not panics)
             IoWriteFile => Ty::Bool,
+            IoStderr => Ty::Nil,
         }
     }
 
@@ -388,4 +394,5 @@ pub const ALL: &[StdFn] = &[
     StdFn::TableContains, StdFn::TableReverse,
     StdFn::IoReadFile,
     StdFn::IoWriteFile,
+    StdFn::IoStderr,
 ];

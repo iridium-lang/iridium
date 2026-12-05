@@ -477,8 +477,10 @@ the EBNF is the reference shape.)
   reads a whole UTF-8 file; nil on any error (missing file,
   permission, directory, not valid UTF-8). `write_file(path, text)
   -> bool` — creates or truncates, writes UTF-8; false on any error.
-  Errors are values, not panics: callers branch on nil/false. File
-  handles (`open close lines`) are a later phase.
+  `stderr(text) -> nil` — writes text to standard error **without**
+  appending a newline (the caller owns line breaks). Errors are
+  values, not panics: callers branch on nil/false. File handles
+  (`open close lines`) are a later phase.
 - `fs`, `env`, `time`, `process`, `random`.
 - `test` (for `ir test`), `fmt` (formatting, `%`-free, `{}` slots).
 

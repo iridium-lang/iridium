@@ -268,3 +268,29 @@ local b = io.write_file("x", 42)
     assert!(tree.stderr.contains("io.write_file"), "stderr:\n{}", tree.stderr);
     assert!(tree.stderr.matches("error[").count() >= 2);
 }
+
+// ---------------------------------------------------------------------------
+// io.stderr
+// ---------------------------------------------------------------------------
+
+#[test]
+fn io_stderr_writes_raw_text_across_tiers() {
+    let dir = Dir::new("io_stderr");
+    dir.write(
+        "prog.ir",
+        r#"-- io.stderr: raw write, no newline added by the builtin
+print("out1")
+io.stderr("err: ")
+io.stderr("bad things\n")
+io.stderr("no trailing newline")
+print("out2")
+"#,
+    );
+    let (tree, _, _) = three_tiers(&dir, "prog.ir", &[]);
+    assert_eq!(tree.code, 0);
+    // stdout and stderr stay separate; stderr is byte-exact (the
+    // caller owns newlines: "err: " + "bad things\n" join, the last
+    // write deliberately has no newline)
+    assert_eq!(tree.stdout, "out1\nout2\n");
+    assert_eq!(tree.stderr, "err: bad things\nno trailing newline");
+}

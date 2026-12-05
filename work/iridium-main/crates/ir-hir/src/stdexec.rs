@@ -446,6 +446,13 @@ pub fn call_std<H: StdHost>(h: &H, f: StdFn, argv: &[H::Val]) -> Result<H::Val, 
             // caller can branch without a panic path
             Ok(h.mk_bool(std::fs::write(&path, text.as_bytes()).is_ok()))
         }
+        IoStderr => {
+            let text = want_str(0)?;
+            // raw write: NO newline is appended — the caller controls
+            // formatting (documented SPEC §13 io)
+            eprint!("{text}");
+            Ok(h.mk_nil())
+        }
     }
 }
 
