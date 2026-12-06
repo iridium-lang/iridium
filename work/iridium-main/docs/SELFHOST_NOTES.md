@@ -28,11 +28,12 @@ and the `.ir` side must run on **all three tiers**:
 | 1.5 | hardening: module memoization, value-field copies, nil-narrowing after early exit, record-shape reassign is an error | done |
 | 2 | `compiler/lexer.ir` (port of crates/ir-lexer) + `ir lex` stable dump + three-tier differential (`tests/stage2.rs`) | done |
 | 3 | `compiler/ast.ir` + `compiler/parser.ir` (port of crates/ir-parser lib.rs + ast.rs) + `ir parse` stable AST dump + differential (`tests/stage3.rs`) | done (6 commits + 2 prep) |
-| 4 | HIR + semantic analysis (`compiler/ty.ir`, `compiler/analyze.ir`, `compiler/modules.ir`, `compiler/stdfn.ir`, `compiler/mir.ir`), `ir check --emit=resolve-stable/types-stable` dumps, differential (`tests/stage4.rs`) | scoping report written (docs/STAGE4_PLAN.md); **no .ir code yet — implementation starts only after plan approval**. Slices 4a names+modules, 4b types, 4c narrowing, 4d stdlib, 4e MIR lowering+analyses, 4f modes+moveck; one stop per slice |
+| 4 | HIR + semantic analysis (`compiler/ty.ir`, `compiler/analyze.ir`, `compiler/modules.ir`, `compiler/stdfn.ir`, `compiler/mir.ir`), `ir check --emit=resolve-stable/types-stable` dumps, differential (`tests/stage4.rs`) | plan approved with amendments (docs/STAGE4_PLAN.md). **4a done**: name resolution, scopes and module expansion (`compiler/analyze.ir` + `compiler/modules.ir` + `compiler/stdfn.ir`, `ir check --emit=resolve-stable`, tests/stage4.rs). Next stop: 4b types — one slice at a time, approval between slices; after 4d a decision gate on 4e/4f. The Rust analyzer stays the default everywhere; the .ir analysis runs only behind the harness and drivers |
 
 Approvals so far: Stage 1.5 approved Stage 2; Stage 2 approved Stage 3;
-Stage 3 approved Stage 4 scoping (Part A). Part B (implementation)
-starts only when the plan in docs/STAGE4_PLAN.md is approved.
+Stage 3 approved Stage 4 scoping; the Stage 4 plan was approved with
+amendments (slice-by-slice with stops, Rust analyzer stays default,
+SELFHOST_NOTES updated per slice, decision gate after 4d).
 **Rule carried between stages: no new language features without
 approval; plain compiler bugs may be fixed directly with a regression
 test.** One commit per logical unit, `cargo test --workspace` green
@@ -44,7 +45,9 @@ after each, check `git status` before committing.
 cargo build --release                 # builds target/release/ir
 cargo test --workspace                # everything, including stage0-3
 cargo test -p ir-driver --test stage3 # just the Stage 3 differential
+cargo test -p ir-driver --test stage4 # just the Stage 4 differential
 cargo test -p ir-driver --test stage3 diff_ui_corpus -- --nocapture
+cargo test -p ir-driver --test stage4 diff_4a_battery -- --nocapture
 cargo test -p ir-driver --test ui     # the UI snapshot suite
 cargo test -p ir-driver --test fuzz_smoke
 ```
@@ -248,3 +251,126 @@ mid-sized file (`compiler/lexer.ir`, 1,276 lines) needs ~2.1M steps
   runtime now reads `IRR_MAX_DEPTH` (default 512 — unchanged
   behavior); interpreters keep `--max-depth`. Regression test
   `native_depth_budget_reads_irr_max_depth`.
+
+## Stage 4 slice 4a: what exists and how it fits together
+
+Files (all under `compiler/`): `analyze.ir` (1,783 lines — the 4a
+analyzer), `modules.ir` (1,001 — require expansion), `stdfn.ir` (94 —
+the std NAME table; arities/params are 4d). Driver:
+`tests/selfhost/check-driver.ir`. Oracle: `ir check FILE
+--emit=resolve-stable` (format in docs/USAGE.md, implementation
+`crates/ir-hir/src/dump.rs`). Harness: `crates/ir-driver/tests/stage4.rs`.
+
+The 4a surface, precisely (what the differential compares):
+- **stdout** — the resolve-stable dump, byte-identical, EXCEPT rows
+  keyed by a METHOD_CALL node's own span with shape `std ...`
+  (method-call sugar: the only resolution whose value depends on the
+  receiver's inferred type — slice 4b; the harness drops those rows
+  from BOTH sides and adjusts the `resolutions N` header; 4b removes
+  the filter). `ns`-shaped method rows ARE 4a's (name-based).
+- **stderr** — rendered diagnostics filtered to IR00xx (lex/parse) +
+  IR01xx (IR0101/IR0102), with the trailing summary line recomputed
+  from the surviving blocks. Non-4a codes are dropped from the oracle
+  side; the .ir side never emits them.
+- **exit code** — 1 exactly when the filtered blocks contain an error.
+
+Corpus: the whole UI tree (compile-fail, run-pass, memory, panics,
+modules with their data trees), the examples (incl. modules), a 36-case
+4a battery, a 13-case modules battery, 120 fuzz cases, the big file
+natively (`IRR_MAX_DEPTH=16384`), all on three tiers. Pins: Res kinds,
+Builtin ids, StdFn::ALL names — exhaustive matches in stage4.rs. The
+pin test caught a hand-count error in the stdfn table on its first
+run. Mutation checks: one diverging row / suggestion / summary count /
+dropped block must fail the diff.
+
+Data layout inside the analyzer record (the plan's design, realized):
+- **Resolution table**: flat rows keyed (file, lo, hi) + a bucket
+  index by `lo` chaining same-offset rows across files (`rt_next`);
+  set overwrites exact matches (BTreeMap insert). RES rows print
+  sorted — bottom-up merge sort over the row ids.
+- **Scopes**: name-SORTED rows + a frame-boundary stack `fr` where
+  `fr[i]` is frame i's exclusive start; the innermost frame runs to
+  `sc_nrows`. Push records the row count; pop truncates. Three reset
+  shapes: `begin_main` (fr = {0}: the top scope frame is the base),
+  `begin_function` (fr = {top_rows} then a COPY of rows 1..top_rows —
+  Rust's `scopes[0].clone()`; params merge INTO the copy, sorted, so
+  all_names order matches on IR0101 ties), `begin_local_fn` (fr =
+  {entry}: an EMPTY base frame — local functions cannot see globals).
+- **Functions/locals**: locals in ONE shared store; each row carries
+  its OWNER fn and its Rust per-fn INDEX (`loc_owner`/`loc_idx`).
+  Ranges do not work: nested `local function` params interleave with
+  the enclosing function's locals by time (the battery caught the
+  range version). `fn_params_of` scans the owner's flagged rows.
+- **Namespaces/enums**: collect rows during hoisting, then one sort
+  pass (BTreeMap iteration order = (ns, method) / name sorted; dedup
+  keep-last for re-declarations).
+- **Diags**: the parser's parallel-store shape, with a `dfile` column
+  (module spans live in other files).
+
+Round structure: ONE round. Rust's round 1 / C0 exist for type
+propagation and their diagnostics are discarded; every resolution row
+and local index is identical to a single final-round walk. 4b will
+need the multi-round structure back (and `local_fn_decls`) for types.
+
+Module expansion (`compiler/modules.ir`): parse each module into its
+own record, expand nested requires in it, collect+sort exports, rename
+references under `mod<n>_`, GRAFT the whole arena into the root record
+(child ids remapped by base offset, file ids carried in `nfiles`),
+prepend the statement chains in dependency order (reverse of the
+inlining list — Rust's reversed insert(0)), and rewrite the require
+CALL node IN PLACE into the exports TABLE (same span, same sibling
+link; `P.set_kind`). Synthesized export Variables get one-byte spans
+past the module source's end, indexed per export. Memoized by
+canonical path (flat arrays; arrays-of-arrays are not a thing).
+
+Traps met this slice (all resolved, tests pin them):
+- `local x = nil` then record assignments poisons x to nil — bind
+  helpers that always return records (`bind_local_res` /
+  `bind_global_res`).
+- `if a ~= nil and a.k ...` does not narrow in the right operand —
+  nested ifs.
+- a function whose FIRST return is nil poisons its return type — the
+  record return must come first (the smap_get rule; hit by
+  `lookup_global`'s early guard).
+- `#t.field` is a partial move of the field — count funnels
+  (`rt_count`, `bt_rows`).
+- FileId is a process-GLOBAL counter — fresh CLI processes start at 0
+  (so the oracle dump is deterministic), in-process unit tests see
+  arbitrary ids.
+- Rust quirks ported: local fns see no globals; top-level locals
+  hoist; `x.y()` with x undefined double-reports IR0101; math.pi
+  short-circuits before the base check; the Is help text has a literal
+  `{}`; method `self` params carry the BASE name's span.
+- Documented divergence: a module that fails to LOAD hardcodes the
+  ENOENT message ("No such file or directory (os error 2)") —
+  io.read_file returns only nil, no errno. Non-ENOENT load failures
+  would render the same text instead of the OS's message.
+
+## Stage 4a performance numbers (this container)
+
+`crates/ir-hir/src/analyze.rs` as input (106 KB, 2,620 lines, 25,500
+tokens, 2,904 AST nodes, 1,711 diagnostics through `ir check` — 579
+IR0101s, each with a closest() scan; 557 resolution rows, 66 globals):
+
+| tier | time |
+|---|---|
+| `ir check --emit=resolve-stable` (Rust oracle) | 0.021 s |
+| .ir full pipeline (lex+parse+4a analysis+dump+render), native | 1.13 s |
+
+Mid-sized .ir sources through the whole check-driver (the interpreters
+need explicit budgets — see below; native needs no flags):
+
+| file | tree | MIR | native |
+|---|---|---|---|
+| compiler/lexer.ir (1,275 lines, 6-module graph) | 4.9 s / ~8M steps | 1.2 s / ~10M steps | fast |
+| compiler/analyze.ir (1,783 lines, 8-module graph) | 23.4 s / ~40-60M steps | 6.1 s / ~40-60M steps | ~1 s |
+
+The check-driver on `compiler/analyze.ir` (the .ir analyzer analyzing
+its own source, module graph included) is byte-identical to the oracle
+— the first self-referential check of Stage 4.
+
+The 5M default step budget does NOT cover .ir-sized inputs through the
+analyzer (~8M+ even for the mid-sized file): any harness case that
+feeds compiler/*.ir to the check-driver must pass `--max-steps`
+explicitly (the stage4 suite's corpus cases are all small; only the
+big-file test and manual runs need the flags).

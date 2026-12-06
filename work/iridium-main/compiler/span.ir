@@ -325,3 +325,15 @@ function smap_name(sm, id: int): string
     end
     return "<unknown>"
 end
+
+-- The file's byte length (Rust's src.len()) — module expansion
+-- synthesizes spans one past this end (Stage 4).
+function smap_nbytes(sm, id: int): int
+    if id >= 0 and id < #sm.names then
+        local nb = sm.nbytes_list[id + 1]
+        if nb ~= nil then
+            return nb
+        end
+    end
+    return 0
+end

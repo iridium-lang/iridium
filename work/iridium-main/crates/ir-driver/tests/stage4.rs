@@ -742,11 +742,10 @@ fn collect_ir(root: &Path) -> Vec<(String, String)> {
     out
 }
 
-/// The whole UI tree minus the modules/ directory (whose cases require
-/// module expansion — compiler/modules.ir lands with the next commit,
-/// and its corpus test joins then) and the examples/ top level (the
-/// modules/ subdirectory defers with it). Every case is just an input
-/// to `ir check`: run-pass and panic cases type-check the same way.
+/// The whole UI tree. Every case is just an input to `ir check`:
+/// run-pass and panic cases type-check the same way. The modules/
+/// cases need their sibling module files, so they run through
+/// diff_module_case; everything else is a single file.
 #[test]
 fn diff_ui_corpus() {
     let dir = Dir::new("ui");
@@ -765,7 +764,27 @@ fn diff_ui_corpus() {
     for (name, body) in &cases {
         diff_case(&dir, name, body);
     }
-    eprintln!("stage4/ui: {} cases ok (3 tiers each)", cases.len());
+    // the modules cases with their data trees
+    let ui = repo_root().join("crates/ir-driver/tests/ui/modules");
+    for main in ["modules.ir", "diamond.ir"] {
+        let body = std::fs::read_to_string(ui.join(main)).unwrap();
+        let mut files: Vec<(String, String)> = Vec::new();
+        for p in collect_ir(&ui.join("data")) {
+            files.push((format!("data/{}", p.1.trim_start_matches("modules/")), p.1));
+        }
+        // collect_ir returns (repo-relative-name, body); rebuild the
+        // data/ relative names
+        files.clear();
+        for entry in std::fs::read_dir(ui.join("data")).unwrap().flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|x| x.to_str()) == Some("ir") {
+                let name = format!("data/{}", p.file_name().unwrap().to_string_lossy());
+                files.push((name.clone(), std::fs::read_to_string(&p).unwrap()));
+            }
+        }
+        diff_module_case(&dir, &format!("modules/{main}"), &files, &body);
+    }
+    eprintln!("stage4/ui: {} single cases + modules ok (3 tiers each)", cases.len());
 }
 
 #[test]
@@ -785,7 +804,27 @@ fn diff_examples_corpus() {
     for (name, body) in &cases {
         diff_case(&dir, name, body);
     }
+    // the modules example: main.ir requires ./util
+    let memod = repo_root().join("examples/modules");
+    let main = std::fs::read_to_string(memod.join("main.ir")).unwrap();
+    let util = std::fs::read_to_string(memod.join("util.ir")).unwrap();
+    diff_module_case(
+        &dir,
+        "examples/modules/main.ir",
+        &[("util.ir".to_string(), util)],
+        &main,
+    );
     eprintln!("stage4/examples: {} cases ok (3 tiers each)", cases.len());
+}
+
+/// A module case: `main` becomes case.ir and every (rel-path, body)
+/// sibling is written at its relative path, so requires resolve inside
+/// the scratch dir exactly like the corpus checkout.
+fn diff_module_case(dir: &Dir, tag: &str, files: &[(String, String)], main: &str) {
+    for (rel, body) in files {
+        dir.write(rel, body);
+    }
+    diff_case(dir, tag, main);
 }
 
 /// The slice-4a battery: every behavior this slice owns, with the
@@ -1143,4 +1182,73 @@ fn diff_biggest_source_file() {
         o.stderr.matches("error[").count(),
         o.stdout.lines().count()
     );
+}
+
+/// The module battery: every slice-4a module behavior — expansion,
+/// renaming, memoization, cycles, load failures, no-exports, nested
+/// requires, the rename quirk, and error recovery.
+#[test]
+fn diff_4a_modules_battery() {
+    let dir = Dir::new("modbat");
+    install_driver(&dir, "check-driver.ir");
+    // the shared fixtures
+    dir.write(
+        "util.ir",
+        "-- module: exports are top-level non-local\nversion = \"1.0\"\nlocal secret = \"hidden\"\n\nfunction greet(name)\n    return \"hello, \" .. name .. \" (v\" .. version .. \")\"\nend\n\nfunction shout(name)\n    return string.upper(greet(name))\nend\n",
+    );
+    dir.write("onlylocal.ir", "local secret = 1\n");
+    dir.write("withexp.ir", "x = 1\n");
+    dir.write(
+        "cyc-a.ir",
+        "a = require(\"./cyc-b\")\n",
+    );
+    dir.write(
+        "cyc-b.ir",
+        "b = require(\"./cyc-a\")\n",
+    );
+    dir.write("sub/nest.ir", "y = require(\"../withexp\")\n");
+    dir.write("broken.ir", "x = 1\nlocal bad = = 2\n");
+    // a module local named like an export: the renamer's documented
+    // simplification renames the local's REFERENCES too
+    dir.write("shadowy.ir", "y = 5\nlocal y2 = 1\nprint(y2)\n");
+
+    let cases: Vec<(&str, String)> = vec![
+        ("simple", "local util = require(\"./util\")\nprint(util.version)\nprint(util.greet(\"ada\"))\nprint(util.shout(\"ada\"))\n".into()),
+        ("cycle", "a = require(\"./cyc-a\")\n".into()),
+        ("load-fail", "local m = require(\"./nope\")\n".into()),
+        ("no-exports", "local m = require(\"./onlylocal\")\n".into()),
+        ("module-parse-error", "local m = require(\"./broken\")\n".into()),
+        ("nested-require", "local n = require(\"./sub/nest\")\nprint(n.y)\n".into()),
+        // the same module twice in one chunk: one inlined copy, one
+        // module instance (the memoized table has the same spans)
+        (
+            "double-require",
+            "local u1 = require(\"./util\")\nlocal u2 = require(\"./util\")\nprint(u1.version == u2.version)\n".into(),
+        ),
+        // require shapes that are NOT the literal form flow into the
+        // analyzer as undefined names
+        ("non-const-path", "local p = \"./util\"\nlocal u = require(p)\n".into()),
+        ("require-no-args", "local u = require()\n".into()),
+        // the require result used without locals: fields on the record
+        (
+            "bare-require",
+            "print(require(\"./util\").version)\n".into(),
+        ),
+        // a module local whose name matches an export: references to
+        // the LOCAL get renamed to the export's global (Rust's
+        // documented renamer simplification)
+        ("rename-quirk", "local s = require(\"./shadowy\")\nprint(s.y)\n".into()),
+        // relative paths with dots and redundant separators
+        (
+            "dotty-path",
+            "local u = require(\"./sub/../util\")\nprint(u.version)\n".into(),
+        ),
+        // requiring the MAIN file (self-require, not a cycle: the main
+        // chunk is not on the stack)
+        ("require-main", "local m = require(\"./case.ir\")\n".into()),
+    ];
+    for (name, body) in &cases {
+        diff_case(&dir, &format!("modbat/{name}"), body);
+    }
+    eprintln!("stage4/modules-battery: {} cases ok (3 tiers each)", cases.len());
 }

@@ -328,6 +328,13 @@ function set_file(p, id: int, f: int)
     p.nfiles[id] = f
 end
 
+-- Change a node's kind in place (module expansion only: a require
+-- CALL node becomes the exports TABLE node, keeping its span and its
+-- sibling link).
+function set_kind(p, id: int, kind: int)
+    p.nkinds[id] = kind
+end
+
 -- id i of an int[] local, 0 on a hole (typed-index funnel).
 function id_at(ids: int[], i: int): int
     local v = ids[i]

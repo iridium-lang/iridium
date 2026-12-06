@@ -30,6 +30,7 @@
 
 local P = require("./compiler/parser")
 local AN = require("./compiler/analyze")
+local M = require("./compiler/modules")
 local span = require("./compiler/span")
 local diag = require("./compiler/diag")
 
@@ -49,6 +50,24 @@ local sm = span.smap_new()
 local id = span.smap_load(sm, path, src)
 local p = P.parse(id, src)
 
+-- diagnostics so far: lex, then parse. Every diagnostic the lexer and
+-- parser build is error-level, so "any diagnostic" gates the module
+-- expansion exactly like the CLI's non-warning check.
+local diags = P.make_diags(p)
+
+-- module expansion: only on a clean front end, between parse and
+-- analysis (the CLI's order). A module error goes into the stream
+-- before the analysis diagnostics; the chunk stays partially
+-- expanded, and remaining require calls flow into the analyzer as
+-- undefined names — exactly like the Rust driver's early return.
+if #diags == 0 then
+    local l = M.new_expander(p, sm, M.path_parent(path))
+    local d = M.expand(l)
+    if d ~= nil then
+        table.insert(diags, d)
+    end
+end
+
 local an = AN.new_analyzer(p)
 AN.analyze(an, p)
 
@@ -61,12 +80,11 @@ while i <= n do
     i += 1
 end
 
--- diagnostics: lex, then parse (the parser's make_diags), then the
--- analysis diagnostics, in the CLI's order. Every diagnostic the
--- parser and the 4a analyzer build is error-level (no warning-level
--- diagnostic exists on this surface — IRW01xx are never emitted), so
--- "any diagnostic" is "any error": exit 1, exactly like ir check.
-local diags = P.make_diags(p)
+-- diagnostics: the analysis diagnostics append to the lex, parse and
+-- module ones already collected, in the CLI's order. Every
+-- diagnostic on this surface is error-level (no warning-level
+-- diagnostic exists — IRW01xx are never emitted), so "any diagnostic"
+-- is "any error": exit 1, exactly like ir check.
 local adiags = AN.make_diags(an)
 local j = 1
 local an_n = #adiags
