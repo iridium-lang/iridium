@@ -376,6 +376,77 @@ fn diff_fuzz_mutations() {
 }
 
 // ---------------------------------------------------------------------------
+// the biggest source file: scale + budget pinning
+// ---------------------------------------------------------------------------
+
+/// The repo's biggest source file (crates/ir-hir/src/analyze.rs, ~106
+/// KB / 2,620 lines) through the whole differential: 25,500 tokens,
+/// 697 lexical diagnostics (it is Rust source, so `!`, lifetimes and
+/// friends all hit the recovery paths), byte-identical on all three
+/// tiers.
+///
+/// Budgets: the interpreters need an EXPLICIT step budget here — the
+/// tree tier uses ~4.66M steps (93% of the 5M default) and the MIR
+/// tier ~4.98M (99.6%): the default leaves no headroom for the file
+/// to grow, so this test passes --max-steps explicitly instead of
+/// relying on the default. Depth is nowhere near the 512 default (the
+/// lexer's deepest recursion is next_token -> lex_string ->
+/// lex_escape -> lex_unicode_escape).
+#[test]
+fn diff_biggest_source_file() {
+    let dir = Dir::new("big");
+    install_driver(&dir);
+    let src = std::fs::read_to_string(repo_root().join("crates/ir-hir/src/analyze.rs"))
+        .expect("analyze.rs");
+    dir.write("case.ir", &src);
+
+    let o = oracle(&dir);
+    assert!(o.stdout.lines().count() > 20_000, "token dump shrank");
+    assert!(
+        o.stderr.matches("error[").count() > 500,
+        "diagnostic count shrank"
+    );
+
+    // tree + MIR with an explicit, future-proof budget
+    let mut c = Command::new(ir_binary());
+    c.args([
+        "run",
+        "lex-driver.ir",
+        "--max-steps=20000000",
+        "--",
+        "case.ir",
+    ])
+    .current_dir(dir.path());
+    let t = run(&mut c);
+    let mut c = Command::new(ir_binary());
+    c.args([
+        "run",
+        "lex-driver.ir",
+        "--backend=mir",
+        "--max-steps=20000000",
+        "--",
+        "case.ir",
+    ])
+    .current_dir(dir.path());
+    let m = run(&mut c);
+    // native has no step counter
+    let n = driver_native(&dir);
+
+    for (tier, out) in [("tree", &t), ("mir", &m), ("native", &n)] {
+        assert_eq!(o.code, out.code, "big: exit code differs oracle/{tier}");
+        assert_eq!(
+            o.stdout, out.stdout,
+            "big: token dump differs oracle/{tier}"
+        );
+        assert_eq!(
+            o.stderr, out.stderr,
+            "big: diagnostics differ oracle/{tier}"
+        );
+    }
+    eprintln!("stage2/big: analyze.rs (106 KB, 25,500 tokens, 697 diags) ok on 3 tiers");
+}
+
+// ---------------------------------------------------------------------------
 // mutation check: the harness must catch a one-token divergence
 // ---------------------------------------------------------------------------
 
