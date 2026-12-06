@@ -833,6 +833,16 @@ impl<'a> Builder<'a> {
                 out
             }
             a::Expr::Bin { op, lhs, rhs, span } => {
+                // and/or short-circuit through control flow and must
+                // own the lowering of BOTH operands: lowering them
+                // eagerly here first would emit their statements twice
+                // and, when an operand is itself an and/or, interleave
+                // two short_circuit block sequences into one scrambled
+                // CFG (self-looping blocks, branches on the wrong
+                // temp). Dispatch before touching the operands.
+                if matches!(op, BinOp::And | BinOp::Or) {
+                    return self.short_circuit(*op, lhs, rhs, *span);
+                }
                 let borrow = matches!(
                     op,
                     BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge
@@ -858,11 +868,6 @@ impl<'a> Builder<'a> {
                             rhs: r,
                             span: *span,
                         }
-                    }
-                    BinOp::And | BinOp::Or => {
-                        // short-circuit needs control flow; lower as
-                        // explicit branch into a temp
-                        return self.short_circuit(*op, lhs, rhs, *span);
                     }
                     _ => Stmt::Bin {
                         place: out.clone(),
@@ -1031,11 +1036,19 @@ impl<'a> Builder<'a> {
             (join, rhs_blk)
         };
         self.seal_into(cur, Term::Branch { cond, then_blk: t, else_blk: e, span });
-        // rhs block
+        // rhs block. The rhs may itself contain and/or: its lowering
+        // seals rhs_blk with the nested branch structure and leaves
+        // `cur` wherever the rhs evaluation really ends (the nested
+        // join). Continue from THERE — re-sealing the stale rhs_blk
+        // would clobber the nested blocks (lost statements, joins
+        // keeping their self-loop placeholder). Same discipline as
+        // if_chain's "the arm's real tail block is whatever cur is
+        // after lowering its body".
         self.switch_to(rhs_blk);
         let r = self.expr(rhs);
         self.push_stmt(Stmt::Assign { place: out.clone(), value: r, span });
-        self.seal_into(rhs_blk, Term::Goto(join));
+        let end = self.cur_id;
+        self.seal_into(end, Term::Goto(join));
         // join stays open as the new current block
         self.switch_to(join);
         out
