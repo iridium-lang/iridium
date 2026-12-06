@@ -366,18 +366,29 @@ impl<'a> Loader<'a> {
         self.inlined.extend(inlined_stmts);
 
         // the require expression: { export = mod_<n>_export, ... }.
-        // Field names/values reuse the module's original declaration
-        // spans: unique (per-file) and render correctly on errors.
-        // spans for the synthesized Vars must NOT collide with the
-        // module body's own references (resolutions are keyed by
-        // (lo,hi)) — offset each export's declaration span by its index
+        // Field names reuse the module's original declaration spans
+        // (they render correctly in errors). The synthesized Var for
+        // each export's value needs a span that cannot collide with
+        // any node of the module body: resolutions and the lowerer's
+        // decl tables are keyed by (file, lo, hi), and a collision
+        // cross-wires two names (observed with a module of 60
+        // one-line globals: export i's span shifted by i landed
+        // exactly on declaration i+1's name, so the assign wrote the
+        // wrong global slot). Real nodes live below the file's byte
+        // length, so one-byte spans past the end — one per export,
+        // indexed — are collision-free by construction.
         let export_spans: BTreeMap<String, Span> = self.export_decls.clone();
+        let past_end = src.len() as u32;
         let fields = exports
             .iter()
             .enumerate()
             .map(|(i, x)| {
                 let base = export_spans.get(x).copied().unwrap_or(at);
-                let sp = Span::new(base.file, base.lo + i + 1, base.hi + i + 1);
+                let sp = Span::new(
+                    base.file,
+                    (past_end + 1 + i as u32) as usize,
+                    (past_end + 2 + i as u32) as usize,
+                );
                 ir_parser::ast::TableField::Named {
                     name: Name { name: x.clone(), span: base },
                     value: Expr::Var(Name { name: format!("{prefix}{x}"), span: sp }),

@@ -79,11 +79,22 @@ fn is_user_local(f: &MirFn, l: usize) -> bool {
 
 /// Definite-init: report uses of locals not initialized on ALL paths.
 fn check_definite_init(f: &MirFn, diags: &mut Vec<Diagnostic>) {
-    // collect all "use" points: statements that read a user local
+    // collect all "use" points: statements that read a user local.
+    // Globals (Place::Global — only produced in function bodies; the
+    // main chunk's globals ARE its Local slots) are always
+    // initialized by the main chunk's top level before any call, so
+    // their reads are skipped. Their root ids share the local slot
+    // space, which previously made them look like uninitialized
+    // locals — the error then named whatever local happened to own
+    // the slot (a false IR0390 on any function reading a global
+    // whose index was not taken by a parameter).
     let mut any_use = false;
     for blk in f.blocks.iter() {
         for s in blk.stmts.iter() {
             for r in s.reads() {
+                if matches!(r, Place::Global(_)) {
+                    continue;
+                }
                 if is_user_local(f, r.root()) {
                     any_use = true;
                 }
@@ -167,6 +178,10 @@ fn check_definite_init(f: &MirFn, diags: &mut Vec<Diagnostic>) {
         for (si, s) in blk.stmts.iter().enumerate() {
             // check reads BEFORE the write of this statement
             for r in s.reads() {
+                // globals are initialized before any call (see above)
+                if matches!(r, Place::Global(_)) {
+                    continue;
+                }
                 let root = r.root();
                 if is_user_local(f, root)
                     && !state.contains(&root)

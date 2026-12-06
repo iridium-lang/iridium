@@ -429,3 +429,229 @@ fn diag_golden_rendering_matches_rust() {
         "self-hosted diagnostic rendering differs from the Rust implementation"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Prep 2: two more latent bugs found by the token-kind tables
+// ---------------------------------------------------------------------------
+
+/// A function reading a global must not trip IR0390. Place::Global
+/// roots share the local-slot id space in the MIR, so before the fix
+/// a global whose index was not taken by a parameter looked like an
+/// uninitialized local — and the error named whatever local happened
+/// to own that slot.
+#[test]
+fn global_reads_in_functions_are_initialized() {
+    let dir = Dir::new("global_reads");
+    dir.write(
+        "prog.ir",
+        "FIRST = { \"a\", \"b\", \"c\" }\nSECOND = { \"x\", \"y\", \"z\" }\nfunction first(i: int): string\n    local a = FIRST[i]\n    if a ~= nil then\n        return a\n    end\n    return \"?\"\nend\nfunction second(i: int): string\n    local b = SECOND[i]\n    if b ~= nil then\n        return b\n    end\n    return \"?\"\nend\nprint(first(2) .. second(3))\n",
+    );
+    let (tree, _, _) = three_tiers(&dir, "prog.ir");
+    assert_eq!(tree.code, 0, "stderr: {}", tree.stderr);
+    assert_eq!(tree.stdout, "bz\n");
+}
+
+/// The module expander synthesizes one Var per export (the require
+/// record's field values). Their spans must not collide with the
+/// module body's own nodes: before the fix the synthesized span was
+/// the declaration span shifted by the export index, and with many
+/// one-line globals export i's span landed exactly on declaration
+/// i+1's name — the assign then wrote the wrong global slot (values
+/// 18/26/36/45 all went to other globals, and the never-written ones
+/// surfaced as phantom IR0390s at the require site).
+#[test]
+fn module_export_spans_do_not_collide_with_declarations() {
+    let dir = Dir::new("export_spans");
+    let mut module = String::new();
+    for i in 1..=60 {
+        module.push_str(&format!("C{i} = {i}\n"));
+    }
+    module.push_str("function total(): int\n    return C1 + C18 + C26 + C36 + C45 + C60\nend\n");
+    dir.write("many.ir", &module);
+    dir.write(
+        "prog.ir",
+        "local M = require(\"./many\")\nprint(tostring(M.C18) .. \" \" .. tostring(M.C45) .. \" \" .. tostring(M.total()))\n",
+    );
+    let (tree, _, _) = three_tiers(&dir, "prog.ir");
+    assert_eq!(tree.code, 0, "stderr: {}", tree.stderr);
+    assert_eq!(tree.stdout, "18 45 186\n");
+}
+
+// ---------------------------------------------------------------------------
+// compiler/token.ir — token kind table parity
+// ---------------------------------------------------------------------------
+//
+// compiler/token.ir numbers the token kinds 1..=61 in the declaration
+// order of ir-lexer's Tok enum. pin_row below matches EVERY variant
+// exhaustively — adding a Tok variant fails to compile this test
+// until the pin (and compiler/token.ir) is updated — and the golden
+// run compares kind name, number, source text and describe() phrase
+// for every kind on all three tiers.
+
+/// (kind number, Rust variant name) for every Tok variant. The
+/// numbering is compiler/token.ir's ABI: contiguous, starting at 1,
+/// in declaration order.
+fn pin_row(t: &ir_lexer::Tok) -> (i64, &'static str) {
+    use ir_lexer::Tok::*;
+    match t {
+        Int(_) => (1, "Int"),
+        Float(_) => (2, "Float"),
+        Str(_) => (3, "Str"),
+        True => (4, "True"),
+        False => (5, "False"),
+        Nil => (6, "Nil"),
+        Ident(_) => (7, "Ident"),
+        And => (8, "And"),
+        Break => (9, "Break"),
+        Do => (10, "Do"),
+        Else => (11, "Else"),
+        Elseif => (12, "Elseif"),
+        End => (13, "End"),
+        For => (14, "For"),
+        Function => (15, "Function"),
+        If => (16, "If"),
+        In => (17, "In"),
+        Local => (18, "Local"),
+        Not => (19, "Not"),
+        Or => (20, "Or"),
+        Repeat => (21, "Repeat"),
+        Return => (22, "Return"),
+        Then => (23, "Then"),
+        Until => (24, "Until"),
+        While => (25, "While"),
+        Plus => (26, "Plus"),
+        Minus => (27, "Minus"),
+        Star => (28, "Star"),
+        Slash => (29, "Slash"),
+        Percent => (30, "Percent"),
+        Caret => (31, "Caret"),
+        DoubleSlash => (32, "DoubleSlash"),
+        EqEq => (33, "EqEq"),
+        NotEq => (34, "NotEq"),
+        Lt => (35, "Lt"),
+        Gt => (36, "Gt"),
+        Le => (37, "Le"),
+        Ge => (38, "Ge"),
+        Assign => (39, "Assign"),
+        PlusEq => (40, "PlusEq"),
+        MinusEq => (41, "MinusEq"),
+        StarEq => (42, "StarEq"),
+        SlashEq => (43, "SlashEq"),
+        PercentEq => (44, "PercentEq"),
+        ConcatEq => (45, "ConcatEq"),
+        DotDot => (46, "DotDot"),
+        Hash => (47, "Hash"),
+        LParen => (48, "LParen"),
+        RParen => (49, "RParen"),
+        LBrace => (50, "LBrace"),
+        RBrace => (51, "RBrace"),
+        LBracket => (52, "LBracket"),
+        RBracket => (53, "RBracket"),
+        Comma => (54, "Comma"),
+        Semicolon => (55, "Semicolon"),
+        Colon => (56, "Colon"),
+        Dot => (57, "Dot"),
+        Pipe => (58, "Pipe"),
+        Question => (59, "Question"),
+        Newline => (60, "Newline"),
+        Eof => (61, "Eof"),
+    }
+}
+
+#[test]
+fn token_kind_table_matches_rust() {
+    use std::fmt::Write as _;
+    // one sample per variant, in pin order (payload kinds get
+    // representative payloads; IDENT's "x" matches the driver's
+    // describe sample)
+    use ir_lexer::Tok;
+    let samples: Vec<Tok> = vec![
+        Tok::Int(7),
+        Tok::Float(1.5),
+        Tok::Str("s".into()),
+        Tok::True,
+        Tok::False,
+        Tok::Nil,
+        Tok::Ident("x".into()),
+        Tok::And,
+        Tok::Break,
+        Tok::Do,
+        Tok::Else,
+        Tok::Elseif,
+        Tok::End,
+        Tok::For,
+        Tok::Function,
+        Tok::If,
+        Tok::In,
+        Tok::Local,
+        Tok::Not,
+        Tok::Or,
+        Tok::Repeat,
+        Tok::Return,
+        Tok::Then,
+        Tok::Until,
+        Tok::While,
+        Tok::Plus,
+        Tok::Minus,
+        Tok::Star,
+        Tok::Slash,
+        Tok::Percent,
+        Tok::Caret,
+        Tok::DoubleSlash,
+        Tok::EqEq,
+        Tok::NotEq,
+        Tok::Lt,
+        Tok::Gt,
+        Tok::Le,
+        Tok::Ge,
+        Tok::Assign,
+        Tok::PlusEq,
+        Tok::MinusEq,
+        Tok::StarEq,
+        Tok::SlashEq,
+        Tok::PercentEq,
+        Tok::ConcatEq,
+        Tok::DotDot,
+        Tok::Hash,
+        Tok::LParen,
+        Tok::RParen,
+        Tok::LBrace,
+        Tok::RBrace,
+        Tok::LBracket,
+        Tok::RBracket,
+        Tok::Comma,
+        Tok::Semicolon,
+        Tok::Colon,
+        Tok::Dot,
+        Tok::Pipe,
+        Tok::Question,
+        Tok::Newline,
+        Tok::Eof,
+    ];
+
+    let mut expected = String::new();
+    let mut max = 0i64;
+    for t in &samples {
+        let (num, name) = pin_row(t);
+        assert_eq!(num, max + 1, "pin numbering must be contiguous");
+        max = num;
+        writeln!(
+            expected,
+            "{name}\u{1f}{num}\u{1f}{}\u{1f}{}",
+            t.text(),
+            t.describe()
+        )
+        .unwrap();
+    }
+    writeln!(expected, "count={max}").unwrap();
+
+    let dir = Dir::new("token_kinds");
+    stage1_compiler_dir(&dir);
+    selfhost_driver(&dir, "stage1-token.ir");
+    let (tree, _, _) = three_tiers(&dir, "stage1-token.ir");
+    assert_eq!(tree.code, 0, "stderr: {}", tree.stderr);
+    assert_eq!(
+        tree.stdout, expected,
+        "self-hosted token kind table differs from the Rust Tok enum"
+    );
+}
