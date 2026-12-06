@@ -47,9 +47,9 @@ USAGE:
     ir --help | -h                  print this summary
 
 OPTIONS:
-    --emit=tokens|ast|mir|resolve-stable
+    --emit=tokens|ast|mir|resolve-stable|types-stable
                                   dump tokens / AST / lowered MIR / resolutions
-                                  instead of running
+                                  / type tables instead of running
   --backend=tree|mir              execution tier (default tree; mir runs the
                                   Phase 4 MIR interpreter)
     --show-modes                    (check) print inferred parameter modes
@@ -377,6 +377,13 @@ impl Cli {
         // mirroring `ir parse` dumping recovered ASTs.
         if self.emit.as_deref() == Some("resolve-stable") {
             print!("{}", ir_hir::dump::resolve_stable(&analysis));
+        }
+
+        // Stage 4 oracle (slice 4b): the stable type-tables dump —
+        // expression types, resolution rows, function signatures and
+        // slot types. Same rules as resolve-stable.
+        if self.emit.as_deref() == Some("types-stable") {
+            print!("{}", ir_hir::dump::types_stable(&analysis));
         }
 
         // MIR: lower + ownership analyses (IR0384 partial moves,

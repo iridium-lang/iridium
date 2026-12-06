@@ -72,7 +72,7 @@ ir --help | -h                 print this summary
 | Option | Applies to | Meaning |
 |---|---|---|
 | `--backend=tree\|mir` | `run` | execution tier (default `tree`) |
-| `--emit=tokens\|ast\|mir\|resolve-stable` | `run`, `check` | dump the requested representation instead of running (`resolve-stable` prints the analysis resolution tables; see below) |
+| `--emit=tokens\|ast\|mir\|resolve-stable\|types-stable` | `run`, `check` | dump the requested representation instead of running (`resolve-stable` prints the analysis resolution tables, `types-stable` the type tables; see below) |
 | `-- ARGS` | `run`, `repl` | program arguments, returned by `os.args()` (native binaries read their own `argv[1..]`) |
 | `--max-steps N` | `run` | interpreter statement budget (default 5000000; interpreters only) |
 | `--max-depth N` | `run` | interpreter call-depth budget (default 512, at most 100000; native binaries read the same budget from `IRR_MAX_DEPTH`, default 512) |
@@ -294,6 +294,69 @@ enums 0
 (The one `RES` row is the `x` in `print(x)` — the argument resolves to
 global slot 0. The callee `print` resolves to a builtin and prints
 `builtin print` — a call with arguments shows one row per name use.)
+
+## Type dump (`ir check --emit=types-stable`)
+
+`ir check FILE --emit=types-stable` runs the same pipeline and prints
+the analysis's **type tables** — the slice-4b oracle, same rules as
+the resolution dump (stable across versions and implementations,
+stdout even when the analysis found errors). Every type prints as
+`Ty::show` — exactly the text diagnostics use: `int`, `float`,
+`bool`, `string`, `nil`, `unknown`, `function`, an enum's name, `T?`
+for optionals, `T[]` for arrays, and records as
+`{ field: T, ... }` with **fields name-sorted** (the analyzer stores
+them sorted; diagnostics depend on that order).
+
+```
+types N
+TY FILE LO HI TY
+resolutions N
+RES FILE LO HI SHAPE
+funcs N
+FUNC FID LO HI NAME NPARAMS RET
+  LOC IDX LO HI PARAM NAME TY
+globals N
+GLOBAL IDX LO HI NAME TY
+```
+
+* `TY` rows are the **type table** — the inferred type of every
+  expression the final analysis round visited, sorted by (file, lo,
+  hi). Declaration *names* have no `TY` row (their types live in the
+  slot tables below); a `local function f` binding's name is the one
+  exception (it is typed `function` when declared).
+* The `resolutions` section is byte-identical to resolve-stable's,
+  repeated here so one dump carries the whole typing surface —
+  including the **method-call-sugar** `std` rows (`s:upper()` at the
+  `METHOD_CALL` span), whose value depends on the receiver's inferred
+  type. The namespace/enum sections carry no types and stay
+  resolve-stable-only.
+* `FUNC` rows add the function's inferred **return type** (`RET`,
+  collected from its `return` expressions), `LOC`/`GLOBAL` rows the
+  slot's type. These are the FINAL tables: the analysis's
+  intermediate rounds truncate body locals back to the parameters
+  and globals back to the hoisted set before the final rounds
+  re-declare them, so indices are stable.
+
+Example:
+
+```
+$ printf 'local x = 1\nprint(x)\n' > demo.ir
+$ ir check demo.ir --emit=types-stable
+types 3
+TY 0 10 11 int
+TY 0 12 20 nil
+TY 0 18 19 int
+resolutions 3
+RES 0 6 7 global 0
+RES 0 12 17 builtin print
+RES 0 18 19 global 0
+funcs 0
+globals 1
+GLOBAL 0 6 7 x int
+```
+
+(The `1` literal is `int`; `print(x)` returns `nil`; the argument use
+re-reads the slot's type.)
 
 ## Examples
 
