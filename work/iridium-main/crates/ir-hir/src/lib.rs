@@ -507,4 +507,52 @@ mod tests {
         let (_, d) = run(src);
         assert!(codes(&d).contains(&code::BAD_OPERATION), "{d:#?}");
     }
+
+    // ---- SPEC §4: reassignment keeps the declared record shape ----
+
+    /// Reassigning a record local to a record with different fields is
+    /// a compile error (IR0306).
+    #[test]
+    fn record_shape_reassign_errors() {
+        let src = "local p = { x = 1, y = 2 }\np = { a = 1, b = 2 }\n";
+        let (_, d) = run(src);
+        assert!(codes(&d).contains(&code::WRONG_RECORD_SHAPE), "{d:#?}");
+        // one field renamed
+        let src = "local p = { x = 1, y = 2 }\np = { x = 1, z = 2 }\n";
+        let (_, d) = run(src);
+        assert!(codes(&d).contains(&code::WRONG_RECORD_SHAPE), "{d:#?}");
+        // a field's type changed
+        let src = "local p = { x = 1, y = 2 }\np = { x = 1.5, y = 2 }\n";
+        let (_, d) = run(src);
+        assert!(codes(&d).contains(&code::WRONG_RECORD_SHAPE), "{d:#?}");
+        // an extra field
+        let src = "local p = { x = 1, y = 2 }\np = { x = 1, y = 2, z = 3 }\n";
+        let (_, d) = run(src);
+        assert!(codes(&d).contains(&code::WRONG_RECORD_SHAPE), "{d:#?}");
+        // inside a function body too
+        let src = "function f()\n    local p = { x = 1, y = 2 }\n    p = { a = 1, b = 2 }\nend\nf()\n";
+        let (_, d) = run(src);
+        assert!(codes(&d).contains(&code::WRONG_RECORD_SHAPE), "{d:#?}");
+    }
+
+    /// Same-shape reassignment stays legal (the common "update the
+    /// record" pattern), including through function results.
+    #[test]
+    fn record_same_shape_reassign_is_fine() {
+        let src = "local p = { x = 1, y = 2 }\np = { x = p.x + 1, y = p.y }\nprint(p.x)\n";
+        let (_, d) = run(src);
+        assert!(d.is_empty(), "{d:#?}");
+        let src = "function mk(x: int)\n    return { x = x, y = 0 }\nend\nlocal p = mk(1)\np = mk(2)\nprint(p.x)\n";
+        let (_, d) = run(src);
+        assert!(d.is_empty(), "{d:#?}");
+    }
+
+    /// Unknown-typed sides are skipped: recursion (Unknown return) and
+    /// unannotated params must not false-positive.
+    #[test]
+    fn record_shape_check_skips_unknown() {
+        let src = "function mk(x)\n    if x > 0 then\n        return { x = x, y = 0 }\n    end\n    return { x = 0, y = 0 }\nend\nlocal p = mk(1)\np = mk(2)\nprint(p.x)\n";
+        let (_, d) = run(src);
+        assert!(d.is_empty(), "{d:#?}");
+    }
 }

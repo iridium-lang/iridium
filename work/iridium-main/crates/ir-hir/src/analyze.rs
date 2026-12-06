@@ -948,7 +948,7 @@ fn check_stmt(cx: &mut Cx, stmt: &a::Stmt) {
             for v in values {
                 check_expr(cx, v);
             }
-            for t in targets {
+            for (ti, t) in targets.iter().enumerate() {
                 check_expr(cx, t);
                 // type-flow: assignment updates the local's type if Unknown
                 if let a::Expr::Var(n) = t {
@@ -957,6 +957,44 @@ fn check_stmt(cx: &mut Cx, stmt: &a::Stmt) {
                         // narrowing ("x is not nil here") on the old
                         // value is gone — the new one may be nil again
                         cx.clear_narrow(&res);
+                        // record-shape check (SPEC §4: reassignment
+                        // keeps the declared type): a record-typed
+                        // binding cannot be reassigned to a record of
+                        // a different shape. Only fires when both
+                        // shapes are known (concrete record types) —
+                        // Unknown sides are re-analyzed in later
+                        // rounds anyway.
+                        let (declared, decl_span) = match &res {
+                            Res::Local(f, i) => {
+                                (cx.funcs[*f].locals[*i].ty.clone(), cx.funcs[*f].locals[*i].span)
+                            }
+                            Res::Global(i) => {
+                                (cx.globals[*i].ty.clone(), cx.globals[*i].span)
+                            }
+                            _ => (Ty::Unknown, n.span),
+                        };
+                        if let (Ty::Record(_), Some(v)) = (&declared, values.get(ti)) {
+                            if let Ty::Record(_) = cx.expr_ty(v).unwrap_or(Ty::Unknown) {
+                                let vt = cx.expr_ty(v).unwrap_or(Ty::Unknown);
+                                if Ty::unify(&declared, &vt).is_none() {
+                                    let d = Diagnostic::error(
+                                        code::WRONG_RECORD_SHAPE,
+                                        format!(
+                                            "`{}` is declared as {}, but this value is {}",
+                                            n.name,
+                                            declared.show(),
+                                            vt.show()
+                                        ),
+                                        v.span(),
+                                    )
+                                    .label(format!("a {}", vt.show()))
+                                    .secondary(decl_span, format!("`{}` is declared here", n.name))
+                                    .secondary(n.span, "reassigned here")
+                                    .help("reassign with the same fields, or bind a fresh `local` for the other shape");
+                                    cx.err(d);
+                                }
+                            }
+                        }
                         if let Res::Local(f, idx) = res {
                             if let Some(v) = values.first() {
                                 let vt = cx.expr_ty(v).unwrap_or(Ty::Unknown);
