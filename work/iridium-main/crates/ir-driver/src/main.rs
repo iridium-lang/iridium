@@ -47,7 +47,9 @@ USAGE:
     ir --help | -h                  print this summary
 
 OPTIONS:
-    --emit=tokens|ast|mir           dump tokens / AST / lowered MIR instead of running
+    --emit=tokens|ast|mir|resolve-stable
+                                  dump tokens / AST / lowered MIR / resolutions
+                                  instead of running
   --backend=tree|mir              execution tier (default tree; mir runs the
                                   Phase 4 MIR interpreter)
     --show-modes                    (check) print inferred parameter modes
@@ -369,6 +371,13 @@ impl Cli {
 
         let analysis = ir_hir::analyze(&chunk, file);
         diags.extend(analysis.diags.clone());
+
+        // Stage 4 oracle: the stable resolution dump (see
+        // docs/USAGE.md). Printed even when the analysis found errors,
+        // mirroring `ir parse` dumping recovered ASTs.
+        if self.emit.as_deref() == Some("resolve-stable") {
+            print!("{}", ir_hir::dump::resolve_stable(&analysis));
+        }
 
         // MIR: lower + ownership analyses (IR0384 partial moves,
         // IR0390 definite init, IR0502 iterator invalidation). Only

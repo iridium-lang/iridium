@@ -59,6 +59,7 @@ ir run FILE.ir [OPTIONS]       type-check, then run in the checked interpreter
 ir build FILE.ir [OPTIONS]     compile to a native executable
 ir check FILE.ir [OPTIONS]     type-check only
 ir lex FILE.ir                 print the token stream (stable dump format)
+ir parse FILE.ir               print the AST (stable dump format)
 ir fmt FILE.ir                 format in place (IRR_FMT_CHECK=1 = check only)
 ir repl                        interactive REPL
 ir explain CODE                long-form explanation of a diagnostic code
@@ -71,7 +72,7 @@ ir --help | -h                 print this summary
 | Option | Applies to | Meaning |
 |---|---|---|
 | `--backend=tree\|mir` | `run` | execution tier (default `tree`) |
-| `--emit=tokens\|ast\|mir` | `run` | dump the requested representation instead of running |
+| `--emit=tokens\|ast\|mir\|resolve-stable` | `run`, `check` | dump the requested representation instead of running (`resolve-stable` prints the analysis resolution tables; see below) |
 | `-- ARGS` | `run`, `repl` | program arguments, returned by `os.args()` (native binaries read their own `argv[1..]`) |
 | `--max-steps N` | `run` | interpreter statement budget (default 5000000; interpreters only) |
 | `--max-depth N` | `run` | interpreter call-depth budget (default 512, at most 100000; native binaries read the same budget from `IRR_MAX_DEPTH`, default 512) |
@@ -214,6 +215,85 @@ Chunk 0 13
 
 The `-` under `Name 6 7 x` is `NameTy`'s absent optional type; a typed
 local (`local x: int = 1`) prints a `TypeNamed` line there instead.
+
+## Resolution dump (`ir check --emit=resolve-stable`)
+
+`ir check FILE --emit=resolve-stable` runs the whole check pipeline
+(lex, parse, module expansion, HIR analysis) and prints the analysis's
+**name-resolution state** in the stable dump format — like `ir lex`
+and `ir parse`, a format whose only purpose is to be identical across
+compiler versions and implementations (the self-hosted analyzer,
+`compiler/analyze.ir`, must reproduce it byte for byte; Stage 4's
+differential harness is the enforcer). The dump goes to stdout even
+when the analysis found errors (mirroring `ir parse` dumping recovered
+ASTs); diagnostics still go to stderr and the exit code is unchanged
+(1 on any error).
+
+Six sections in a fixed order, one line per row, LF endings,
+single-space fields. Ids are the analyzer's own 0-based ids: function
+ids, per-function local indices, and main-chunk global indices. `LO`
+and `HI` are decimal byte offsets in the file named by the id; file
+`0` is the main file, module files get ids in require order.
+
+```
+resolutions N
+RES FILE LO HI SHAPE
+funcs N
+FUNC FID LO HI NAME NPARAMS
+  LOC IDX LO HI PARAM NAME
+globals N
+GLOBAL IDX LO HI NAME
+namespaces N
+NS NAME COUNT
+  NSM METHOD FID
+enums N
+ENUM NAME COUNT
+  VAR VARIANT
+```
+
+* `RES` rows are the resolution table (every resolved name use),
+  sorted by (file, lo, hi). `SHAPE` is one of:
+  * `global IDX` — a main-chunk slot (top-level locals, loop
+    variables, module globals);
+  * `local F IDX` — function F's local slot;
+  * `builtin NAME` — a builtin function value (`print`, `tostring`,
+    `tonumber`, `copy`, `type_of`, `ipairs`; `pairs` resolves to the
+    same `ipairs` builtin);
+  * `fn F` — a reference to top-level function F (the analyzer encodes
+    it as an empty-namespace namespace function whose name string
+    holds the decimal function id — the dump makes that explicit);
+  * `ns NS.METHOD` — a namespace method value (`Account.deposit`);
+  * `std FULL` — a standard-library function (`string.upper`,
+    `math.sqrt`, …), in dotted form;
+  * `error` — unresolved; an IR0101 diagnostic was emitted.
+* `FUNC` rows list every function in id order (top-level declarations
+  and `local function` bindings, in discovery order) with the whole
+  local table (`LOC` rows: index, span, `1`/`0` parameter flag,
+  name). Parameter annotations and inferred types are **not** here —
+  they are the types dump's business.
+* `GLOBAL` rows list the main chunk's slots in index order.
+* `NS`/`NSM` rows list namespaces (sorted) and their methods (sorted),
+  with the function id each method resolves to.
+* `ENUM`/`VAR` rows list `type` declarations (sorted) and their
+  variants in declaration order.
+
+Example:
+
+```
+$ printf 'local x = 1\nprint(x)\n' > demo.ir
+$ ir check demo.ir --emit=resolve-stable
+resolutions 1
+RES 0 13 14 global 0
+funcs 0
+globals 1
+GLOBAL 0 6 7 x
+namespaces 0
+enums 0
+```
+
+(The one `RES` row is the `x` in `print(x)` — the argument resolves to
+global slot 0. The callee `print` resolves to a builtin and prints
+`builtin print` — a call with arguments shows one row per name use.)
 
 ## Examples
 

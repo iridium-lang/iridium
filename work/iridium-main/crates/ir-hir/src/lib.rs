@@ -3,6 +3,7 @@
 //! plus resolution and type tables) — Phase 3 lowers it to MIR.
 
 pub mod analyze;
+pub mod dump;
 pub mod stdexec;
 pub mod stdfn;
 
