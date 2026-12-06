@@ -1,7 +1,7 @@
-local r = { owner = "Ada", balance = 0 }
-local o = r.owner
+local r = { owner = "Ada", tags = { "a", "b" } }
+local t = r.tags
 consume(r)
 
 function consume(x)
-    print(x.balance)
+    print(x.owner)
 end

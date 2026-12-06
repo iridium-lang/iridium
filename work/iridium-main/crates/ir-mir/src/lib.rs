@@ -577,9 +577,11 @@ mod tests {
 
     #[test]
     fn partial_move_field_then_whole() {
-        // r.owner moved out, then r passed as a whole
+        // r.tags (an owning array field) moved out, then r passed as a
+        // whole. A value-typed field (the string `owner`) would copy —
+        // see partial_move_ok_when_field_copied_or_set_back.
         let (_, d) = mir_of(
-            "local r = { owner = \"Ada\", balance = 0 }\nlocal o = r.owner\ntake(r)\n\nfunction take(x)\n    print(x.balance)\nend\n",
+            "local r = { owner = \"Ada\", tags = { \"a\" } }\nlocal t = r.tags\ntake(r)\n\nfunction take(x)\n    print(x.owner)\nend\n",
         );
         assert!(codes(&d).contains(&"IR0384"), "{d:#?}");
     }
@@ -588,19 +590,16 @@ mod tests {
     fn partial_move_ok_when_field_copied_or_set_back() {
         // writing the field back re-initializes; no error
         let (_, d) = mir_of(
-            "local r = { owner = \"Ada\", balance = 0 }\nlocal o = r.owner\nr.owner = \"Alan\"\ntake(r)\n\nfunction take(x)\n    print(x.balance)\nend\n",
+            "local r = { owner = \"Ada\", tags = { \"a\" } }\nlocal t = r.tags\nr.tags = { \"b\" }\ntake(r)\n\nfunction take(x)\n    print(x.owner)\nend\n",
         );
         assert!(!codes(&d).contains(&"IR0384"), "{d:#?}");
-        // no move of a copy-typed field: ints are copy
+        // value-typed fields (int/float/bool/string) COPY on read
+        // (SPEC §3.2): no partial move — the record stays usable as a
+        // whole. MIR's check is field-type-aware since Stage 1.5.
         let (_, d2) = mir_of(
-            "local r = { owner = \"Ada\", balance = 0 }\nlocal b = r.balance\ntake(r)\n\nfunction take(x)\n    print(x.owner)\nend\n",
+            "local r = { owner = \"Ada\", balance = 0 }\nlocal o = r.owner\nlocal b = r.balance\ntake(r)\n\nfunction take(x)\n    print(x.owner)\nend\n",
         );
-        // b is int (copy) — but our MIR approximation treats any field
-        // of an owning record as moving; the *front end* already checks
-        // field types precisely (HIR PARTIALLY_MOVED fires on owning
-        // fields only). MIR's is the coarse net; assert no false error
-        // for the set-back case only.
-        let _ = d2;
+        assert!(!codes(&d2).contains(&"IR0384"), "{d2:#?}");
     }
 
     #[test]

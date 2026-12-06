@@ -850,7 +850,10 @@ fn emit_stmt<M: Module>(ctx: &mut FnCtx<'_, M>, b: &mut FunctionBuilder, s: &Stm
                 }
                 (UnOp::Not, Some(SlotKind::Bool)) => {
                     let v = operand_bool(ctx, b, operand);
-                    let inv = b.ins().bnot(v);
+                    // logical not: `v == 0`. (A bitwise bnot of i8 1
+                    // leaves 0b11111110, which reads back as true —
+                    // `not x` printed `true` for every x.)
+                    let inv = b.ins().icmp_imm(IntCC::Equal, v, 0);
                     if let Place::Local(l) = place {
                         ctx.store_raw(b, *l, inv);
                     }
@@ -880,12 +883,25 @@ fn emit_stmt<M: Module>(ctx: &mut FnCtx<'_, M>, b: &mut FunctionBuilder, s: &Stm
                     }
                 }
                 _ => {
-                    let v = ctx.operand_ptr(b, operand, 100);
-                    let out = scratch_addr(ctx, b, 101);
-                    let site_v = i32imm(b, site);
-                    let f = ctx.rt_ref(b, Rt::Neg);
-                    b.ins().call(f, &[v, out, site_v]);
-                    ctx.write_place(b, place, out);
+                    match op {
+                        // boxed `not`: irrt_not(v, out) — Lua truthiness
+                        // (nil/false falsy, everything else truthy)
+                        UnOp::Not => {
+                            let v = ctx.operand_ptr(b, operand, 100);
+                            let out = scratch_addr(ctx, b, 101);
+                            let f = ctx.rt_ref(b, Rt::Not);
+                            b.ins().call(f, &[v, out]);
+                            ctx.write_place(b, place, out);
+                        }
+                        _ => {
+                            let v = ctx.operand_ptr(b, operand, 100);
+                            let out = scratch_addr(ctx, b, 101);
+                            let site_v = i32imm(b, site);
+                            let f = ctx.rt_ref(b, Rt::Neg);
+                            b.ins().call(f, &[v, out, site_v]);
+                            ctx.write_place(b, place, out);
+                        }
+                    }
                 }
             }
         }
@@ -1142,6 +1158,12 @@ fn operand_f64<M: Module>(ctx: &mut FnCtx<'_, M>, b: &mut FunctionBuilder, o: &O
 fn operand_bool<M: Module>(ctx: &mut FnCtx<'_, M>, b: &mut FunctionBuilder, o: &Operand) -> Value {
     match o {
         Operand::Const(Const::Bool(v)) => b.ins().iconst(types::I8, *v as i64),
+        // Lua truthiness: nil and false are falsy, everything else
+        // (including int 0) is truthy — non-bool constants have a
+        // compile-time truthiness. `not 1` used to hit the fallback
+        // below and panic the compiler.
+        Operand::Const(Const::Nil) => b.ins().iconst(types::I8, 0),
+        Operand::Const(_) => b.ins().iconst(types::I8, 1),
         Operand::Copy(p) | Operand::Move(p) => match p {
             Place::Local(l) if ctx.kind(*l) == SlotKind::Bool => ctx.load_raw(b, *l),
             other => {
@@ -1151,7 +1173,6 @@ fn operand_bool<M: Module>(ctx: &mut FnCtx<'_, M>, b: &mut FunctionBuilder, o: &
                 b.inst_results(c)[0]
             }
         },
-        _ => unreachable!("non-bool in bool path"),
     }
 }
 
