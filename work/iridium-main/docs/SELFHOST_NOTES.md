@@ -27,7 +27,7 @@ and the `.ir` side must run on **all three tiers**:
 | 1 | leaf ports: `compiler/span.ir`, `compiler/diag.ir`, `compiler/token.ir` (+ 2 latent driver/analyzer bug fixes) | done |
 | 1.5 | hardening: module memoization, value-field copies, nil-narrowing after early exit, record-shape reassign is an error | done |
 | 2 | `compiler/lexer.ir` (port of crates/ir-lexer) + `ir lex` stable dump + three-tier differential (`tests/stage2.rs`) | done |
-| 3 | `compiler/ast.ir` + `compiler/parser.ir` (port of crates/ir-parser lib.rs + ast.rs) + `ir parse` stable AST dump + differential (`tests/stage3.rs`) | in progress |
+| 3 | `compiler/ast.ir` + `compiler/parser.ir` (port of crates/ir-parser lib.rs + ast.rs) + `ir parse` stable AST dump + differential (`tests/stage3.rs`) | in progress — ast.ir, `ir parse`, the port and the smoke differential landed; full corpus harness next |
 | 4+ | HIR/analyze, MIR lower, codegen — not planned yet | — |
 
 Approvals so far: Stage 1.5 approved Stage 2; Stage 2 approved Stage 3.
@@ -183,3 +183,20 @@ big-file tests pass `--max-steps` explicitly.
 To be measured at the end of Stage 3 (parser alone and lexer+parser on
 `analyze.rs` on the native tier; step counts for a mid-sized file on
 the interpreters) and recorded here.
+
+## Stage 3 bug fixes so far (prep commit)
+
+- **Declared parameter annotations are real types.** Top-level
+  `function` declarations registered every parameter as Unknown,
+  ignoring `id: int` (local functions honored annotations). Parameter
+  types depended entirely on call-site propagation, which runs before
+  callee return types are known — passing a call result as an INDEX
+  argument (`set_a(p, new_node(p), v)`) left the parameter Unknown and
+  the indexed write failed with IR0303. Fixed in ir-hir's
+  hoist_toplevel (three registration sites); regression test
+  `annotated_params_are_real_types_on_every_tier`.
+- **Labels on the same source line share it.** compiler/diag.ir
+  printed the source line once PER LABEL; IR0010 (duplicate
+  parameter, primary + secondary on one line) is the first producer
+  and rendered the line twice. Fixed to group by line like Rust's
+  renderer; regression test `secondary_labels_share_the_source_line`.

@@ -754,3 +754,86 @@ fn run_ir_shared(dir: &Dir) -> RunOut {
     }
     t
 }
+
+// ---------------------------------------------------------------------------
+// The differential: `ir parse` vs the .ir parser (parse-driver.ir)
+// ---------------------------------------------------------------------------
+
+/// Build the native parse driver once per test-binary run.
+fn native_driver() -> PathBuf {
+    use std::sync::OnceLock;
+    static EXE: OnceLock<PathBuf> = OnceLock::new();
+    EXE.get_or_init(|| {
+        let dir = Dir::new("native");
+        install_driver(&dir, "parse-driver.ir");
+        let build = {
+            let mut c = Command::new(ir_binary());
+            c.args(["build", "parse-driver.ir", "--out=parse_native"])
+                .current_dir(dir.path())
+                .env("NO_COLOR", "1");
+            run(&mut c)
+        };
+        assert_eq!(
+            build.code, 0,
+            "native parse-driver build failed:\n{}{}",
+            build.stdout, build.stderr
+        );
+        // leak the dir: the exe must outlive this call (the OS temp
+        // cleaner eventually removes it; a few hundred KB)
+        let p = dir.path().join("parse_native");
+        std::mem::forget(dir);
+        p
+    })
+    .clone()
+}
+
+/// One case: the input is written to `case.ir`, the oracle (`ir
+/// parse`) and the three .ir-parser tiers run, and all four must
+/// agree on stdout, stderr and exit code.
+fn diff_case(dir: &Dir, tag: &str, src: &str) {
+    dir.write("case.ir", src);
+    let o = oracle(dir);
+    let t = driver_tree(dir, "parse-driver.ir");
+    let m = driver_mir(dir, "parse-driver.ir");
+    let n = driver_native(&native_driver(), dir);
+    for (tier, out) in [("tree", &t), ("mir", &m), ("native", &n)] {
+        assert_eq!(
+            o.code, out.code,
+            "{tag}: exit code differs oracle/{tier} ({} vs {})\n--oracle stderr--\n{}\n--{tier} stderr--\n{}",
+            o.code, out.code, o.stderr, out.stderr
+        );
+        assert_eq!(
+            o.stdout, out.stdout,
+            "{tag}: AST dump differs oracle/{tier}:\n--oracle--\n{}\n--{tier}--\n{}",
+            o.stdout, out.stdout
+        );
+        assert_eq!(
+            o.stderr, out.stderr,
+            "{tag}: diagnostics differ oracle/{tier}:\n--oracle--\n{}\n--{tier}--\n{}",
+            o.stderr, out.stderr
+        );
+    }
+}
+
+/// The smoke differential: one well-formed and one error case through
+/// the whole pipeline (the full corpus lands with the harness).
+#[test]
+fn diff_smoke() {
+    let dir = Dir::new("smoke");
+    install_driver(&dir, "parse-driver.ir");
+    diff_case(
+        &dir,
+        "smoke/good",
+        "local x = 1.5\nif x then\n    print(\"hi\")\nend\n",
+    );
+    diff_case(
+        &dir,
+        "smoke/dup-param",
+        "function f(x, x) return x end\n",
+    );
+    diff_case(
+        &dir,
+        "smoke/missing-then",
+        "if x do\n    print(x)\nend\nlocal y = 1\n",
+    );
+}

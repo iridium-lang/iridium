@@ -1,0 +1,2352 @@
+-- compiler/parser.ir — Stage 3 self-hosted port of crates/ir-parser
+-- (lib.rs + ast.rs).
+--
+-- Recursive descent for statements, Pratt (precedence climbing) for
+-- expressions, statement-level error recovery with a 32-diagnostic
+-- budget, and the same diagnostics with the same codes, messages and
+-- spans as the Rust parser. Never panics on any token stream. The
+-- differential harness (crates/ir-driver/tests/stage3.rs) holds this
+-- port byte-for-byte identical to `ir parse` (the stable AST dump,
+-- crates/ir-parser's dump module) on every tier: tree interpreter,
+-- MIR interpreter and native builds, over the whole UI corpus, the
+-- examples, boundary and parse-error cases and the fuzz corpus.
+--
+-- The AST is an ARENA of parallel primitive arrays (the span.ir /
+-- lexer.ir pattern) inside one parser record — see compiler/ast.ir
+-- for the kind numbering and the slot layout. Node ids are 1-based;
+-- 0 means "absent" (Rust's Option). Lists are sibling chains: the
+-- parent slot points at the first element and elements chain through
+-- the `nnext` store.
+--
+-- Port notes (divergences from the Rust crate, none observable
+-- through this module's API):
+--   * Rust's Option<Stmt>/Option<Expr>/Option<Name> returns become
+--     0 (absent) or a node id; every Rust `?` is an explicit
+--     `if x == 0 then return 0 end`. Result<TypeExpr, ()> becomes
+--     0-or-id the same way.
+--   * Rust's `parse` consumes a Vec<Token>; Iridium's lexer result
+--     already stores tokens as parallel primitive arrays, so the
+--     parser record MOVES those six stores (plus the six lexical
+--     diagnostic stores, rendered before the parse ones) into itself
+--     — new_parser extracts them from the result record through its
+--     parameter (the only safe way: extracting a field of a LOCAL
+--     record moves it, through a parameter it borrows).
+--   * Token indices are 1-based; Rust's `pos.saturating_sub(1)`
+--     becomes max(pos - 1, 1), `toks.get(pos + n).unwrap_or(last)`
+--     clamps to ntok. `bump` never moves past the Eof token.
+--   * Span joins use span.span_to's arithmetic (lo = min, hi = max)
+--     inline, via span_join below — a 4-int helper because Iridium
+--     has no multiple returns.
+--   * The Rust parser keeps lex and parse diagnostics in separate
+--     vectors and extends lex with parse for rendering; the budget
+--     (32) counts PARSE diagnostics only. This port keeps them in
+--     separate store groups for exactly that reason.
+--   * Error-recovery quirk preserved: expect_end's diagnostic is not
+--     budget-checked; err_expected's is.
+--
+-- Phase 1 discipline (as in lexer.ir):
+--   * every array read is funneled through a helper with a typed
+--     index parameter that narrows internally (nilable reads);
+--   * all state travels through the parser record, and every
+--     function receives it as a parameter — no function mutates a
+--     chunk global, and no local record's fields are ever extracted
+--     (that moves them);
+--   * `and`/`or` only join bools; nil tests are separate ifs.
+
+local span = require("./span")
+local diag = require("./diag")
+local T = require("./token")
+local L = require("./lexer")
+local A = require("./ast")
+
+-- The error budget: err_expected stops reporting after this many
+-- PARSE diagnostics (Rust's ERROR_BUDGET; lex diagnostics do not
+-- count).
+local ERROR_BUDGET = 32
+
+-- ---------------------------------------------------------------------------
+-- The parser state
+-- ---------------------------------------------------------------------------
+
+-- Build the parser for one source file: tokenize it (the lexer is
+-- required once and memoized), then MOVE the token and
+-- lexical-diagnostic stores out of the (local) lexer result — the
+-- result record is never used whole after the literal below, and a
+-- local's fields may move into a new record (the span.ir
+-- smap_load pattern). Crossing the lexer result through a PARAMETER
+-- instead poisons this module's inference (the analyzer cannot unify
+-- the cross-module record with the extractions), so the tokenize
+-- call lives here.
+function new_parser(file: int, src: string)
+    local res = L.tokenize(file, src)
+    local ntok = #res.kinds
+    local nkinds: int[] = { }
+    local nlos: int[] = { }
+    local nhis: int[] = { }
+    local na: int[] = { }
+    local nb: int[] = { }
+    local nc: int[] = { }
+    local nd: int[] = { }
+    local ne: int[] = { }
+    local nnext: int[] = { }
+    local nival: int[] = { }
+    local nfval: float[] = { }
+    local nsval: string[] = { }
+    local dcodes: string[] = { }
+    local dmsgs: string[] = { }
+    local dlos: int[] = { }
+    local dhis: int[] = { }
+    local dlabels: string[] = { }
+    local dhelps: string[] = { }
+    local dseclos: int[] = { }
+    local dsechi: int[] = { }
+    local dsectext: string[] = { }
+    local dlines: string[] = { }
+    return {
+        file = file,
+        ntok = ntok,
+        pos = 1,
+        chunk = 0,
+        -- token stores (from the lexer result)
+        tk_kinds = res.kinds,
+        tk_los = res.los,
+        tk_his = res.his,
+        tk_ivals = res.ivals,
+        tk_fvals = res.fvals,
+        tk_svals = res.svals,
+        -- lexical diagnostics (from the lexer result)
+        lex_dcodes = res.dcodes,
+        lex_dmsgs = res.dmsgs,
+        lex_dlos = res.dlos,
+        lex_dhis = res.dhis,
+        lex_dlabels = res.dlabels,
+        lex_dhelps = res.dhelps,
+        -- the AST arena
+        nkinds = nkinds,
+        nlos = nlos,
+        nhis = nhis,
+        na = na,
+        nb = nb,
+        nc = nc,
+        nd = nd,
+        ne = ne,
+        nnext = nnext,
+        nival = nival,
+        nfval = nfval,
+        nsval = nsval,
+        -- parse diagnostic stores
+        dcodes = dcodes,
+        dmsgs = dmsgs,
+        dlos = dlos,
+        dhis = dhis,
+        dlabels = dlabels,
+        dhelps = dhelps,
+        dseclos = dseclos,
+        dsechi = dsechi,
+        dsectext = dsectext,
+        -- the stable dump lines (filled by stable_lines)
+        dlines = dlines,
+    }
+end
+
+-- ---------------------------------------------------------------------------
+-- The arena: node creation and access
+-- ---------------------------------------------------------------------------
+
+-- Append one node with the given kind and span; all slots default
+-- (children 0, payloads zero/empty). Returns the node id (1-based).
+function new_node(p, kind: int, lo: int, hi: int): int
+    table.insert(p.nkinds, kind)
+    table.insert(p.nlos, lo)
+    table.insert(p.nhis, hi)
+    table.insert(p.na, 0)
+    table.insert(p.nb, 0)
+    table.insert(p.nc, 0)
+    table.insert(p.nd, 0)
+    table.insert(p.ne, 0)
+    table.insert(p.nnext, 0)
+    table.insert(p.nival, 0)
+    table.insert(p.nfval, 0.0)
+    table.insert(p.nsval, "")
+    return #p.nkinds
+end
+
+function set_a(p, id: int, v: int)
+    p.na[id] = v
+end
+
+function set_b(p, id: int, v: int)
+    p.nb[id] = v
+end
+
+function set_c(p, id: int, v: int)
+    p.nc[id] = v
+end
+
+function set_d(p, id: int, v: int)
+    p.nd[id] = v
+end
+
+function set_e(p, id: int, v: int)
+    p.ne[id] = v
+end
+
+function set_next(p, id: int, v: int)
+    p.nnext[id] = v
+end
+
+function set_ival(p, id: int, v: int)
+    p.nival[id] = v
+end
+
+function set_fval(p, id: int, v: float)
+    p.nfval[id] = v
+end
+
+function set_sval(p, id: int, v: string)
+    p.nsval[id] = v
+end
+
+-- Slot reads (0 on any hole; ids are dense so this is total).
+function child_a(p, id: int): int
+    local v = p.na[id]
+    if v ~= nil then
+        return v
+    end
+    return 0
+end
+
+function child_b(p, id: int): int
+    local v = p.nb[id]
+    if v ~= nil then
+        return v
+    end
+    return 0
+end
+
+function child_c(p, id: int): int
+    local v = p.nc[id]
+    if v ~= nil then
+        return v
+    end
+    return 0
+end
+
+function child_d(p, id: int): int
+    local v = p.nd[id]
+    if v ~= nil then
+        return v
+    end
+    return 0
+end
+
+function child_e(p, id: int): int
+    local v = p.ne[id]
+    if v ~= nil then
+        return v
+    end
+    return 0
+end
+
+function next_of(p, id: int): int
+    local v = p.nnext[id]
+    if v ~= nil then
+        return v
+    end
+    return 0
+end
+
+function lo_of(p, id: int): int
+    local v = p.nlos[id]
+    if v ~= nil then
+        return v
+    end
+    return 0
+end
+
+function hi_of(p, id: int): int
+    local v = p.nhis[id]
+    if v ~= nil then
+        return v
+    end
+    return 0
+end
+
+function ival_of(p, id: int): int
+    local v = p.nival[id]
+    if v ~= nil then
+        return v
+    end
+    return 0
+end
+
+function fval_of(p, id: int): float
+    local v = p.nfval[id]
+    if v ~= nil then
+        return v
+    end
+    return 0.0
+end
+
+function sval_of(p, id: int): string
+    local v = p.nsval[id]
+    if v ~= nil then
+        return v
+    end
+    return ""
+end
+
+-- The kind of a node (0 on a hole; the arena is dense so total).
+function kind_of(p, id: int): int
+    local v = p.nkinds[id]
+    if v ~= nil then
+        return v
+    end
+    return 0
+end
+
+-- id i of an int[] local, 0 on a hole (typed-index funnel).
+function id_at(ids: int[], i: int): int
+    local v = ids[i]
+    if v ~= nil then
+        return v
+    end
+    return 0
+end
+
+-- Chain `ids` through the nnext store and return the FIRST id (0 for
+-- an empty list) — the value for the parent's list slot.
+function link_list(p, ids: int[]): int
+    local n = #ids
+    if n == 0 then
+        return 0
+    end
+    local i = 1
+    while i < n do
+        set_next(p, id_at(ids, i), id_at(ids, i + 1))
+        i += 1
+    end
+    return id_at(ids, 1)
+end
+
+-- The number of nodes in a sibling chain.
+function count_list(p, head: int): int
+    local n = 0
+    local c = head
+    while c ~= 0 do
+        n += 1
+        c = next_of(p, c)
+    end
+    return n
+end
+
+-- ---------------------------------------------------------------------------
+-- The token cursor
+-- ---------------------------------------------------------------------------
+
+-- Kind of token index idx (1-based, clamped into 1..ntok).
+function tk_kind(p, idx: int): int
+    local i = idx
+    if i < 1 then
+        i = 1
+    end
+    if i > p.ntok then
+        i = p.ntok
+    end
+    local k = p.tk_kinds[i]
+    if k ~= nil then
+        return k
+    end
+    return T.EOF
+end
+
+function cur_kind(p): int
+    return tk_kind(p, p.pos)
+end
+
+function peek_kind(p, n: int): int
+    return tk_kind(p, p.pos + n)
+end
+
+function tk_lo(p, idx: int): int
+    local i = idx
+    if i < 1 then
+        i = 1
+    end
+    if i > p.ntok then
+        i = p.ntok
+    end
+    local v = p.tk_los[i]
+    if v ~= nil then
+        return v
+    end
+    return 0
+end
+
+function tk_hi(p, idx: int): int
+    local i = idx
+    if i < 1 then
+        i = 1
+    end
+    if i > p.ntok then
+        i = p.ntok
+    end
+    local v = p.tk_his[i]
+    if v ~= nil then
+        return v
+    end
+    return 0
+end
+
+function cur_lo(p): int
+    return tk_lo(p, p.pos)
+end
+
+function cur_hi(p): int
+    return tk_hi(p, p.pos)
+end
+
+-- Span of the token BEFORE the cursor (Rust's prev_span: pos-1
+-- clamped so position 1 reads the current token).
+function prev_lo(p): int
+    local i = p.pos - 1
+    if i < 1 then
+        i = 1
+    end
+    return tk_lo(p, i)
+end
+
+function prev_hi(p): int
+    local i = p.pos - 1
+    if i < 1 then
+        i = 1
+    end
+    return tk_hi(p, i)
+end
+
+function tk_ival(p, idx: int): int
+    local v = p.tk_ivals[idx]
+    if v ~= nil then
+        return v
+    end
+    return 0
+end
+
+function tk_fval(p, idx: int): float
+    local v = p.tk_fvals[idx]
+    if v ~= nil then
+        return v
+    end
+    return 0.0
+end
+
+function tk_sval(p, idx: int): string
+    local v = p.tk_svals[idx]
+    if v ~= nil then
+        return v
+    end
+    return ""
+end
+
+-- Advance one token; never past the trailing Eof (Rust's bump).
+function bump(p)
+    if p.pos < p.ntok then
+        p.pos += 1
+    end
+end
+
+function at(p, kind: int): bool
+    return cur_kind(p) == kind
+end
+
+function at_eof(p): bool
+    return cur_kind(p) == T.EOF
+end
+
+function eat(p, kind: int): bool
+    if at(p, kind) then
+        bump(p)
+        return true
+    end
+    return false
+end
+
+-- Skip newline tokens (used inside expressions/lists).
+function skip_newlines(p)
+    while cur_kind(p) == T.NEWLINE do
+        bump(p)
+    end
+end
+
+-- Does the stops list contain this token kind?
+function has_stop(stops: int[], k: int): bool
+    local i = 1
+    local n = #stops
+    while i <= n do
+        local s = stops[i]
+        if s ~= nil then
+            if s == k then
+                return true
+            end
+        end
+        i += 1
+    end
+    return false
+end
+
+-- A token that begins a statement (resync's sync set).
+function starts_stmt_kind(k: int): bool
+    return k == T.LOCAL or k == T.IF or k == T.WHILE or k == T.FOR or k == T.FUNCTION or k == T.RETURN or k == T.BREAK or k == T.REPEAT
+end
+
+-- Span join (span.span_to's arithmetic: lo = min, hi = max) as a
+-- record, because Iridium has no multiple returns.
+function span_join(alo: int, ahi: int, blo: int, bhi: int)
+    local lo = alo
+    if blo < lo then
+        lo = blo
+    end
+    local hi = ahi
+    if bhi > hi then
+        hi = bhi
+    end
+    return { lo = lo, hi = hi }
+end
+
+-- ---------------------------------------------------------------------------
+-- Diagnostics
+-- ---------------------------------------------------------------------------
+
+-- Record one parse diagnostic. label is the primary label; help ""
+-- means none; seclo/sechi/sectext describe one optional secondary
+-- label (seclo 0 = none).
+function push_diag(p, code: string, msg: string, lo: int, hi: int, label: string, help: string, seclo: int, sechi: int, sectext: string)
+    table.insert(p.dcodes, code)
+    table.insert(p.dmsgs, msg)
+    table.insert(p.dlos, lo)
+    table.insert(p.dhis, hi)
+    table.insert(p.dlabels, label)
+    table.insert(p.dhelps, help)
+    table.insert(p.dseclos, seclo)
+    table.insert(p.dsechi, sechi)
+    table.insert(p.dsectext, sectext)
+end
+
+-- Strip leading and trailing ` pairs (Rust's trim_matches('`')).
+function trim_backticks(s: string): string
+    local out = s
+    local going = true
+    while going do
+        local n = #out
+        if n >= 2 then
+            local first = string.sub(out, 1, 1)
+            local last = string.sub(out, n, n)
+            if first == "`" and last == "`" then
+                out = string.sub(out, 2, n - 1)
+            else
+                going = false
+            end
+        else
+            going = false
+        end
+    end
+    return out
+end
+
+-- err_expected: "expected WHAT, found GOT", one primary label, at
+-- most one help, and only under the budget (which counts parse
+-- diagnostics, not lexical ones).
+function err_expected(p, what: string, got_kind: int, got_name: string, lo: int, hi: int, help: string)
+    if #p.dcodes >= ERROR_BUDGET then
+        return
+    end
+    local described = T.describe(got_kind, got_name)
+    local msg = "expected " .. what .. ", found " .. described
+    local label = "`" .. trim_backticks(described) .. "` does not belong here"
+    push_diag(p, diag.UNEXPECTED_TOKEN, msg, lo, hi, label, help, 0, 0, "")
+end
+
+-- Expect a token or report (without consuming on failure).
+-- Returns 1 (ok) or 0 (reported).
+function expect(p, kind: int, what: string): int
+    if at(p, kind) then
+        bump(p)
+        return 1
+    end
+    err_expected(p, what, cur_kind(p), tk_sval(p, p.pos), cur_lo(p), cur_hi(p), "")
+    return 0
+end
+
+-- Expect an identifier; returns a Name node id or 0 (reported).
+function expect_name(p, what: string): int
+    if cur_kind(p) == T.IDENT then
+        local lo = cur_lo(p)
+        local hi = cur_hi(p)
+        local text = tk_sval(p, p.pos)
+        bump(p)
+        return new_name(p, text, lo, hi)
+    end
+    err_expected(p, what, cur_kind(p), tk_sval(p, p.pos), cur_lo(p), cur_hi(p), "")
+    return 0
+end
+
+-- expect_end for callers that keep the span: report IR0002 when `end`
+-- is missing, and return start.to(end-or-peek) joined.
+function expect_end_span(p, what: string, alo: int, ahi: int)
+    local blo = cur_lo(p)
+    local bhi = cur_hi(p)
+    if at(p, T.END) then
+        bump(p)
+    else
+        local w = trim_backticks(what)
+        local msg = "this `" .. w .. "` block is never closed"
+        local label = "block body ends here, but `" .. w .. "` is missing"
+        push_diag(p, diag.MISSING_END, msg, blo, bhi, label, "add `end` on its own line after the last statement", 0, 0, "")
+    end
+    return span_join(alo, ahi, blo, bhi)
+end
+
+-- expect_end for callers that discard the span (parse_fnbody).
+function expect_end(p, what: string)
+    local blo = cur_lo(p)
+    local bhi = cur_hi(p)
+    if at(p, T.END) then
+        bump(p)
+    else
+        local w = trim_backticks(what)
+        local msg = "this `" .. w .. "` block is never closed"
+        local label = "block body ends here, but `" .. w .. "` is missing"
+        push_diag(p, diag.MISSING_END, msg, blo, bhi, label, "add `end` on its own line after the last statement", 0, 0, "")
+    end
+end
+
+-- Skip tokens until a plausible statement start at a line start, or
+-- one of `stops` (not consumed). Mirrors Rust's resync exactly:
+-- block terminators never stop the scan (only `stops` may), and a
+-- statement-starting token directly after a newline is a sync point.
+function resync(p, stops: int[])
+    local going = true
+    while going do
+        if at_eof(p) then
+            going = false
+        elseif has_stop(stops, cur_kind(p)) then
+            going = false
+        else
+            local starts = starts_stmt_kind(cur_kind(p))
+            local prev_nl = false
+            if p.pos > 1 then
+                if tk_kind(p, p.pos - 1) == T.NEWLINE then
+                    prev_nl = true
+                end
+            else
+                prev_nl = true
+            end
+            if starts and prev_nl then
+                going = false
+            else
+                bump(p)
+            end
+        end
+    end
+end
+
+-- Is the token after the current one a statement/block end (i.e.
+-- does the current soft keyword stand alone as a statement)?
+function next_is_stmt_end(p): bool
+    local k = peek_kind(p, 1)
+    return k == T.NEWLINE or k == T.EOF or k == T.END or k == T.ELSE or k == T.ELSEIF or k == T.UNTIL
+end
+
+-- ---------------------------------------------------------------------------
+-- Operators
+-- ---------------------------------------------------------------------------
+
+-- Infix precedence (higher binds tighter); 0 = not an infix operator.
+function infix_prec(op: int): int
+    if op == T.OR then
+        return 1
+    end
+    if op == T.AND then
+        return 2
+    end
+    if op == T.EQ_EQ then
+        return 3
+    end
+    if op == T.NOT_EQ then
+        return 3
+    end
+    if op == T.LT then
+        return 3
+    end
+    if op == T.GT then
+        return 3
+    end
+    if op == T.LE then
+        return 3
+    end
+    if op == T.GE then
+        return 3
+    end
+    if op == T.DOT_DOT then
+        return 4
+    end
+    if op == T.PLUS then
+        return 5
+    end
+    if op == T.MINUS then
+        return 5
+    end
+    if op == T.STAR then
+        return 6
+    end
+    if op == T.SLASH then
+        return 6
+    end
+    if op == T.DOUBLE_SLASH then
+        return 6
+    end
+    if op == T.PERCENT then
+        return 6
+    end
+    if op == T.CARET then
+        return 8
+    end
+    return 0
+end
+
+-- Token kind -> BinOp number (0 = not a binary operator).
+function tok_to_binop(op: int): int
+    if op == T.PLUS then
+        return A.BIN_ADD
+    end
+    if op == T.MINUS then
+        return A.BIN_SUB
+    end
+    if op == T.STAR then
+        return A.BIN_MUL
+    end
+    if op == T.SLASH then
+        return A.BIN_DIV
+    end
+    if op == T.DOUBLE_SLASH then
+        return A.BIN_INT_DIV
+    end
+    if op == T.PERCENT then
+        return A.BIN_MOD
+    end
+    if op == T.CARET then
+        return A.BIN_POW
+    end
+    if op == T.DOT_DOT then
+        return A.BIN_CONCAT
+    end
+    if op == T.EQ_EQ then
+        return A.BIN_EQ
+    end
+    if op == T.NOT_EQ then
+        return A.BIN_NE
+    end
+    if op == T.LT then
+        return A.BIN_LT
+    end
+    if op == T.GT then
+        return A.BIN_GT
+    end
+    if op == T.LE then
+        return A.BIN_LE
+    end
+    if op == T.GE then
+        return A.BIN_GE
+    end
+    if op == T.AND then
+        return A.BIN_AND
+    end
+    if op == T.OR then
+        return A.BIN_OR
+    end
+    return 0
+end
+
+-- Compound-assignment token -> the BinOp it expands to.
+function compound_op(op: int): int
+    if op == T.PLUS_EQ then
+        return A.BIN_ADD
+    end
+    if op == T.MINUS_EQ then
+        return A.BIN_SUB
+    end
+    if op == T.STAR_EQ then
+        return A.BIN_MUL
+    end
+    if op == T.SLASH_EQ then
+        return A.BIN_DIV
+    end
+    if op == T.PERCENT_EQ then
+        return A.BIN_MOD
+    end
+    return A.BIN_CONCAT
+end
+
+-- ---------------------------------------------------------------------------
+-- Node builders (the spanless Rust helpers get their documented
+-- derived spans here, once, at creation)
+-- ---------------------------------------------------------------------------
+
+-- Name: text payload, the identifier token's span.
+function new_name(p, text: string, lo: int, hi: int): int
+    local id = new_node(p, A.NAME, lo, hi)
+    set_sval(p, id, text)
+    return id
+end
+
+-- The name text of a Name node.
+function name_text(p, id: int): string
+    return sval_of(p, id)
+end
+
+-- NameTy: a (Name, Option<TypeExpr>) pair; span = the name's.
+function new_name_ty(p, name_id: int, ty_id: int): int
+    local id = new_node(p, A.NAME_TY, lo_of(p, name_id), hi_of(p, name_id))
+    set_a(p, id, name_id)
+    set_b(p, id, ty_id)
+    return id
+end
+
+-- Param: name + optional type; span = name.lo .. (type|name).hi.
+function new_param(p, name_id: int, ty_id: int): int
+    local hi = hi_of(p, name_id)
+    if ty_id ~= 0 then
+        hi = hi_of(p, ty_id)
+    end
+    local id = new_node(p, A.PARAM, lo_of(p, name_id), hi)
+    set_a(p, id, name_id)
+    set_b(p, id, ty_id)
+    return id
+end
+
+-- The name text of a Param node (its Name child's text).
+function param_name_text(p, id: int): string
+    return name_text(p, child_a(p, id))
+end
+
+-- RetStmt: N values, the `return` token's span.
+function new_ret_stmt(p, values: int[], lo: int, hi: int): int
+    local id = new_node(p, A.RET_STMT, lo, hi)
+    set_a(p, id, link_list(p, values))
+    return id
+end
+
+-- IfArm: (cond, block); span = cond.lo .. block.hi.
+function new_if_arm(p, cond_id: int, block_id: int): int
+    local id = new_node(p, A.IF_ARM, lo_of(p, cond_id), hi_of(p, block_id))
+    set_a(p, id, cond_id)
+    set_b(p, id, block_id)
+    return id
+end
+
+-- Var: a Name reference; span = the name's.
+function new_var(p, name_id: int): int
+    local id = new_node(p, A.VAR, lo_of(p, name_id), hi_of(p, name_id))
+    set_a(p, id, name_id)
+    return id
+end
+
+-- ExprStmt wraps one expression; span = the expression's.
+function new_exprstmt(p, expr_id: int): int
+    local id = new_node(p, A.EXPR_STMT, lo_of(p, expr_id), hi_of(p, expr_id))
+    set_a(p, id, expr_id)
+    return id
+end
+
+-- FuncName: base, path, optional method; span = base.lo ..
+-- (method | last path | base).hi.
+function new_func_name(p, base_id: int, path: int[], method_id: int): int
+    local hi = hi_of(p, base_id)
+    if method_id ~= 0 then
+        hi = hi_of(p, method_id)
+    else
+        local n = #path
+        if n > 0 then
+            local last = id_at(path, n)
+            if last ~= 0 then
+                hi = hi_of(p, last)
+            end
+        end
+    end
+    local id = new_node(p, A.FUNC_NAME, lo_of(p, base_id), hi)
+    set_a(p, id, base_id)
+    set_b(p, id, link_list(p, path))
+    set_c(p, id, method_id)
+    return id
+end
+
+-- FnBody: params, optional ret, block; span = (first param name |
+-- ret | block).lo .. block.hi.
+function new_fn_body(p, params: int[], ret_id: int, block_id: int): int
+    local lo = lo_of(p, block_id)
+    local n = #params
+    if n > 0 then
+        local first = id_at(params, 1)
+        if first ~= 0 then
+            lo = lo_of(p, first)
+        end
+    elseif ret_id ~= 0 then
+        lo = lo_of(p, ret_id)
+    end
+    local id = new_node(p, A.FN_BODY, lo, hi_of(p, block_id))
+    set_a(p, id, link_list(p, params))
+    set_b(p, id, ret_id)
+    set_c(p, id, block_id)
+    return id
+end
+
+-- Function expression: params, optional ret, block (the FnBody's
+-- parts), with an explicit span.
+function new_function_expr(p, body_id: int, lo: int, hi: int): int
+    local id = new_node(p, A.FUNCTION, lo, hi)
+    set_a(p, id, child_a(p, body_id))
+    set_b(p, id, child_b(p, body_id))
+    set_c(p, id, child_c(p, body_id))
+    return id
+end
+
+-- Variant: name + NameTy fields; span = name.lo .. (last field type
+-- | name).hi.
+function new_variant(p, name_id: int, fields: int[]): int
+    local hi = hi_of(p, name_id)
+    local n = #fields
+    if n > 0 then
+        local last = id_at(fields, n)
+        if last ~= 0 then
+            local ty = child_b(p, last)
+            if ty ~= 0 then
+                hi = hi_of(p, ty)
+            else
+                hi = hi_of(p, child_a(p, last))
+            end
+        end
+    end
+    local id = new_node(p, A.VARIANT, lo_of(p, name_id), hi)
+    set_a(p, id, name_id)
+    set_b(p, id, link_list(p, fields))
+    return id
+end
+
+-- ---------------------------------------------------------------------------
+-- Blocks and statements
+-- ---------------------------------------------------------------------------
+
+-- Parse statements until one of `stops` (not consumed) or EOF.
+-- Returns a Block node id.
+function parse_block(p, stops: int[]): int
+    local start_lo = cur_lo(p)
+    local start_hi = cur_hi(p)
+    local stmts: int[] = { }
+    local ret_id = 0
+    local going = true
+    while going do
+        skip_newlines(p)
+        if at_eof(p) then
+            going = false
+        elseif has_stop(stops, cur_kind(p)) then
+            going = false
+        elseif at(p, T.RETURN) then
+            -- `return`: trailing position fills Block::ret; any other
+            -- position is a plain Stmt::Return wrapping the RetStmt
+            local sp_lo = cur_lo(p)
+            local sp_hi = cur_hi(p)
+            bump(p)
+            local values: int[] = { }
+            local k = cur_kind(p)
+            if k == T.NEWLINE or k == T.EOF or k == T.END or k == T.ELSE or k == T.ELSEIF or k == T.UNTIL then
+                -- no values
+            else
+                values = parse_exprlist(p)
+            end
+            local rs = new_ret_stmt(p, values, sp_lo, sp_hi)
+            skip_newlines(p)
+            local trailing = at_eof(p) or at(p, T.END) or at(p, T.ELSE) or at(p, T.ELSEIF) or at(p, T.UNTIL) or has_stop(stops, cur_kind(p))
+            if trailing then
+                ret_id = rs
+                going = false
+            else
+                local r = new_node(p, A.RETURN, sp_lo, sp_hi)
+                set_a(p, r, rs)
+                table.insert(stmts, r)
+            end
+        else
+            local s = parse_stmt(p)
+            if s ~= 0 then
+                table.insert(stmts, s)
+            else
+                -- error already reported; resync
+                resync(p, stops)
+                if at_eof(p) then
+                    going = false
+                elseif has_stop(stops, cur_kind(p)) then
+                    going = false
+                end
+            end
+        end
+    end
+    -- Block span: start.to(the token before the cursor's span)
+    local s = span_join(start_lo, start_hi, prev_lo(p), prev_hi(p))
+    local b = new_node(p, A.BLOCK, s.lo, s.hi)
+    set_a(p, b, link_list(p, stmts))
+    set_b(p, b, ret_id)
+    return b
+end
+
+-- Parse one statement; 0 = syntax error (already reported).
+-- Arm order matches Rust's match exactly.
+function parse_stmt(p): int
+    local start_lo = cur_lo(p)
+    local start_hi = cur_hi(p)
+    local k = cur_kind(p)
+    if k == T.SEMICOLON then
+        bump(p)
+        -- empty statement: recurse to the real one
+        return parse_stmt(p)
+    elseif k == T.LOCAL then
+        bump(p)
+        -- `local function name(...)` sugar (Lua): local binding
+        if at(p, T.FUNCTION) then
+            bump(p)
+            local name = expect_name(p, "a name after `function`")
+            if name == 0 then
+                return 0
+            end
+            local body = parse_fnbody(p)
+            if body == 0 then
+                return 0
+            end
+            local s = span_join(start_lo, start_hi, prev_lo(p), prev_hi(p))
+            local fn = new_function_expr(p, body, s.lo, s.hi)
+            local nt = new_name_ty(p, name, 0)
+            local inits: int[] = { }
+            table.insert(inits, fn)
+            local names: int[] = { }
+            table.insert(names, nt)
+            local st = new_node(p, A.LOCAL, s.lo, s.hi)
+            set_a(p, st, link_list(p, names))
+            set_b(p, st, link_list(p, inits))
+            return st
+        end
+        local names: int[] = { }
+        local collecting = true
+        while collecting do
+            local name = expect_name(p, "a name after `local`")
+            if name == 0 then
+                return 0
+            end
+            local ty = parse_opt_type(p)
+            local nt = new_name_ty(p, name, ty)
+            table.insert(names, nt)
+            if not eat(p, T.COMMA) then
+                collecting = false
+            end
+        end
+        local inits: int[] = { }
+        if eat(p, T.ASSIGN) then
+            inits = parse_exprlist(p)
+        end
+        local s = span_join(start_lo, start_hi, prev_lo(p), prev_hi(p))
+        local st = new_node(p, A.LOCAL, s.lo, s.hi)
+        set_a(p, st, link_list(p, names))
+        set_b(p, st, link_list(p, inits))
+        return st
+    elseif k == T.IF then
+        return parse_if(p)
+    elseif k == T.WHILE then
+        bump(p)
+        local cond = parse_expr(p)
+        if cond == 0 then
+            return 0
+        end
+        if expect(p, T.DO, "`do` after the while condition") == 0 then
+            resync(p, { T.END })
+        end
+        local body = parse_block(p, { T.END })
+        local s = expect_end_span(p, "`while`", start_lo, start_hi)
+        local st = new_node(p, A.WHILE, s.lo, s.hi)
+        set_a(p, st, cond)
+        set_b(p, st, body)
+        return st
+    elseif k == T.REPEAT then
+        bump(p)
+        local body = parse_block(p, { T.UNTIL })
+        -- `until` (parse_block stops before it)
+        local until_lo = cur_lo(p)
+        local until_hi = cur_hi(p)
+        bump(p)
+        local cond = parse_expr(p)
+        if cond == 0 then
+            return 0
+        end
+        local s = span_join(start_lo, start_hi, until_lo, until_hi)
+        local st = new_node(p, A.REPEAT, s.lo, s.hi)
+        set_a(p, st, body)
+        set_b(p, st, cond)
+        return st
+    elseif k == T.FOR then
+        return parse_for(p)
+    elseif k == T.FUNCTION then
+        return parse_funcdecl(p)
+    elseif k == T.BREAK then
+        local lo = cur_lo(p)
+        local hi = cur_hi(p)
+        bump(p)
+        return new_node(p, A.BREAK, lo, hi)
+    elseif k == T.IDENT and tk_sval(p, p.pos) == "continue" and next_is_stmt_end(p) then
+        local lo = cur_lo(p)
+        local hi = cur_hi(p)
+        bump(p)
+        return new_node(p, A.CONTINUE, lo, hi)
+    elseif k == T.IDENT and tk_sval(p, p.pos) == "drop" then
+        local nk = peek_kind(p, 1)
+        if nk == T.IDENT or nk == T.LPAREN then
+            bump(p)
+            local paren = eat(p, T.LPAREN)
+            local name = expect_name(p, "a name after `drop`")
+            if name == 0 then
+                return 0
+            end
+            if paren then
+                expect(p, T.RPAREN, "`)` to close `drop(...)`")
+            end
+            local s = span_join(start_lo, start_hi, prev_lo(p), prev_hi(p))
+            local st = new_node(p, A.DROP, s.lo, s.hi)
+            set_a(p, st, name)
+            return st
+        end
+        return parse_stmt_expr_or_assign(p, start_lo, start_hi)
+    elseif k == T.IDENT and tk_sval(p, p.pos) == "type" and peek_kind(p, 1) == T.IDENT then
+        return parse_typedecl(p)
+    else
+        return parse_stmt_expr_or_assign(p, start_lo, start_hi)
+    end
+end
+
+-- The `_ =>` arm of Rust's parse_stmt: assignment or expression
+-- statement (with the soft-keyword guards already handled).
+function parse_stmt_expr_or_assign(p, start_lo: int, start_hi: int): int
+    local first = parse_expr(p)
+    if first == 0 then
+        return 0
+    end
+    local k = cur_kind(p)
+    if k == T.ASSIGN then
+        bump(p)
+        local targets: int[] = { }
+        table.insert(targets, first)
+        local collecting = true
+        while collecting do
+            if eat(p, T.COMMA) then
+                skip_newlines(p)
+                local t = parse_expr(p)
+                if t == 0 then
+                    return 0
+                end
+                table.insert(targets, t)
+            else
+                collecting = false
+            end
+        end
+        local values = parse_exprlist(p)
+        local s = span_join(start_lo, start_hi, prev_lo(p), prev_hi(p))
+        local st = new_node(p, A.ASSIGN, s.lo, s.hi)
+        set_a(p, st, link_list(p, targets))
+        set_b(p, st, link_list(p, values))
+        return st
+    elseif k == T.PLUS_EQ or k == T.MINUS_EQ or k == T.STAR_EQ or k == T.SLASH_EQ or k == T.PERCENT_EQ or k == T.CONCAT_EQ then
+        local op = compound_op(k)
+        bump(p)
+        local value = parse_expr(p)
+        if value == 0 then
+            return 0
+        end
+        local s = span_join(start_lo, start_hi, prev_lo(p), prev_hi(p))
+        local st = new_node(p, A.COMPOUND, s.lo, s.hi)
+        set_ival(p, st, op)
+        set_a(p, st, first)
+        set_b(p, st, value)
+        return st
+    elseif k == T.NEWLINE or k == T.EOF then
+        return new_exprstmt(p, first)
+    elseif k == T.END or k == T.ELSE or k == T.ELSEIF or k == T.UNTIL then
+        -- block terminator on the same line: fine
+        return new_exprstmt(p, first)
+    else
+        -- expression continues onto this line: e.g. call
+        local fk = kind_of(p, first)
+        if (fk == A.CALL or fk == A.METHOD_CALL) and (k == T.LPAREN or k == T.DOT or k == T.COLON or k == T.LBRACKET or k == T.LBRACE) then
+            local e = parse_postfix_chain(p, first)
+            return new_exprstmt(p, e)
+        end
+        err_expected(p, "end of statement", k, tk_sval(p, p.pos), cur_lo(p), cur_hi(p), "one statement per line")
+        return 0
+    end
+end
+
+function parse_if(p): int
+    local start_lo = cur_lo(p)
+    local start_hi = cur_hi(p)
+    bump(p)
+    local arms: int[] = { }
+    local cond = parse_expr(p)
+    if cond == 0 then
+        return 0
+    end
+    if expect(p, T.THEN, "`then` after the if condition") == 0 then
+        resync(p, { T.END, T.ELSE, T.ELSEIF })
+    end
+    local body = parse_block(p, { T.END, T.ELSE, T.ELSEIF })
+    table.insert(arms, new_if_arm(p, cond, body))
+    local else_id = 0
+    local going = true
+    while going do
+        local k = cur_kind(p)
+        if k == T.ELSEIF then
+            bump(p)
+            local c = parse_expr(p)
+            if c == 0 then
+                return 0
+            end
+            if expect(p, T.THEN, "`then` after the elseif condition") == 0 then
+                resync(p, { T.END, T.ELSE, T.ELSEIF })
+            end
+            local b = parse_block(p, { T.END, T.ELSE, T.ELSEIF })
+            table.insert(arms, new_if_arm(p, c, b))
+        elseif k == T.ELSE then
+            bump(p)
+            else_id = parse_block(p, { T.END })
+            local s = expect_end_span(p, "`if`", start_lo, start_hi)
+            local st = new_node(p, A.IF, s.lo, s.hi)
+            set_a(p, st, link_list(p, arms))
+            set_b(p, st, else_id)
+            return st
+        elseif k == T.END then
+            local blo = cur_lo(p)
+            local bhi = cur_hi(p)
+            bump(p)
+            local s = span_join(start_lo, start_hi, blo, bhi)
+            local st = new_node(p, A.IF, s.lo, s.hi)
+            set_a(p, st, link_list(p, arms))
+            set_b(p, st, else_id)
+            return st
+        else
+            local s = expect_end_span(p, "`if`", start_lo, start_hi)
+            local st = new_node(p, A.IF, s.lo, s.hi)
+            set_a(p, st, link_list(p, arms))
+            set_b(p, st, else_id)
+            return st
+        end
+    end
+    return 0
+end
+
+function parse_for(p): int
+    local start_lo = cur_lo(p)
+    local start_hi = cur_hi(p)
+    bump(p)
+    local first = expect_name(p, "a loop variable after `for`")
+    if first == 0 then
+        return 0
+    end
+    local k = cur_kind(p)
+    if k == T.ASSIGN then
+        -- numeric for
+        bump(p)
+        local start_e = parse_expr(p)
+        if start_e == 0 then
+            return 0
+        end
+        if expect(p, T.COMMA, "`,` between the for-loop bounds") == 0 then
+            return 0
+        end
+        skip_newlines(p)
+        local limit = parse_expr(p)
+        if limit == 0 then
+            return 0
+        end
+        local step = 0
+        if eat(p, T.COMMA) then
+            step = parse_expr(p)
+            if step == 0 then
+                return 0
+            end
+        end
+        if expect(p, T.DO, "`do` after the for-loop bounds") == 0 then
+            resync(p, { T.END })
+        end
+        local body = parse_block(p, { T.END })
+        local s = expect_end_span(p, "`for`", start_lo, start_hi)
+        local st = new_node(p, A.NUM_FOR, s.lo, s.hi)
+        set_a(p, st, first)
+        set_b(p, st, start_e)
+        set_c(p, st, limit)
+        set_d(p, st, step)
+        set_e(p, st, body)
+        return st
+    elseif k == T.COMMA or k == T.IN then
+        -- iterator for
+        local names: int[] = { }
+        table.insert(names, first)
+        while eat(p, T.COMMA) do
+            local nm = expect_name(p, "a loop variable")
+            if nm == 0 then
+                return 0
+            end
+            table.insert(names, nm)
+        end
+        if expect(p, T.IN, "`in` after the loop variables") == 0 then
+            return 0
+        end
+        local iter = parse_expr(p)
+        if iter == 0 then
+            return 0
+        end
+        if expect(p, T.DO, "`do` after the iterator expression") == 0 then
+            resync(p, { T.END })
+        end
+        local body = parse_block(p, { T.END })
+        local s = expect_end_span(p, "`for`", start_lo, start_hi)
+        local st = new_node(p, A.ITER_FOR, s.lo, s.hi)
+        set_a(p, st, link_list(p, names))
+        set_b(p, st, iter)
+        set_c(p, st, body)
+        return st
+    else
+        err_expected(p, "`=` (numeric for) or `in` (iterator for)", k, tk_sval(p, p.pos), cur_lo(p), cur_hi(p), "")
+        return 0
+    end
+end
+
+function parse_funcdecl(p): int
+    local start_lo = cur_lo(p)
+    local start_hi = cur_hi(p)
+    bump(p)
+    local base = expect_name(p, "a name after `function`")
+    if base == 0 then
+        return 0
+    end
+    local path: int[] = { }
+    local method = 0
+    local going = true
+    while going do
+        if eat(p, T.DOT) then
+            local nm = expect_name(p, "a name after `.`")
+            if nm == 0 then
+                return 0
+            end
+            table.insert(path, nm)
+        elseif eat(p, T.COLON) then
+            method = expect_name(p, "a method name after `:`")
+            if method == 0 then
+                return 0
+            end
+            going = false
+        else
+            going = false
+        end
+    end
+    local body = parse_fnbody(p)
+    if body == 0 then
+        return 0
+    end
+    local fname = new_func_name(p, base, path, method)
+    local s = span_join(start_lo, start_hi, prev_lo(p), prev_hi(p))
+    local st = new_node(p, A.FUNC_DECL, s.lo, s.hi)
+    set_a(p, st, fname)
+    set_b(p, st, body)
+    return st
+end
+
+-- `( params ) [: type] block end`. (allow_self is unused in Rust too;
+-- implicit-self insertion happens in HIR.)
+function parse_fnbody(p): int
+    local params: int[] = { }
+    expect(p, T.LPAREN, "`(` to start the parameter list")
+    local going = true
+    while going do
+        if at(p, T.RPAREN) or at(p, T.EOF) then
+            going = false
+        else
+            local name = expect_name(p, "a parameter name")
+            if name == 0 then
+                return 0
+            end
+            local ty = parse_opt_type(p)
+            -- duplicate parameter check (IR0010): the FIRST use is a
+            -- secondary label on the second use
+            local first_id = 0
+            local i = 1
+            local n = #params
+            while i <= n do
+                local pid = id_at(params, i)
+                if pid ~= 0 then
+                    if param_name_text(p, pid) == name_text(p, name) then
+                        first_id = pid
+                        break
+                    end
+                end
+                i += 1
+            end
+            if first_id ~= 0 then
+                local fid = child_a(p, first_id)
+                local msg = "the parameter name `" .. name_text(p, name) .. "` is used twice in this function"
+                push_diag(p, diag.DUPLICATE_PARAMETER, msg, lo_of(p, name), hi_of(p, name), "second use", "give each parameter its own name", lo_of(p, fid), hi_of(p, fid), "first use")
+            end
+            local prm = new_param(p, name, ty)
+            table.insert(params, prm)
+            if not eat(p, T.COMMA) then
+                going = false
+            end
+        end
+    end
+    expect(p, T.RPAREN, "`)` to end the parameter list")
+    local ret = parse_opt_type(p)
+    local block = parse_block(p, { T.END })
+    expect_end(p, "`function`")
+    return new_fn_body(p, params, ret, block)
+end
+
+function parse_typedecl(p): int
+    local start_lo = cur_lo(p)
+    local start_hi = cur_hi(p)
+    bump(p)
+    local name = expect_name(p, "a name after `type`")
+    if name == 0 then
+        return 0
+    end
+    if expect(p, T.ASSIGN, "`=` after the type name") == 0 then
+        return 0
+    end
+    local variants: int[] = { }
+    local going = true
+    while going do
+        local vname = expect_name(p, "a variant name")
+        if vname == 0 then
+            return 0
+        end
+        local fields: int[] = { }
+        if eat(p, T.LPAREN) then
+            local filling = true
+            while filling do
+                if at(p, T.RPAREN) or at(p, T.EOF) then
+                    filling = false
+                else
+                    local fname = expect_name(p, "a field name")
+                    if fname == 0 then
+                        return 0
+                    end
+                    if expect(p, T.COLON, "`:` between a field name and its type") == 0 then
+                        return 0
+                    end
+                    local fty = parse_type(p)
+                    if fty == 0 then
+                        return 0
+                    end
+                    table.insert(fields, new_name_ty(p, fname, fty))
+                    if not eat(p, T.COMMA) then
+                        filling = false
+                    end
+                end
+            end
+            expect(p, T.RPAREN, "`)` to end the variant fields")
+        end
+        table.insert(variants, new_variant(p, vname, fields))
+        if not eat(p, T.PIPE) then
+            going = false
+        end
+    end
+    local s = span_join(start_lo, start_hi, prev_lo(p), prev_hi(p))
+    local st = new_node(p, A.TYPE_DECL, s.lo, s.hi)
+    set_a(p, st, name)
+    set_b(p, st, link_list(p, variants))
+    return st
+end
+
+-- ---------------------------------------------------------------------------
+-- Types
+-- ---------------------------------------------------------------------------
+
+-- Optional `: type` annotation; 0 = none (parse_type's failure is
+-- also 0 — Rust turns Err into a missing annotation here).
+function parse_opt_type(p): int
+    if at(p, T.COLON) then
+        bump(p)
+        return parse_type(p)
+    end
+    return 0
+end
+
+-- A type annotation: Name, then any number of `?` / `[]` suffixes.
+-- The wrapper's span is the inner's span (Rust's replace_span is a
+-- no-op). 0 = syntax error (reported).
+function parse_type(p): int
+    if cur_kind(p) ~= T.IDENT then
+        err_expected(p, "a type name", cur_kind(p), tk_sval(p, p.pos), cur_lo(p), cur_hi(p), "")
+        return 0
+    end
+    local nm = expect_name(p, "a type name")
+    local ty = new_node(p, A.TYPE_NAMED, lo_of(p, nm), hi_of(p, nm))
+    set_a(p, ty, nm)
+    local going = true
+    while going do
+        if at(p, T.QUESTION) then
+            bump(p)
+            local t2 = new_node(p, A.TYPE_OPTIONAL, lo_of(p, ty), hi_of(p, ty))
+            set_a(p, t2, ty)
+            ty = t2
+        elseif at(p, T.LBRACKET) and peek_kind(p, 1) == T.RBRACKET then
+            bump(p)
+            bump(p)
+            local t2 = new_node(p, A.TYPE_ARRAY, lo_of(p, ty), hi_of(p, ty))
+            set_a(p, t2, ty)
+            ty = t2
+        else
+            going = false
+        end
+    end
+    return ty
+end
+
+-- ---------------------------------------------------------------------------
+-- Expressions
+-- ---------------------------------------------------------------------------
+
+function parse_exprlist(p): int[]
+    local out: int[] = { }
+    local going = true
+    while going do
+        skip_newlines(p)
+        local e = parse_expr(p)
+        if e ~= 0 then
+            table.insert(out, e)
+            if at(p, T.COMMA) then
+                bump(p)
+            else
+                going = false
+            end
+        else
+            going = false
+        end
+    end
+    return out
+end
+
+function parse_expr(p): int
+    return parse_prec(p, 0)
+end
+
+-- Pratt precedence climbing. 0 = syntax error (reported).
+function parse_prec(p, min_prec: int): int
+    skip_newlines(p)
+    local lhs = parse_prefix(p)
+    if lhs == 0 then
+        return 0
+    end
+    local going = true
+    while going do
+        local op = cur_kind(p)
+        -- `is` operator: a type name on the right
+        if op == T.IDENT and tk_sval(p, p.pos) == "is" and peek_kind(p, 1) == T.IDENT then
+            bump(p)
+            local ty = expect_name(p, "a type name after `is`")
+            if ty == 0 then
+                return 0
+            end
+            local s = span_join(lo_of(p, lhs), hi_of(p, lhs), lo_of(p, ty), hi_of(p, ty))
+            local n = new_node(p, A.IS, s.lo, s.hi)
+            set_a(p, n, lhs)
+            set_b(p, n, ty)
+            lhs = n
+        else
+            local prec = infix_prec(op)
+            if prec == 0 or prec <= min_prec then
+                going = false
+            else
+                local right_assoc = op == T.CARET or op == T.DOT_DOT
+                bump(p)
+                skip_newlines(p)
+                local next_min = prec
+                if right_assoc then
+                    next_min = prec - 1
+                end
+                local rhs = parse_prec(p, next_min)
+                if rhs == 0 then
+                    return 0
+                end
+                local binop = tok_to_binop(op)
+                if binop == 0 then
+                    binop = A.BIN_ADD
+                end
+                local s = span_join(lo_of(p, lhs), hi_of(p, lhs), lo_of(p, rhs), hi_of(p, rhs))
+                local n = new_node(p, A.BIN, s.lo, s.hi)
+                set_ival(p, n, binop)
+                set_a(p, n, lhs)
+                set_b(p, n, rhs)
+                lhs = n
+            end
+        end
+    end
+    return lhs
+end
+
+-- One prefix expression (the Pratt lhs). 0 = syntax error.
+function parse_prefix(p): int
+    skip_newlines(p)
+    local lo = cur_lo(p)
+    local hi = cur_hi(p)
+    local k = cur_kind(p)
+    if k == T.NIL then
+        bump(p)
+        return new_node(p, A.NIL, lo, hi)
+    elseif k == T.TRUE then
+        bump(p)
+        local n = new_node(p, A.BOOL, lo, hi)
+        set_ival(p, n, 1)
+        return n
+    elseif k == T.FALSE then
+        bump(p)
+        local n = new_node(p, A.BOOL, lo, hi)
+        set_ival(p, n, 0)
+        return n
+    elseif k == T.INT then
+        local v = tk_ival(p, p.pos)
+        bump(p)
+        local n = new_node(p, A.INT, lo, hi)
+        set_ival(p, n, v)
+        return n
+    elseif k == T.FLOAT then
+        local v = tk_fval(p, p.pos)
+        bump(p)
+        local n = new_node(p, A.FLOAT, lo, hi)
+        set_fval(p, n, v)
+        return n
+    elseif k == T.STR then
+        local v = tk_sval(p, p.pos)
+        bump(p)
+        local n = new_node(p, A.STR, lo, hi)
+        set_sval(p, n, v)
+        return n
+    elseif k == T.NOT then
+        bump(p)
+        local e = parse_prec(p, 7)
+        if e == 0 then
+            return 0
+        end
+        local s = span_join(lo, hi, lo_of(p, e), hi_of(p, e))
+        local n = new_node(p, A.UN, s.lo, s.hi)
+        set_ival(p, n, A.UN_NOT)
+        set_a(p, n, e)
+        return n
+    elseif k == T.MINUS then
+        bump(p)
+        local e = parse_prec(p, 7)
+        if e == 0 then
+            return 0
+        end
+        local s = span_join(lo, hi, lo_of(p, e), hi_of(p, e))
+        local n = new_node(p, A.UN, s.lo, s.hi)
+        set_ival(p, n, A.UN_NEG)
+        set_a(p, n, e)
+        return n
+    elseif k == T.HASH then
+        bump(p)
+        local e = parse_prec(p, 7)
+        if e == 0 then
+            return 0
+        end
+        local s = span_join(lo, hi, lo_of(p, e), hi_of(p, e))
+        local n = new_node(p, A.UN, s.lo, s.hi)
+        set_ival(p, n, A.UN_LEN)
+        set_a(p, n, e)
+        return n
+    elseif k == T.IDENT then
+        local name = expect_name(p, "an expression")
+        local v = new_var(p, name)
+        return parse_postfix_chain(p, v)
+    elseif k == T.LPAREN then
+        bump(p)
+        local e = parse_expr(p)
+        if e == 0 then
+            return 0
+        end
+        if expect(p, T.RPAREN, "`)` to close the expression") == 0 then
+            return 0
+        end
+        return parse_postfix_chain(p, e)
+    elseif k == T.FUNCTION then
+        bump(p)
+        local body = parse_fnbody(p)
+        if body == 0 then
+            return 0
+        end
+        local s = span_join(lo, hi, prev_lo(p), prev_hi(p))
+        return new_function_expr(p, body, s.lo, s.hi)
+    elseif k == T.LBRACE then
+        return parse_table(p)
+    else
+        err_expected(p, "an expression", k, tk_sval(p, p.pos), lo, hi, "")
+        return 0
+    end
+end
+
+-- Postfix: `.name`, `:method(args)`, `[index]`, `(args)`, `{table}`
+-- and `"str"` call sugar.
+function parse_postfix_chain(p, e): int
+    local going = true
+    while going do
+        local k = cur_kind(p)
+        if k == T.DOT then
+            bump(p)
+            local field = expect_name(p, "a field name after `.`")
+            if field == 0 then
+                going = false
+            else
+                local s = span_join(lo_of(p, e), hi_of(p, e), lo_of(p, field), hi_of(p, field))
+                local n = new_node(p, A.FIELD, s.lo, s.hi)
+                set_a(p, n, e)
+                set_b(p, n, field)
+                e = n
+            end
+        elseif k == T.COLON then
+            bump(p)
+            local method = expect_name(p, "a method name after `:`")
+            if method == 0 then
+                going = false
+            else
+                local args = parse_args(p)
+                local s = span_join(lo_of(p, e), hi_of(p, e), prev_lo(p), prev_hi(p))
+                local n = new_node(p, A.METHOD_CALL, s.lo, s.hi)
+                set_a(p, n, e)
+                set_b(p, n, method)
+                set_c(p, n, link_list(p, args))
+                e = n
+            end
+        elseif k == T.LBRACKET then
+            bump(p)
+            skip_newlines(p)
+            local idx = parse_expr(p)
+            skip_newlines(p)
+            expect(p, T.RBRACKET, "`]` to close the index")
+            if idx == 0 then
+                going = false
+            else
+                local s = span_join(lo_of(p, e), hi_of(p, e), prev_lo(p), prev_hi(p))
+                local n = new_node(p, A.INDEX, s.lo, s.hi)
+                set_a(p, n, e)
+                set_b(p, n, idx)
+                e = n
+            end
+        elseif k == T.LPAREN then
+            local args = parse_args(p)
+            local s = span_join(lo_of(p, e), hi_of(p, e), prev_lo(p), prev_hi(p))
+            local n = new_node(p, A.CALL, s.lo, s.hi)
+            set_a(p, n, e)
+            set_b(p, n, link_list(p, args))
+            e = n
+        elseif k == T.LBRACE then
+            -- `f { ... }` call-with-table sugar (Lua)
+            local t = parse_table(p)
+            if t == 0 then
+                going = false
+            else
+                local s = span_join(lo_of(p, e), hi_of(p, e), prev_lo(p), prev_hi(p))
+                local n = new_node(p, A.CALL, s.lo, s.hi)
+                set_a(p, n, e)
+                -- vec![t]: a single-element sibling chain is just t
+                set_b(p, n, t)
+                e = n
+            end
+        elseif k == T.STR then
+            -- `f "str"` call sugar (Lua)
+            local payload = tk_sval(p, p.pos)
+            local s_lo = cur_lo(p)
+            local s_hi = cur_hi(p)
+            bump(p)
+            local arg = new_node(p, A.STR, s_lo, s_hi)
+            set_sval(p, arg, payload)
+            local s = span_join(lo_of(p, e), hi_of(p, e), s_lo, s_hi)
+            local n = new_node(p, A.CALL, s.lo, s.hi)
+            set_a(p, n, e)
+            set_b(p, n, arg)
+            e = n
+        else
+            going = false
+        end
+    end
+    return e
+end
+
+-- `( args )` — the LParen is expected (reported, not propagated, on
+-- failure, which returns an empty list exactly like Rust).
+function parse_args(p): int[]
+    local args: int[] = { }
+    if expect(p, T.LPAREN, "`(` to start the argument list") == 0 then
+        return args
+    end
+    local going = true
+    while going do
+        skip_newlines(p)
+        if at(p, T.RPAREN) or at(p, T.EOF) then
+            going = false
+        else
+            local e = parse_expr(p)
+            if e == 0 then
+                going = false
+            else
+                table.insert(args, e)
+                if at(p, T.COMMA) then
+                    bump(p)
+                else
+                    going = false
+                end
+            end
+        end
+    end
+    skip_newlines(p)
+    expect(p, T.RPAREN, "`)` to end the argument list")
+    return args
+end
+
+-- A table constructor `{ ... }`. 0 = syntax error (reported).
+function parse_table(p): int
+    local start_lo = cur_lo(p)
+    local start_hi = cur_hi(p)
+    if expect(p, T.LBRACE, "`{` to start the table") == 0 then
+        return 0
+    end
+    local fields: int[] = { }
+    local going = true
+    while going do
+        skip_newlines(p)
+        if at(p, T.RBRACE) or at(p, T.EOF) then
+            going = false
+        else
+            local k = cur_kind(p)
+            if k == T.IDENT and peek_kind(p, 1) == T.ASSIGN then
+                local name = expect_name(p, "a field name")
+                bump(p)
+                local value = parse_expr(p)
+                if value == 0 then
+                    return 0
+                end
+                local f = new_node(p, A.TABLE_NAMED, lo_of(p, name), hi_of(p, name))
+                set_a(p, f, name)
+                set_b(p, f, value)
+                table.insert(fields, f)
+            elseif k == T.LBRACKET then
+                bump(p)
+                local key = parse_expr(p)
+                if key == 0 then
+                    return 0
+                end
+                if expect(p, T.RBRACKET, "`]` to close the field key") == 0 then
+                    return 0
+                end
+                if expect(p, T.ASSIGN, "`=` between a field key and its value") == 0 then
+                    return 0
+                end
+                local value = parse_expr(p)
+                if value == 0 then
+                    return 0
+                end
+                local f = new_node(p, A.TABLE_INDEXED, lo_of(p, key), hi_of(p, value))
+                set_a(p, f, key)
+                set_b(p, f, value)
+                table.insert(fields, f)
+            else
+                local e = parse_expr(p)
+                if e == 0 then
+                    return 0
+                end
+                local f = new_node(p, A.TABLE_POS, lo_of(p, e), hi_of(p, e))
+                set_a(p, f, e)
+                table.insert(fields, f)
+            end
+            if not eat(p, T.COMMA) and not eat(p, T.SEMICOLON) then
+                skip_newlines(p)
+                going = false
+            end
+        end
+    end
+    skip_newlines(p)
+    expect(p, T.RBRACE, "`}` to end the table")
+    local s = span_join(start_lo, start_hi, prev_lo(p), prev_hi(p))
+    local n = new_node(p, A.TABLE, s.lo, s.hi)
+    set_a(p, n, link_list(p, fields))
+    return n
+end
+
+-- ---------------------------------------------------------------------------
+-- The entry point
+-- ---------------------------------------------------------------------------
+
+-- Parse one source file: tokenize (compiler/lexer.ir), parse, and
+-- return the parser record carrying the arena, the parse diagnostics
+-- and the lexical ones (rendered first). The Chunk node id is in the
+-- `chunk` field.
+function parse(file: int, src: string)
+    local p = new_parser(file, src)
+    local block = parse_block(p, { })
+    local c = new_node(p, A.CHUNK, lo_of(p, block), hi_of(p, block))
+    set_a(p, c, block)
+    set_chunk(p, c)
+    return p
+end
+
+function set_chunk(p, id: int)
+    p.chunk = id
+end
+
+-- ---------------------------------------------------------------------------
+-- The stable dump (crates/ir-parser's dump module)
+-- ---------------------------------------------------------------------------
+--
+-- One line per node, pre-order, two spaces of indentation per depth,
+-- exactly the format `ir parse` prints (see docs/USAGE.md and the
+-- dump module's documentation for the full spec): kind name, byte
+-- offsets, payloads, one count per list on the parent line, and a
+-- `-` placeholder line for every absent optional child. Lines are
+-- appended to p.dlines; the driver prints them via line_count /
+-- line_at (returning p.dlines would move it out of the record).
+
+-- Clear any previous dump lines.
+function reset_lines(p)
+    while #p.dlines > 0 do
+        table.remove(p.dlines, #p.dlines)
+    end
+end
+
+-- One dump line: depth*2 spaces then text.
+function emit(p, depth: int, text: string)
+    local line = ""
+    local i = 0
+    while i < depth do
+        line ..= "  "
+        i += 1
+    end
+    line ..= text
+    table.insert(p.dlines, line)
+end
+
+-- The placeholder for an absent optional child.
+function emit_absent(p, depth: int)
+    emit(p, depth, "-")
+end
+
+-- "Kind lo hi" with the kind's dump name.
+function head3(p, kind: int, lo: int, hi: int): string
+    return A.kind_name(kind) .. " " .. tostring(lo) .. " " .. tostring(hi)
+end
+
+function dump_name(p, id: int, depth: int)
+    emit(p, depth, head3(p, A.NAME, lo_of(p, id), hi_of(p, id)) .. " " .. name_text(p, id))
+end
+
+-- NameTy: the name, then the type or `-`.
+function dump_name_ty(p, id: int, depth: int)
+    emit(p, depth, head3(p, A.NAME_TY, lo_of(p, id), hi_of(p, id)))
+    dump_name(p, child_a(p, id), depth + 1)
+    local ty = child_b(p, id)
+    if ty ~= 0 then
+        dump_type(p, ty, depth + 1)
+    else
+        emit_absent(p, depth + 1)
+    end
+end
+
+function dump_param(p, id: int, depth: int)
+    emit(p, depth, head3(p, A.PARAM, lo_of(p, id), hi_of(p, id)))
+    dump_name(p, child_a(p, id), depth + 1)
+    local ty = child_b(p, id)
+    if ty ~= 0 then
+        dump_type(p, ty, depth + 1)
+    else
+        emit_absent(p, depth + 1)
+    end
+end
+
+function dump_ret_stmt(p, id: int, depth: int)
+    local n = count_list(p, child_a(p, id))
+    emit(p, depth, head3(p, A.RET_STMT, lo_of(p, id), hi_of(p, id)) .. " " .. tostring(n))
+    local c = child_a(p, id)
+    while c ~= 0 do
+        dump_expr(p, c, depth + 1)
+        c = next_of(p, c)
+    end
+end
+
+function dump_block(p, id: int, depth: int)
+    local n = count_list(p, child_a(p, id))
+    emit(p, depth, head3(p, A.BLOCK, lo_of(p, id), hi_of(p, id)) .. " " .. tostring(n))
+    local c = child_a(p, id)
+    while c ~= 0 do
+        dump_stmt(p, c, depth + 1)
+        c = next_of(p, c)
+    end
+    local r = child_b(p, id)
+    if r ~= 0 then
+        dump_ret_stmt(p, r, depth + 1)
+    else
+        emit_absent(p, depth + 1)
+    end
+end
+
+function dump_func_name(p, id: int, depth: int)
+    local n = count_list(p, child_b(p, id))
+    emit(p, depth, head3(p, A.FUNC_NAME, lo_of(p, id), hi_of(p, id)) .. " " .. tostring(n))
+    dump_name(p, child_a(p, id), depth + 1)
+    local c = child_b(p, id)
+    while c ~= 0 do
+        dump_name(p, c, depth + 1)
+        c = next_of(p, c)
+    end
+    local m = child_c(p, id)
+    if m ~= 0 then
+        dump_name(p, m, depth + 1)
+    else
+        emit_absent(p, depth + 1)
+    end
+end
+
+function dump_fn_body(p, id: int, depth: int)
+    local n = count_list(p, child_a(p, id))
+    emit(p, depth, head3(p, A.FN_BODY, lo_of(p, id), hi_of(p, id)) .. " " .. tostring(n))
+    local c = child_a(p, id)
+    while c ~= 0 do
+        dump_param(p, c, depth + 1)
+        c = next_of(p, c)
+    end
+    local ret = child_b(p, id)
+    if ret ~= 0 then
+        dump_type(p, ret, depth + 1)
+    else
+        emit_absent(p, depth + 1)
+    end
+    dump_block(p, child_c(p, id), depth + 1)
+end
+
+function dump_stmt(p, id: int, depth: int)
+    local k = kind_of(p, id)
+    if k == A.CHUNK then
+        emit(p, depth, head3(p, A.CHUNK, lo_of(p, id), hi_of(p, id)))
+        dump_block(p, child_a(p, id), depth + 1)
+    elseif k == A.BLOCK then
+        dump_block(p, id, depth)
+    elseif k == A.LOCAL then
+        local nn = count_list(p, child_a(p, id))
+        local ni = count_list(p, child_b(p, id))
+        emit(p, depth, head3(p, A.LOCAL, lo_of(p, id), hi_of(p, id)) .. " " .. tostring(nn) .. " " .. tostring(ni))
+        local c = child_a(p, id)
+        while c ~= 0 do
+            dump_name_ty(p, c, depth + 1)
+            c = next_of(p, c)
+        end
+        c = child_b(p, id)
+        while c ~= 0 do
+            dump_expr(p, c, depth + 1)
+            c = next_of(p, c)
+        end
+    elseif k == A.ASSIGN then
+        local nt = count_list(p, child_a(p, id))
+        local nv = count_list(p, child_b(p, id))
+        emit(p, depth, head3(p, A.ASSIGN, lo_of(p, id), hi_of(p, id)) .. " " .. tostring(nt) .. " " .. tostring(nv))
+        local c = child_a(p, id)
+        while c ~= 0 do
+            dump_expr(p, c, depth + 1)
+            c = next_of(p, c)
+        end
+        c = child_b(p, id)
+        while c ~= 0 do
+            dump_expr(p, c, depth + 1)
+            c = next_of(p, c)
+        end
+    elseif k == A.COMPOUND then
+        emit(p, depth, head3(p, A.COMPOUND, lo_of(p, id), hi_of(p, id)) .. " " .. A.binop_name(ival_of(p, id)))
+        dump_expr(p, child_a(p, id), depth + 1)
+        dump_expr(p, child_b(p, id), depth + 1)
+    elseif k == A.EXPR_STMT then
+        emit(p, depth, head3(p, A.EXPR_STMT, lo_of(p, id), hi_of(p, id)))
+        dump_expr(p, child_a(p, id), depth + 1)
+    elseif k == A.IF then
+        local n = count_list(p, child_a(p, id))
+        emit(p, depth, head3(p, A.IF, lo_of(p, id), hi_of(p, id)) .. " " .. tostring(n))
+        local c = child_a(p, id)
+        while c ~= 0 do
+            -- IfArm: cond, then the block
+            emit(p, depth + 1, head3(p, A.IF_ARM, lo_of(p, c), hi_of(p, c)))
+            dump_expr(p, child_a(p, c), depth + 2)
+            dump_block(p, child_b(p, c), depth + 2)
+            c = next_of(p, c)
+        end
+        local els = child_b(p, id)
+        if els ~= 0 then
+            dump_block(p, els, depth + 1)
+        else
+            emit_absent(p, depth + 1)
+        end
+    elseif k == A.WHILE then
+        emit(p, depth, head3(p, A.WHILE, lo_of(p, id), hi_of(p, id)))
+        dump_expr(p, child_a(p, id), depth + 1)
+        dump_block(p, child_b(p, id), depth + 1)
+    elseif k == A.REPEAT then
+        emit(p, depth, head3(p, A.REPEAT, lo_of(p, id), hi_of(p, id)))
+        dump_block(p, child_a(p, id), depth + 1)
+        dump_expr(p, child_b(p, id), depth + 1)
+    elseif k == A.NUM_FOR then
+        emit(p, depth, head3(p, A.NUM_FOR, lo_of(p, id), hi_of(p, id)))
+        dump_name(p, child_a(p, id), depth + 1)
+        dump_expr(p, child_b(p, id), depth + 1)
+        dump_expr(p, child_c(p, id), depth + 1)
+        local step = child_d(p, id)
+        if step ~= 0 then
+            dump_expr(p, step, depth + 1)
+        else
+            emit_absent(p, depth + 1)
+        end
+        dump_block(p, child_e(p, id), depth + 1)
+    elseif k == A.ITER_FOR then
+        local n = count_list(p, child_a(p, id))
+        emit(p, depth, head3(p, A.ITER_FOR, lo_of(p, id), hi_of(p, id)) .. " " .. tostring(n))
+        local c = child_a(p, id)
+        while c ~= 0 do
+            dump_name(p, c, depth + 1)
+            c = next_of(p, c)
+        end
+        dump_expr(p, child_b(p, id), depth + 1)
+        dump_block(p, child_c(p, id), depth + 1)
+    elseif k == A.FUNC_DECL then
+        emit(p, depth, head3(p, A.FUNC_DECL, lo_of(p, id), hi_of(p, id)))
+        dump_func_name(p, child_a(p, id), depth + 1)
+        dump_fn_body(p, child_b(p, id), depth + 1)
+    elseif k == A.RETURN then
+        emit(p, depth, head3(p, A.RETURN, lo_of(p, id), hi_of(p, id)))
+        dump_ret_stmt(p, child_a(p, id), depth + 1)
+    elseif k == A.BREAK then
+        emit(p, depth, head3(p, A.BREAK, lo_of(p, id), hi_of(p, id)))
+    elseif k == A.CONTINUE then
+        emit(p, depth, head3(p, A.CONTINUE, lo_of(p, id), hi_of(p, id)))
+    elseif k == A.TYPE_DECL then
+        local n = count_list(p, child_b(p, id))
+        emit(p, depth, head3(p, A.TYPE_DECL, lo_of(p, id), hi_of(p, id)) .. " " .. tostring(n))
+        dump_name(p, child_a(p, id), depth + 1)
+        local c = child_b(p, id)
+        while c ~= 0 do
+            local nf = count_list(p, child_b(p, c))
+            emit(p, depth + 1, head3(p, A.VARIANT, lo_of(p, c), hi_of(p, c)) .. " " .. tostring(nf))
+            dump_name(p, child_a(p, c), depth + 2)
+            local f = child_b(p, c)
+            while f ~= 0 do
+                dump_name_ty(p, f, depth + 2)
+                f = next_of(p, f)
+            end
+            c = next_of(p, c)
+        end
+    elseif k == A.DROP then
+        emit(p, depth, head3(p, A.DROP, lo_of(p, id), hi_of(p, id)))
+        dump_name(p, child_a(p, id), depth + 1)
+    end
+end
+
+function dump_expr(p, id: int, depth: int)
+    local k = kind_of(p, id)
+    if k == A.NIL then
+        emit(p, depth, head3(p, A.NIL, lo_of(p, id), hi_of(p, id)))
+    elseif k == A.BOOL then
+        local t = "false"
+        if ival_of(p, id) == 1 then
+            t = "true"
+        end
+        emit(p, depth, head3(p, A.BOOL, lo_of(p, id), hi_of(p, id)) .. " " .. t)
+    elseif k == A.INT then
+        emit(p, depth, head3(p, A.INT, lo_of(p, id), hi_of(p, id)) .. " " .. tostring(ival_of(p, id)))
+    elseif k == A.FLOAT then
+        emit(p, depth, head3(p, A.FLOAT, lo_of(p, id), hi_of(p, id)) .. " " .. tostring(fval_of(p, id)))
+    elseif k == A.STR then
+        emit(p, depth, head3(p, A.STR, lo_of(p, id), hi_of(p, id)) .. " \"" .. L.stable_escape(sval_of(p, id)) .. "\"")
+    elseif k == A.VAR then
+        emit(p, depth, head3(p, A.VAR, lo_of(p, id), hi_of(p, id)))
+        dump_name(p, child_a(p, id), depth + 1)
+    elseif k == A.FIELD then
+        emit(p, depth, head3(p, A.FIELD, lo_of(p, id), hi_of(p, id)))
+        dump_expr(p, child_a(p, id), depth + 1)
+        dump_name(p, child_b(p, id), depth + 1)
+    elseif k == A.INDEX then
+        emit(p, depth, head3(p, A.INDEX, lo_of(p, id), hi_of(p, id)))
+        dump_expr(p, child_a(p, id), depth + 1)
+        dump_expr(p, child_b(p, id), depth + 1)
+    elseif k == A.CALL then
+        local n = count_list(p, child_b(p, id))
+        emit(p, depth, head3(p, A.CALL, lo_of(p, id), hi_of(p, id)) .. " " .. tostring(n))
+        dump_expr(p, child_a(p, id), depth + 1)
+        local c = child_b(p, id)
+        while c ~= 0 do
+            dump_expr(p, c, depth + 1)
+            c = next_of(p, c)
+        end
+    elseif k == A.METHOD_CALL then
+        local n = count_list(p, child_c(p, id))
+        emit(p, depth, head3(p, A.METHOD_CALL, lo_of(p, id), hi_of(p, id)) .. " " .. tostring(n))
+        dump_expr(p, child_a(p, id), depth + 1)
+        dump_name(p, child_b(p, id), depth + 1)
+        local c = child_c(p, id)
+        while c ~= 0 do
+            dump_expr(p, c, depth + 1)
+            c = next_of(p, c)
+        end
+    elseif k == A.BIN then
+        emit(p, depth, head3(p, A.BIN, lo_of(p, id), hi_of(p, id)) .. " " .. A.binop_name(ival_of(p, id)))
+        dump_expr(p, child_a(p, id), depth + 1)
+        dump_expr(p, child_b(p, id), depth + 1)
+    elseif k == A.UN then
+        emit(p, depth, head3(p, A.UN, lo_of(p, id), hi_of(p, id)) .. " " .. A.unop_name(ival_of(p, id)))
+        dump_expr(p, child_a(p, id), depth + 1)
+    elseif k == A.TABLE then
+        local n = count_list(p, child_a(p, id))
+        emit(p, depth, head3(p, A.TABLE, lo_of(p, id), hi_of(p, id)) .. " " .. tostring(n))
+        local c = child_a(p, id)
+        while c ~= 0 do
+            dump_table_field(p, c, depth + 1)
+            c = next_of(p, c)
+        end
+    elseif k == A.FUNCTION then
+        local n = count_list(p, child_a(p, id))
+        emit(p, depth, head3(p, A.FUNCTION, lo_of(p, id), hi_of(p, id)) .. " " .. tostring(n))
+        local c = child_a(p, id)
+        while c ~= 0 do
+            dump_param(p, c, depth + 1)
+            c = next_of(p, c)
+        end
+        local ret = child_b(p, id)
+        if ret ~= 0 then
+            dump_type(p, ret, depth + 1)
+        else
+            emit_absent(p, depth + 1)
+        end
+        dump_block(p, child_c(p, id), depth + 1)
+    elseif k == A.IS then
+        emit(p, depth, head3(p, A.IS, lo_of(p, id), hi_of(p, id)))
+        dump_expr(p, child_a(p, id), depth + 1)
+        dump_name(p, child_b(p, id), depth + 1)
+    end
+end
+
+function dump_table_field(p, id: int, depth: int)
+    local k = kind_of(p, id)
+    if k == A.TABLE_NAMED then
+        emit(p, depth, head3(p, A.TABLE_NAMED, lo_of(p, id), hi_of(p, id)))
+        dump_name(p, child_a(p, id), depth + 1)
+        dump_expr(p, child_b(p, id), depth + 1)
+    elseif k == A.TABLE_INDEXED then
+        emit(p, depth, head3(p, A.TABLE_INDEXED, lo_of(p, id), hi_of(p, id)))
+        dump_expr(p, child_a(p, id), depth + 1)
+        dump_expr(p, child_b(p, id), depth + 1)
+    elseif k == A.TABLE_POS then
+        emit(p, depth, head3(p, A.TABLE_POS, lo_of(p, id), hi_of(p, id)))
+        dump_expr(p, child_a(p, id), depth + 1)
+    end
+end
+
+function dump_type(p, id: int, depth: int)
+    local k = kind_of(p, id)
+    if k == A.TYPE_NAMED then
+        emit(p, depth, head3(p, A.TYPE_NAMED, lo_of(p, id), hi_of(p, id)))
+        dump_name(p, child_a(p, id), depth + 1)
+    elseif k == A.TYPE_OPTIONAL then
+        emit(p, depth, head3(p, A.TYPE_OPTIONAL, lo_of(p, id), hi_of(p, id)))
+        dump_type(p, child_a(p, id), depth + 1)
+    elseif k == A.TYPE_ARRAY then
+        emit(p, depth, head3(p, A.TYPE_ARRAY, lo_of(p, id), hi_of(p, id)))
+        dump_type(p, child_a(p, id), depth + 1)
+    end
+end
+
+-- Walk the arena from the Chunk node and fill p.dlines with the
+-- stable dump (one line per node). The lines are read back through
+-- line_count / line_at; returning the array would move it out of p.
+function stable_lines(p)
+    reset_lines(p)
+    local c = p.chunk
+    if c ~= nil then
+        if c ~= 0 then
+            dump_stmt(p, c, 0)
+        end
+    end
+end
+
+-- The number of dump lines produced by stable_lines.
+function line_count(p): int
+    return #p.dlines
+end
+
+-- Dump line i (1-based); "" on a hole (never happens).
+function line_at(p, i: int): string
+    local v = p.dlines[i]
+    if v ~= nil then
+        return v
+    end
+    return ""
+end
+
+-- ---------------------------------------------------------------------------
+-- Diagnostics for the renderer
+-- ---------------------------------------------------------------------------
+
+-- Materialize Diagnostic records: LEXICAL diagnostics first, then
+-- PARSE ones (Rust extends the lexer's vector with the parser's).
+-- Lexical diagnostics are plain label+help errors (the lexer's
+-- shape); parse diagnostics may also carry one secondary label.
+function make_diags(p)
+    local out = { diag.error("", "", 0, 0, 0) }
+    table.remove(out, 1)
+    local file = p.file
+    local i = 1
+    local n = #p.lex_dcodes
+    while i <= n do
+        local c = p.lex_dcodes[i]
+        local m = p.lex_dmsgs[i]
+        local lo = p.lex_dlos[i]
+        local hi = p.lex_dhis[i]
+        local lab = p.lex_dlabels[i]
+        local h = p.lex_dhelps[i]
+        if c ~= nil and m ~= nil and lo ~= nil and hi ~= nil and lab ~= nil and h ~= nil then
+            local d = diag.error(c, m, file, lo, hi)
+            diag.label(d, lab)
+            if h ~= "" then
+                diag.help(d, h)
+            end
+            table.insert(out, d)
+        end
+        i += 1
+    end
+    i = 1
+    n = #p.dcodes
+    while i <= n do
+        local c = p.dcodes[i]
+        local m = p.dmsgs[i]
+        local lo = p.dlos[i]
+        local hi = p.dhis[i]
+        local lab = p.dlabels[i]
+        local h = p.dhelps[i]
+        local slo = p.dseclos[i]
+        local shi = p.dsechi[i]
+        local st = p.dsectext[i]
+        if c ~= nil and m ~= nil and lo ~= nil and hi ~= nil and lab ~= nil and h ~= nil and slo ~= nil and shi ~= nil and st ~= nil then
+            local d = diag.error(c, m, file, lo, hi)
+            diag.label(d, lab)
+            if slo ~= 0 then
+                diag.secondary(d, file, slo, shi, st)
+            end
+            if h ~= "" then
+                diag.help(d, h)
+            end
+            table.insert(out, d)
+        end
+        i += 1
+    end
+    return out
+end
