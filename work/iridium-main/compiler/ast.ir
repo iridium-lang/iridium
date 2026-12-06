@@ -1,0 +1,279 @@
+-- compiler/ast.ir — Stage 3 self-hosted port of the AST of
+-- crates/ir-parser (ast.rs).
+--
+-- The Rust AST is a tree of enums (Expr, Stmt, TypeExpr, TableField)
+-- and structs (Name, Param, Block, RetStmt, FuncName, FnBody,
+-- EnumDef, Variant, Chunk). Iridium has no enums and no recursive
+-- record types, so the .ir AST is an ARENA: one flat store where every
+-- node — enum variant and struct alike — is a row of parallel
+-- primitive arrays, referenced by 1-based integer id (0 = absent,
+-- Rust's Option).
+--
+-- The arena layout lives in compiler/parser.ir (the store is the
+-- parser record, the span.ir/lexer.ir parallel-array pattern). This
+-- module is the vocabulary: the node kind numbers, the operator
+-- numbers, and the name tables the stable AST dump (`ir parse`,
+-- crates/ir-parser's dump module) prints.
+--
+-- Kind numbering is the ABI: contiguous from 1, grouped as structure/
+-- statements, expressions, types, table fields, helpers. The golden
+-- test (crates/ir-driver/tests/stage3.rs) pins every kind to the Rust
+-- AST with an exhaustive match over every enum variant — adding a
+-- variant fails the test's compile until the pin and this file are
+-- updated, so the two sides cannot drift silently.
+--
+-- Slot layout (the parser fills it, the dump reads it; a..e are child
+-- slots, 0 = absent; lists are sibling chains: the parent slot points
+-- at the first element, elements chain through the arena's `next`
+-- array; ival/fval/sval carry payloads):
+--
+--   CHUNK        a=block
+--   BLOCK        a=stmts list        b=ret (RET_STMT or 0)
+--   LOCAL        a=names list (NAME_TY)   b=init list
+--   ASSIGN       a=targets list      b=values list
+--   COMPOUND     ival=binop          a=target   b=value
+--   EXPR_STMT    a=expr
+--   IF           a=arms list (IF_ARM)   b=else block or 0
+--   IF_ARM       a=cond              b=block       (helper for Vec<(Expr, Block)>)
+--   WHILE        a=cond              b=block
+--   REPEAT       a=block             b=cond
+--   NUM_FOR      a=var (NAME)  b=start  c=limit  d=step or 0  e=body
+--   ITER_FOR     a=names list (NAME) b=iter      c=body
+--   FUNC_DECL    a=target (FUNC_NAME) b=body (FN_BODY)
+--   FUNC_NAME    a=base (NAME)       b=path list (NAME)  c=method (NAME or 0)
+--   FN_BODY      a=params list (PARAM)  b=ret or 0  c=block
+--   RETURN       a=retstmt (RET_STMT)
+--   RET_STMT     a=values list
+--   BREAK        —                    CONTINUE     —
+--   TYPE_DECL    a=name (NAME)       b=variants list (VARIANT)
+--   VARIANT      a=name (NAME)       b=fields list (NAME_TY)
+--   DROP         a=name (NAME)
+--   NIL          —
+--   BOOL         ival = 1/0
+--   INT          ival                FLOAT  fval      STR  sval
+--   VAR          a=name (NAME)
+--   FIELD        a=base              b=name (NAME)
+--   INDEX        a=base              b=index
+--   CALL         a=func              b=args list
+--   METHOD_CALL  a=recv              b=method (NAME)  c=args list
+--   BIN          ival=binop          a=lhs   b=rhs
+--   UN           ival=unop           a=operand
+--   TABLE        a=fields list
+--   FUNCTION     a=params list (PARAM)  b=ret or 0  c=block
+--   IS           a=expr              b=name (NAME)
+--   TYPE_NAMED   a=name (NAME)
+--   TYPE_OPTIONAL a=inner            TYPE_ARRAY  a=inner
+--   TABLE_NAMED  a=name (NAME)       b=value
+--   TABLE_INDEXED a=key              b=value
+--   TABLE_POS    a=value
+--   NAME         sval = the name text
+--   PARAM        a=name (NAME)       b=ty or 0
+--   NAME_TY      a=name (NAME)       b=ty or 0   (helper for the
+--                (Name, Option<TypeExpr>) tuples in Local and Variant)
+
+-- structure and statements
+CHUNK = 1
+BLOCK = 2
+LOCAL = 3
+ASSIGN = 4
+COMPOUND = 5
+EXPR_STMT = 6
+IF = 7
+IF_ARM = 8
+WHILE = 9
+REPEAT = 10
+NUM_FOR = 11
+ITER_FOR = 12
+FUNC_DECL = 13
+FUNC_NAME = 14
+FN_BODY = 15
+RETURN = 16
+RET_STMT = 17
+BREAK = 18
+CONTINUE = 19
+TYPE_DECL = 20
+VARIANT = 21
+DROP = 22
+
+-- expressions
+NIL = 23
+BOOL = 24
+INT = 25
+FLOAT = 26
+STR = 27
+VAR = 28
+FIELD = 29
+INDEX = 30
+CALL = 31
+METHOD_CALL = 32
+BIN = 33
+UN = 34
+TABLE = 35
+FUNCTION = 36
+IS = 37
+
+-- type annotations
+TYPE_NAMED = 38
+TYPE_OPTIONAL = 39
+TYPE_ARRAY = 40
+
+-- table constructor fields
+TABLE_NAMED = 41
+TABLE_INDEXED = 42
+TABLE_POS = 43
+
+-- helpers (Rust structs and tuples)
+NAME = 44
+PARAM = 45
+NAME_TY = 46
+
+-- Dump names, indexed by kind. These are the strings the stable AST
+-- dump prints (crates/ir-parser's dump module prints the same ones):
+-- the Rust variant/struct name, disambiguated where two Rust names
+-- would collide (Stmt::Expr -> ExprStmt, the trailing RetStmt struct
+-- vs Stmt::Return).
+KIND_NAMES = {
+    "Chunk", "Block", "Local", "Assign", "Compound", "ExprStmt", "If",
+    "IfArm", "While", "Repeat", "NumFor", "IterFor", "FuncDecl",
+    "FuncName", "FnBody", "Return", "RetStmt", "Break", "Continue",
+    "TypeDecl", "Variant", "Drop",
+    "Nil", "Bool", "Int", "Float", "Str", "Var", "Field", "Index",
+    "Call", "MethodCall", "Bin", "Un", "Table", "Function", "Is",
+    "TypeNamed", "TypeOptional", "TypeArray",
+    "TableNamed", "TableIndexed", "TablePos",
+    "Name", "Param", "NameTy",
+}
+
+-- The dump name of a kind; "?" for unknown numbers (the golden test
+-- treats that as a mismatch, so holes cannot pass).
+function kind_name(kind: int): string
+    local n = KIND_NAMES[kind]
+    if n ~= nil then
+        return n
+    end
+    return "?"
+end
+
+-- --------------------------------------------------------------------------
+-- Binary operators (Rust's BinOp, in declaration order)
+-- --------------------------------------------------------------------------
+
+BIN_ADD = 1
+BIN_SUB = 2
+BIN_MUL = 3
+BIN_DIV = 4
+BIN_INT_DIV = 5
+BIN_MOD = 6
+BIN_POW = 7
+BIN_CONCAT = 8
+BIN_EQ = 9
+BIN_NE = 10
+BIN_LT = 11
+BIN_GT = 12
+BIN_LE = 13
+BIN_GE = 14
+BIN_AND = 15
+BIN_OR = 16
+
+BINOP_NAMES = {
+    "Add", "Sub", "Mul", "Div", "IntDiv", "Mod", "Pow",
+    "Concat",
+    "Eq", "Ne", "Lt", "Gt", "Le", "Ge",
+    "And", "Or",
+}
+
+function binop_name(op: int): string
+    local n = BINOP_NAMES[op]
+    if n ~= nil then
+        return n
+    end
+    return "?"
+end
+
+-- Source text of a binary operator (Rust's BinOp::text()).
+function binop_text(op: int): string
+    if op == BIN_ADD then
+        return "+"
+    end
+    if op == BIN_SUB then
+        return "-"
+    end
+    if op == BIN_MUL then
+        return "*"
+    end
+    if op == BIN_DIV then
+        return "/"
+    end
+    if op == BIN_INT_DIV then
+        return "//"
+    end
+    if op == BIN_MOD then
+        return "%"
+    end
+    if op == BIN_POW then
+        return "^"
+    end
+    if op == BIN_CONCAT then
+        return ".."
+    end
+    if op == BIN_EQ then
+        return "=="
+    end
+    if op == BIN_NE then
+        return "~="
+    end
+    if op == BIN_LT then
+        return "<"
+    end
+    if op == BIN_GT then
+        return ">"
+    end
+    if op == BIN_LE then
+        return "<="
+    end
+    if op == BIN_GE then
+        return ">="
+    end
+    if op == BIN_AND then
+        return "and"
+    end
+    if op == BIN_OR then
+        return "or"
+    end
+    return "?"
+end
+
+-- --------------------------------------------------------------------------
+-- Unary operators (Rust's UnOp, in declaration order)
+-- --------------------------------------------------------------------------
+
+UN_NEG = 1
+UN_NOT = 2
+UN_LEN = 3
+
+UNOP_NAMES = {
+    "Neg", "Not", "Len",
+}
+
+function unop_name(op: int): string
+    local n = UNOP_NAMES[op]
+    if n ~= nil then
+        return n
+    end
+    return "?"
+end
+
+-- Source text of a unary operator (Rust's UnOp has no text(); these
+-- are the source forms the lexer produces).
+function unop_text(op: int): string
+    if op == UN_NEG then
+        return "-"
+    end
+    if op == UN_NOT then
+        return "not"
+    end
+    if op == UN_LEN then
+        return "#"
+    end
+    return "?"
+end
