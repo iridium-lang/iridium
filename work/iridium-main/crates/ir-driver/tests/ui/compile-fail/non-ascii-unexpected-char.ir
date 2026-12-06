@@ -1,0 +1,9 @@
+-- A non-ASCII character outside strings/identifiers reports one
+-- diagnostic per UTF-8 byte, each one byte wide — spans that can
+-- point INSIDE a multi-byte character. Rendering those used to
+-- panic ir-span's line_col slicing (exit 101 ICE, found by the
+-- Stage 2 differential); the renderer now counts the character
+-- containing the byte, exactly like compiler/span.ir always has.
+local café = 1
+local 中文 = 2
+local e = "é" 😀

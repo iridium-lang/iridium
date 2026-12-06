@@ -1,0 +1,66 @@
+error[IR0007]: unexpected character `�`
+  --> crates/ir-driver/tests/ui/compile-fail/non-ascii-unexpected-char.ir:7:10
+   |
+ 7 | local café = 1
+   |          ^ Iridium does not use this character
+error[IR0007]: unexpected character `�`
+  --> crates/ir-driver/tests/ui/compile-fail/non-ascii-unexpected-char.ir:7:11
+   |
+ 7 | local café = 1
+   |           ^ Iridium does not use this character
+error[IR0007]: unexpected character `�`
+  --> crates/ir-driver/tests/ui/compile-fail/non-ascii-unexpected-char.ir:8:7
+   |
+ 8 | local 中文 = 2
+   |       ^ Iridium does not use this character
+error[IR0007]: unexpected character `�`
+  --> crates/ir-driver/tests/ui/compile-fail/non-ascii-unexpected-char.ir:8:8
+   |
+ 8 | local 中文 = 2
+   |        ^ Iridium does not use this character
+error[IR0007]: unexpected character `�`
+  --> crates/ir-driver/tests/ui/compile-fail/non-ascii-unexpected-char.ir:8:8
+   |
+ 8 | local 中文 = 2
+   |        ^ Iridium does not use this character
+error[IR0007]: unexpected character `�`
+  --> crates/ir-driver/tests/ui/compile-fail/non-ascii-unexpected-char.ir:8:8
+   |
+ 8 | local 中文 = 2
+   |        ^ Iridium does not use this character
+error[IR0007]: unexpected character `�`
+  --> crates/ir-driver/tests/ui/compile-fail/non-ascii-unexpected-char.ir:8:9
+   |
+ 8 | local 中文 = 2
+   |         ^ Iridium does not use this character
+error[IR0007]: unexpected character `�`
+  --> crates/ir-driver/tests/ui/compile-fail/non-ascii-unexpected-char.ir:8:9
+   |
+ 8 | local 中文 = 2
+   |         ^ Iridium does not use this character
+error[IR0007]: unexpected character `�`
+  --> crates/ir-driver/tests/ui/compile-fail/non-ascii-unexpected-char.ir:9:15
+   |
+ 9 | local e = "é" 😀
+   |               ^ Iridium does not use this character
+error[IR0007]: unexpected character `�`
+  --> crates/ir-driver/tests/ui/compile-fail/non-ascii-unexpected-char.ir:9:16
+   |
+ 9 | local e = "é" 😀
+   |                ^ Iridium does not use this character
+error[IR0007]: unexpected character `�`
+  --> crates/ir-driver/tests/ui/compile-fail/non-ascii-unexpected-char.ir:9:16
+   |
+ 9 | local e = "é" 😀
+   |                ^ Iridium does not use this character
+error[IR0007]: unexpected character `�`
+  --> crates/ir-driver/tests/ui/compile-fail/non-ascii-unexpected-char.ir:9:16
+   |
+ 9 | local e = "é" 😀
+   |                ^ Iridium does not use this character
+error[IR0001]: expected a name after `local`, found `=`
+  --> crates/ir-driver/tests/ui/compile-fail/non-ascii-unexpected-char.ir:8:10
+   |
+ 8 | local 中文 = 2
+   |          ^ `=` does not belong here
+error: could not compile due to 13 previous errors

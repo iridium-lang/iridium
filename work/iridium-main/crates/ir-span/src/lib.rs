@@ -110,6 +110,14 @@ impl SourceFile {
     /// 1-based line and column for a byte offset. Column counts
     /// Unicode scalar values, not bytes (matches what editors show
     /// for UTF-8 text). Offsets past the end clamp to the last line.
+    /// Offsets that fall INSIDE a multi-byte character count the
+    /// character containing the byte — the lexer's recovery spans for
+    /// a non-ASCII character in an unexpected position are one byte
+    /// wide and can point mid-character, and slicing at such an
+    /// offset would panic (found by the Stage 2 differential: `ir
+    /// check` ICEd rendering `local café = 1`). compiler/span.ir's
+    /// line_col has always walked code points for exactly this
+    /// reason; this is the same walk.
     pub fn line_col(&self, offset: usize) -> (usize, usize) {
         let offset = offset.min(self.src.len());
         let line_idx = match self.line_starts.binary_search(&offset) {
@@ -117,7 +125,15 @@ impl SourceFile {
             Err(i) => i - 1,
         };
         let line_start = self.line_starts[line_idx];
-        let col = self.src[line_start..offset].chars().count() + 1;
+        let mut col = 1;
+        let mut pos = line_start;
+        for c in self.src[line_start..].chars() {
+            if pos >= offset {
+                break;
+            }
+            pos += c.len_utf8();
+            col += 1;
+        }
         (line_idx + 1, col)
     }
 
