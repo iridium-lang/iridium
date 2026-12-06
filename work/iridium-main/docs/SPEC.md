@@ -391,6 +391,16 @@ instead, everything at chunk top level is exported unless `local`
 (decided in SYNTAX.md Q8, recommendation: top-level `local` = private,
 non-`local` = exported, exactly Lua's global-assignment shape).
 
+**Memoization**: modules are identified by canonical path. A module's
+top level runs exactly once per program — at its first `require` site.
+Every later `require` of the same file (from the same chunk or from a
+different module, diamond dependencies included) yields the *same*
+module instance: the same exported values, the same functions, the
+same shared state. Mutating an exported array or record through one
+require site is visible through every other. This is Lua's
+`package.loaded` semantics, made static; a `require` cycle is a
+compile error (IR0105-class) because the first copy never finishes.
+
 ## 10. The `dynamic` escape hatch
 
 Off by default (`dynamic = "off"` in Iridium.toml). With

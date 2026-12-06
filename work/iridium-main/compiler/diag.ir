@@ -22,10 +22,10 @@
 --     (.label(..).secondary(..)); Iridium builders mutate in place
 --     (inferred mutate mode) and return nothing.
 --   * Builders take spans as (file, lo, hi) ints and construct the
---     span record internally — the requiring chunk cannot reach
---     compiler/span directly without requiring it twice (this
---     compiler inlines a module per require site, and two copies of
---     one module cross-wire the span-keyed analysis tables).
+--     span record internally — a flat, array-friendly API; requiring
+--     chunks reach compiler/span directly (modules are memoized per
+--     canonical path since Stage 1.5, so requiring it from here and
+--     from the driver inlines one shared copy).
 --   * Level, Applicability and the code table are the same values as
 --     Rust's enums/constants.
 --
@@ -479,23 +479,4 @@ function render_all(diags, sm): string
         end
     end
     return out
-end
-
--- ---------------------------------------------------------------------------
--- span re-exports for the requiring chunk
--- ---------------------------------------------------------------------------
--- Thin wrappers (calling through the captured module record), so a
--- driver can build and render diagnostics while requiring only this
--- module — compiler/span stays required from exactly one site.
-
-function smap_new()
-    return span.smap_new()
-end
-
-function smap_load(sm, name: string, src: string): int
-    return span.smap_load(sm, name, src)
-end
-
-function smap_name(sm, id: int): string
-    return span.smap_name(sm, id)
 end

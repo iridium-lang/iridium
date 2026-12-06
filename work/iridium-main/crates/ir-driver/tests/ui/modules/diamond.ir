@@ -1,0 +1,9 @@
+-- diamond dependency: a and b both require the leaf, and this chunk
+-- requires all three. The leaf is inlined once — every require site
+-- sees the same module (same `loads`, same functions).
+local A = require("./data/diamond-a")
+local B = require("./data/diamond-b")
+local L = require("./data/diamond-leaf")
+print(A.a_value())
+print(B.b_value())
+print(L.loads)

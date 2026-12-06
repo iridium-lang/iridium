@@ -13,12 +13,12 @@
 //!   tiers (tree, MIR, native) and compare their output against the
 //!   Rust implementation computed live in this test process.
 //!
-//! Known limitation (documented, deliberately not fixed in Stage 1):
-//! requiring the same module from two different sites inlines it
-//! twice under different prefixes, and the two copies' renamed
-//! declarations still share the original spans, so the two copies
-//! cross-wire the same span-keyed tables. Every module here is
-//! required from exactly one site.
+//! Modules are memoized per canonical path (SPEC §9, Stage 1.5): the
+//! diag golden driver below requires compiler/span directly while
+//! compiler/diag requires it too — one shared inlined copy, which the
+//! per-site inlining of Stage 1 could not express (two copies
+//! cross-wired the span-keyed tables; the workaround was a set of
+//! span re-export wrappers in diag.ir, removed with the fix).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

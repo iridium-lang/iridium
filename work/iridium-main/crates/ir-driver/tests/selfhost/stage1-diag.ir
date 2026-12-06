@@ -9,21 +9,22 @@
 -- ColorMode::Never; the outputs must match byte for byte on all
 -- three tiers.
 --
--- The driver requires only compiler/diag (which requires
--- compiler/span once); a direct require of span here would load it a
--- second time, and this compiler inlines a module per require site —
--- two copies of one module cross-wire the span-keyed analysis tables.
+-- The driver requires compiler/diag AND compiler/span directly:
+-- modules are memoized per canonical path (SPEC §9), so the two
+-- require sites share one inlined copy of span — the reason diag's
+-- old span re-export wrappers existed is gone.
 
 local D = require("./compiler/diag")
+local span = require("./compiler/span")
 
 local src_a = "local a = { 1, 2, 3 }\nlocal b = a\nprint(a[1])\n"
 local src_b = "if x then\n  y()\nend\n"
 local src_c = "l1\nl2\nl3\nl4\nl5\nl6\n"
 
-local sm = D.smap_new()
-local fa = D.smap_load(sm, "main.ir", src_a)
-local fb = D.smap_load(sm, "m.ir", src_b)
-local fc = D.smap_load(sm, "g.ir", src_c)
+local sm = span.smap_new()
+local fa = span.smap_load(sm, "main.ir", src_a)
+local fb = span.smap_load(sm, "m.ir", src_b)
+local fc = span.smap_load(sm, "g.ir", src_c)
 
 -- group 1: four errors together (plural summary)
 -- (a) ir-diag's own renders_rustc_shape case: primary + secondary

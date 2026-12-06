@@ -13,15 +13,20 @@
 //!
 //! 1. load + lex + parse it (recursively loading its own requires,
 //!    with a load stack for cycle detection — IR0105-class error),
-//! 2. wrap its chunk in `function __ir_mod_<n>() ... end` whose
-//!    `return` builds a record from the exported top-level names,
-//! 3. replace each `require("path")` expression in the *using* chunk
-//!    with a call of that function.
+//! 2. inline its top-level statements into the using chunk under a
+//!    fresh `mod_<n>_` prefix (no collisions between modules or with
+//!    user names),
+//! 3. replace the `require("path")` expression with a record literal
+//!    `{ export = mod_<n>_export, ... }` referencing those globals.
 //!
-//! The wrapper function is hoisted to the top of the using chunk, so
-//! a module runs once per require site (SPEC does not memoize across
-//! sites; two requires of the same module run it twice, like Lua
-//! would with distinct chunk closures — documented in USAGE).
+//! **Memoization (SPEC §9)**: modules are keyed by canonical path.
+//! The FIRST require of a file inlines and runs it; every later
+//! require — from the same chunk or any other file, diamond
+//! dependencies included — reuses that inlined copy: the require
+//! expression becomes a record literal over the SAME renamed
+//! globals, so all sites observe one module instance (one set of
+//! values, functions and shared state). The module's top level runs
+//! exactly once per program, at its first require site.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -53,9 +58,9 @@ pub type ModResult<T> = Result<T, Diagnostic>;
 /// `{ export = mod_<n>_export, ... }` — a plain record literal, so
 /// type inference, all executors and diagnostics handle modules
 /// without tier-specific code. This mirrors Lua's sequential chunk
-/// semantics: a module runs once per require site, in require order,
-/// at the position where analysis reaches it (hoisted statements run
-/// first, like Lua's top-level).
+/// semantics with memoization: a module inlines and runs at its
+/// FIRST require site (hoisted statements run first, like Lua's
+/// top-level); later requires reuse the same instance (SPEC §9).
 pub fn expand_requires(
     chunk: &mut Block,
     root: &Path,
@@ -70,6 +75,7 @@ pub fn expand_requires(
         inlined: Vec::new(),
         sm,
         export_decls: BTreeMap::new(),
+        memo: BTreeMap::new(),
     };
     st.expand_block(chunk)?;
     // prepend the inlined module statements. `inlined` collected
@@ -95,6 +101,12 @@ struct Loader<'a> {
     sm: &'a mut ir_span::SourceMap,
     /// export name -> declaration span of the module being expanded
     export_decls: BTreeMap<String, Span>,
+    /// Memoized modules (SPEC §9): canonical path -> the require
+    /// record's fields built at the module's FIRST require site. A
+    /// later require of the same file clones these fields instead of
+    /// inlining the module again — one inlined copy, one module
+    /// instance, shared by every require site in the program.
+    memo: BTreeMap<PathBuf, Vec<ir_parser::ast::TableField>>,
 }
 
 impl<'a> Loader<'a> {
@@ -255,6 +267,17 @@ impl<'a> Loader<'a> {
             .help("break the cycle by moving the shared code into a third module"));
         }
 
+        // Memoization (SPEC §9): the module is already inlined (its
+        // first require site put it there) — reuse that copy. The
+        // cloned fields reference the same renamed globals, so this
+        // site observes the same module instance: same values, same
+        // functions, same shared state, top level already run once.
+        // (Checked AFTER the cycle test: a require of a module that is
+        // still being loaded is a cycle, not a memo hit.)
+        if let Some(fields) = self.memo.get(&canonical) {
+            return Ok(Expr::Table { fields: fields.clone(), span: at });
+        }
+
         let src = (self.src_loader)(&canonical).map_err(|e| {
             Diagnostic::error(
                 code::ASSIGN_UNDECLARED,
@@ -379,7 +402,7 @@ impl<'a> Loader<'a> {
         // indexed — are collision-free by construction.
         let export_spans: BTreeMap<String, Span> = self.export_decls.clone();
         let past_end = src.len() as u32;
-        let fields = exports
+        let fields: Vec<ir_parser::ast::TableField> = exports
             .iter()
             .enumerate()
             .map(|(i, x)| {
@@ -395,6 +418,10 @@ impl<'a> Loader<'a> {
                 }
             })
             .collect();
+        // memoize: every later require of this file (any chunk in the
+        // program) reuses these exact fields — the same synthesized
+        // spans are fine because they resolve to the same globals
+        self.memo.insert(canonical.clone(), fields.clone());
         Ok(Expr::Table { fields, span: at })
     }
 }
