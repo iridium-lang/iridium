@@ -1,27 +1,20 @@
 -- check-driver.ir — Stage 4 differential driver for compiler/analyze.ir
--- (slice 4a: name resolution and scopes).
+-- (slice 4a: name resolution and scopes; slice 4b: types and
+-- inference).
 --
 --   usage: check-driver FILE
 --
--- Mirrors `ir check FILE --emit=resolve-stable` (the Rust oracle; see
--- docs/USAGE.md for the dump format): reads FILE, lexes and parses it
--- with compiler/parser.ir (Stage 3), runs the 4a name-resolution
--- analysis, prints the stable resolution dump to stdout, renders
--- lexical, parse and analysis diagnostics to stderr (lexical first,
--- then parse, then analysis — the CLI's order), and exits 1 when any
--- of them is an error, 0 otherwise. os.exit avoids the exit-time leak
--- report on the native tier.
---
--- Module expansion (slice 4a's compiler/modules.ir) is not wired in
--- yet — it lands with the modules commit, between parse and analyze,
--- exactly where the Rust CLI runs it.
---
--- The Rust test (crates/ir-driver/tests/stage4.rs) runs the oracle
--- and this driver over the same files and requires the 4a-surface
--- outputs to match byte for byte (dump on stdout modulo the
--- type-dependent method-sugar rows, diagnostics on stderr modulo the
--- not-yet-ported codes, exit code modulo non-4a errors), on the tree
--- interpreter, the MIR interpreter and a native build.
+-- Mirrors `ir check FILE --emit=resolve-stable` followed by
+-- `ir check FILE --emit=types-stable` (the Rust oracle; see
+-- docs/USAGE.md for both dump formats): reads FILE, lexes and parses
+-- it with compiler/parser.ir (Stage 3), expands requires with
+-- compiler/modules.ir (slice 4a), runs the analyzer, prints the
+-- stable RESOLUTION dump and then the stable TYPES dump to stdout
+-- (the harness splits them at the `types N` header — the resolution
+-- dump never contains a line starting `types `), renders lexical,
+-- parse, module and analysis diagnostics to stderr (in the CLI's
+-- order), and exits 1 when any of them is an error, 0 otherwise.
+-- os.exit avoids the exit-time leak report on the native tier.
 --
 -- Divergence from the Rust CLI (never reached through the harness,
 -- which only feeds readable files): an unreadable file prints
@@ -71,12 +64,19 @@ end
 local an = AN.new_analyzer(p)
 AN.analyze(an, p)
 
--- the dump goes to stdout even when the analysis found errors
+-- the dumps go to stdout even when the analysis found errors
 AN.resolve_lines(an, p)
+AN.types_lines(an, p)
 local i = 1
 local n = AN.line_count(an)
 while i <= n do
     print(AN.line_at(an, i))
+    i += 1
+end
+i = 1
+n = AN.tline_count(an)
+while i <= n do
+    print(AN.tline_at(an, i))
     i += 1
 end
 

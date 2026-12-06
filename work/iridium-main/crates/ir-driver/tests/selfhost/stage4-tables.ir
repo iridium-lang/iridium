@@ -22,4 +22,12 @@ while i <= n do
     print("std" .. "\u{1f}" .. tostring(S.std_disc(i)) .. "\u{1f}" .. S.std_full(i))
     i += 1
 end
+
+-- stdfn return types (slice 4b's STD_RET): stdret<US>DISCRIMINANT<US>SHAPE,
+-- matched against Rust's StdFn::ret_ty().show() exhaustively
+i = 1
+while i <= n do
+    print("stdret" .. "\u{1f}" .. tostring(S.std_disc(i)) .. "\u{1f}" .. S.std_ret(i))
+    i += 1
+end
 os.exit(0)

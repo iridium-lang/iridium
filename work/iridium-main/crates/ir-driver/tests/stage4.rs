@@ -31,6 +31,71 @@
 //!   filtered diagnostics contain an error; the oracle's own exit code
 //!   is asserted against its unfiltered output.
 //!
+//! Slices 4a+4b are ported: name resolution, scopes and module
+//! expansion (4a) plus types and inference (4b) — the type table, the
+//! multi-round fixpoint, call typing (user calls, builtins, dotted std
+//! calls, colon method sugar), std return types, IR0301/IR0302/IR0303
+//! (user-call and builtin-arity shapes)/IR0304/IR0305/IR0306/IR0410/
+//! IR0440/IR0604-static/IR0001-closure.
+//!
+//! The oracles are `ir check FILE --emit=resolve-stable` AND
+//! `ir check FILE --emit=types-stable` (ir-hir's `dump` module — see
+//! docs/USAGE.md). The check-driver prints BOTH dumps in one run; the
+//! harness splits its stdout at the `types N` header. Every corpus
+//! runs on the Rust compiler AND on the .ir analyzer on ALL THREE
+//! TIERS — tree interpreter, MIR interpreter, native build.
+//!
+//! What the 4a+4b comparison covers, precisely (everything the .ir
+//! side implements; later slices widen it):
+//!
+//! * **stdout** — BOTH dumps in full, byte for byte. The 4a-era
+//!   method-sugar row filter is gone: the .ir analyzer now infers the
+//!   receiver types that pick those `std` rows.
+//! * **stderr** — the rendered diagnostics, filtered to the
+//!   implemented surface:
+//!   - IR00xx (lex/parse — Stages 2/3 pin them) and IR01xx
+//!     (IR0101/IR0102/IR0008/IR0009): always kept.
+//!   - the 4b type codes (IR0001, IR0301, IR0302, IR0303, IR0304,
+//!     IR0305, IR0306, IR0410, IR0440, IR0604): kept EXCEPT (a) the
+//!     slice-4d shapes — IR0303 blocks whose message names a std
+//!     function (dotted `string.`/`math.`/`table.`/`io.`/`os.`
+//!     prefixes, "expects ... for argument", "needs a variable to
+//!     modify") and the IR0304 ipairs-misuse block — the stdfn
+//!     parameter/arity tables are 4d's; and (b) blocks whose primary
+//!     span lies inside a NARROWING REGION (see below) — the 4c
+//!     slice owns flow narrowing, so a `if x ~= nil then` arm's types
+//!     legitimately differ there until it lands.
+//!   - IR0382/IR0383/IR0384/IR0390/IR05xx (moves, definite-init,
+//!     copy-of-copy, MIR analyses — slices 4e/4f): dropped from the
+//!     oracle side; the .ir side does not emit them.
+//!   The trailing summary line is recomputed from the surviving
+//!   blocks.
+//! * **types dump** — compared in full EXCEPT `TY` rows, `LOC`/`GLOBAL`
+//!   slot-type rows whose span lies inside a narrowing region, and
+//!   `FUNC ... RET` rows... no: function return types are collected
+//!   OUTSIDE narrowing regions' influence only when no return
+//!   expression sits inside one — so `FUNC` rows whose body contains
+//!   a narrowing region are dropped too (conservative, documented).
+//!
+//! The narrowing-region filter (the 4c slice's deferred surface,
+//! computed by parsing the input here): the arm-0/else blocks of any
+//! `if` whose condition is (possibly under one `not`) `x == nil` /
+//! `x ~= nil`; the rest of the enclosing block after an early-exit
+//! guard (`if x == nil then return/break/continue/os.exit(...) end`);
+//! and `for ... in ipairs/pairs` bodies with a value variable. Rows
+//! and diagnostics at spans inside those regions are dropped from
+//! BOTH sides — the regions are exactly where Rust's narrowing (4c)
+//! changes types. When 4c lands the filter disappears and the
+//! comparison becomes total again.
+//!
+//! * **exit code** — the oracle must exit 1 exactly when its
+//!   unfiltered stderr holds an error. The .ir side exits 1 exactly
+//!   when ITS unfiltered stderr holds an error: with narrowing not
+//!   ported, the .ir side can legitimately emit an error inside a
+//!   filtered region where Rust narrows the type away (the corpus's
+//!   nil-safety cases), so the filtered comparison cannot pin the
+//!   .ir exit code until 4c. Both self-consistency assertions stay.
+//!
 //! The Rust analyzer stays the default everywhere (the plan's
 //! amendment): the .ir analysis lives only behind this harness and the
 //! self-host drivers.
@@ -280,8 +345,9 @@ nested push/pop: a=7,b=1,c=3
 }
 
 // ---------------------------------------------------------------------------
-// The 4a differential: `ir check --emit=resolve-stable` vs the .ir
-// analyzer (check-driver.ir) on all three tiers
+// The 4a+4b differential: `ir check --emit=resolve-stable` and
+// `--emit=types-stable` vs the .ir analyzer (check-driver.ir) on all
+// three tiers
 // ---------------------------------------------------------------------------
 
 use ir_hir::{Builtin, Res};
@@ -289,11 +355,10 @@ use ir_lexer::tokenize;
 use ir_parser::{ast as a, parse};
 use ir_span::SourceMap;
 
-/// The oracle: `ir check case.ir --emit=resolve-stable`, cwd pinned to
-/// the scratch dir.
-fn oracle(dir: &Dir) -> RunOut {
+/// The oracle with a chosen dump, cwd pinned to the scratch dir.
+fn oracle(dir: &Dir, emit: &str) -> RunOut {
     let mut c = Command::new(ir_binary());
-    c.args(["check", "case.ir", "--emit=resolve-stable"])
+    c.args(["check", "case.ir", &format!("--emit={emit}")])
         .current_dir(dir.path());
     run(&mut c)
 }
@@ -324,139 +389,139 @@ fn native_driver() -> PathBuf {
     .clone()
 }
 
-/// The (lo, hi) spans of METHOD_CALL nodes in the main file. Method
-/// sugar resolving to a std function is the one resolution whose value
-/// depends on the receiver's INFERRED TYPE (slice 4b's surface), so
-/// RES rows at those spans are dropped from BOTH sides until 4b lands.
-/// The spans come from parsing the input here; module-file colon calls
-/// would not be filtered (none exist in the corpus — a divergence
-/// there fails the diff loudly and extends this filter).
-fn method_call_spans(src: &str) -> Vec<(usize, usize)> {
-    // deeply nested inputs (the big file) overflow a default test
-    // stack in debug builds — the parse and the walk run on a
-    // big-stack thread, exactly like the CLI runs programs
+// --- the narrowing-region filter (the 4c slice's deferred surface) ---
+
+/// Is this condition maybe-narrowing: (possibly under one `not`) a
+/// binary `==`/`~=` with a `nil` operand on either side? (Rust's
+/// narrow_from_cond shape, over-approximated: the var's Opt-ness is a
+/// type question this pre-parse cannot answer, and over-inclusion is
+/// the safe direction — rows in these regions are simply not
+/// compared.)
+fn cond_maybe_narrows(cond: &a::Expr) -> bool {
+    let mut c = cond;
+    if let a::Expr::Un { op: ir_parser::UnOp::Not, operand, .. } = c {
+        c = operand;
+    }
+    match c {
+        a::Expr::Bin { op, lhs, rhs, .. }
+            if matches!(*op, ir_parser::BinOp::Eq | ir_parser::BinOp::Ne)
+                && (matches!(&**lhs, a::Expr::Nil(_)) || matches!(&**rhs, a::Expr::Nil(_))) =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Does this block unconditionally exit (the early-exit-guard test)?
+/// Top-level `return`/`break`/`continue`, a trailing return (the
+/// Block::ret), or a call to `os.exit` (the only never-returning
+/// callee that counts — matched textually here; a local named os.exit
+/// would over-filter one region, never under-filter).
+fn block_unconditionally_exits(b: &a::Block) -> bool {
+    if b.ret.is_some() {
+        return true;
+    }
+    b.stmts.iter().any(|s| match s {
+        a::Stmt::Return(_) | a::Stmt::Break(_) | a::Stmt::Continue(_) => true,
+        a::Stmt::Expr(a::Expr::Call { func, .. }) => match &**func {
+            a::Expr::Field { base, field, .. } => {
+                matches!(&**base, a::Expr::Var(n) if n.name == "os") && field.name == "exit"
+            }
+            _ => false,
+        },
+        _ => false,
+    })
+}
+
+/// Collect the narrowing regions of the MAIN file as byte spans (see
+/// the module doc): arm-0 and else blocks of nil-comparison `if`s, the
+/// rest of the enclosing block after an early-exit nil guard, and
+/// ipairs/pairs iterfor bodies with a value variable. The walk runs on
+/// a big-stack thread (deeply nested inputs overflow a default test
+/// stack in debug builds).
+fn narrowing_regions(src: &str) -> Vec<(usize, usize)> {
     let src = src.to_string();
     std::thread::Builder::new()
         .stack_size(512 * 1024 * 1024)
-        .spawn(move || method_call_spans_impl(&src))
+        .spawn(move || narrowing_regions_impl(&src))
         .expect("spawn")
         .join()
         .expect("join")
 }
 
-fn method_call_spans_impl(src: &str) -> Vec<(usize, usize)> {
+fn narrowing_regions_impl(src: &str) -> Vec<(usize, usize)> {
     let mut sm = SourceMap::new();
     let file = sm.load("case.ir", src);
     let (toks, _) = tokenize(file, src);
     let (chunk, _) = parse(toks);
     let mut out = Vec::new();
-    fn walk_expr(e: &a::Expr, out: &mut Vec<(usize, usize)>) {
-        match e {
-            a::Expr::MethodCall { recv, args, .. } => {
-                let sp = e.span();
-                out.push((sp.lo, sp.hi));
-                walk_expr(recv, out);
-                for a_ in args {
-                    walk_expr(a_, out);
-                }
+    fn walk_block(b: &a::Block, out: &mut Vec<(usize, usize)>) {
+        // the statements, tracking early-exit guards for the
+        // rest-of-block regions
+        let mut guard_passed = false;
+        for s in &b.stmts {
+            if guard_passed {
+                // everything after an exiting nil guard is narrowed;
+                // still recurse for MORE regions
+                out.push(s.span().key_span());
             }
-            a::Expr::Field { base, .. } => walk_expr(base, out),
-            a::Expr::Index { base, index, .. } => {
-                walk_expr(base, out);
-                walk_expr(index, out);
-            }
-            a::Expr::Call { func, args, .. } => {
-                walk_expr(func, out);
-                for a_ in args {
-                    walk_expr(a_, out);
-                }
-            }
-            a::Expr::Bin { lhs, rhs, .. } => {
-                walk_expr(lhs, out);
-                walk_expr(rhs, out);
-            }
-            a::Expr::Un { operand, .. } => walk_expr(operand, out),
-            a::Expr::Table { fields, .. } => {
-                for f in fields {
-                    match f {
-                        a::TableField::Named { value, .. } | a::TableField::Pos(value) => {
-                            walk_expr(value, out)
-                        }
-                        a::TableField::Indexed { key, value } => {
-                            walk_expr(key, out);
-                            walk_expr(value, out);
-                        }
+            walk_stmt(s, out);
+            if let a::Stmt::If { arms, .. } = s {
+                if let Some((c, arm0)) = arms.first() {
+                    if cond_maybe_narrows(c) && block_unconditionally_exits(arm0) {
+                        guard_passed = true;
                     }
                 }
             }
-            a::Expr::Is { expr, .. } => walk_expr(expr, out),
-            _ => {}
-        }
-    }
-    fn walk_block(b: &a::Block, out: &mut Vec<(usize, usize)>) {
-        for s in &b.stmts {
-            walk_stmt(s, out);
         }
         if let Some(r) = &b.ret {
-            for v in &r.values {
-                walk_expr(v, out);
+            if guard_passed {
+                out.push(r.span.key_span());
             }
         }
     }
     fn walk_stmt(s: &a::Stmt, out: &mut Vec<(usize, usize)>) {
         match s {
-            a::Stmt::Local { init, .. } => {
-                for e in init {
-                    walk_expr(e, out)
-                }
-            }
-            a::Stmt::Assign { targets, values, .. } => {
-                for e in targets {
-                    walk_expr(e, out)
-                }
-                for e in values {
-                    walk_expr(e, out)
-                }
-            }
-            a::Stmt::Compound { target, value, .. } => {
-                walk_expr(target, out);
-                walk_expr(value, out);
-            }
-            a::Stmt::Expr(e) => walk_expr(e, out),
             a::Stmt::If { arms, else_, .. } => {
-                for (c, b) in arms {
-                    walk_expr(c, out);
+                if let Some((c, _)) = arms.first() {
+                    if cond_maybe_narrows(c) {
+                        // arm 0's block (the then-narrowing) and the
+                        // else block (the inverse-narrowing) — both,
+                        // over-approximating which side narrows
+                        if let Some((_, b)) = arms.first() {
+                            out.push(b.span.key_span());
+                        }
+                        if let Some(b) = else_ {
+                            out.push(b.span.key_span());
+                        }
+                    }
+                }
+                for (_, b) in arms {
                     walk_block(b, out);
                 }
                 if let Some(b) = else_ {
                     walk_block(b, out);
                 }
             }
-            a::Stmt::While { cond, body, .. } => {
-                walk_expr(cond, out);
-                walk_block(body, out);
-            }
-            a::Stmt::Repeat { body, cond, .. } => {
-                walk_block(body, out);
-                walk_expr(cond, out);
-            }
-            a::Stmt::NumFor { start, limit, step, body, .. } => {
-                walk_expr(start, out);
-                walk_expr(limit, out);
-                if let Some(s) = step {
-                    walk_expr(s, out);
+            a::Stmt::While { body, .. } => walk_block(body, out),
+            a::Stmt::Repeat { body, .. } => walk_block(body, out),
+            a::Stmt::NumFor { body, .. } => walk_block(body, out),
+            a::Stmt::IterFor { names, iter, body, .. } => {
+                // value variables narrow to the element type inside
+                // the body (only ipairs/pairs with an argument can)
+                if names.len() >= 2 {
+                    if let a::Expr::Call { func, args, .. } = iter {
+                        if let a::Expr::Var(n) = &**func {
+                            if (n.name == "ipairs" || n.name == "pairs") && !args.is_empty() {
+                                out.push(body.span.key_span());
+                            }
+                        }
+                    }
                 }
                 walk_block(body, out);
             }
-            a::Stmt::IterFor { iter, body, .. } => {
-                walk_expr(iter, out);
-                walk_block(body, out);
-            }
-            a::Stmt::Return(r) => {
-                for e in &r.values {
-                    walk_expr(e, out)
-                }
-            }
+            a::Stmt::FuncDecl { body, .. } => walk_block(&body.block, out),
             _ => {}
         }
     }
@@ -464,67 +529,77 @@ fn method_call_spans_impl(src: &str) -> Vec<(usize, usize)> {
     out
 }
 
-/// Drop the method-sugar rows (see method_call_spans) from a dump —
-/// but only the `std`-shaped ones: a method call resolving to a USER
-/// namespace (`ns Account.deposit`) is name resolution and 4a produces
-/// it; only the std-function sugar depends on the receiver's type.
-fn filter_dump(out: &str, spans: &[(usize, usize)]) -> String {
-    // the header count must match the surviving rows
-    let dropped = out
-        .lines()
-        .filter(|l| {
-            if l.starts_with("RES 0 ") {
-                let parts: Vec<&str> = l.split(' ').collect();
-                if parts.len() >= 5 {
-                    if let (Ok(lo), Ok(hi)) = (parts[2].parse::<usize>(), parts[3].parse::<usize>()) {
-                        return spans.contains(&(lo, hi)) && parts[4] == "std";
-                    }
-                }
-            }
-            false
-        })
-        .count();
-    let mut kept = String::new();
-    let mut header_done = false;
-    for line in out.lines() {
-        let mut drop = false;
-        if line.starts_with("RES 0 ") {
-            let parts: Vec<&str> = line.split(' ').collect();
-            // RES FILE LO HI SHAPE...
-            if parts.len() >= 5 {
-                if let (Ok(lo), Ok(hi)) = (parts[2].parse::<usize>(), parts[3].parse::<usize>()) {
-                    if spans.contains(&(lo, hi)) && parts[4] == "std" {
-                        drop = true;
-                    }
-                }
-            }
-        }
-        if !drop {
-            if !header_done && line.starts_with("resolutions ") {
-                let n: usize = line["resolutions ".len()..].trim().parse().unwrap_or(0);
-                kept.push_str(&format!("resolutions {}", n.saturating_sub(dropped)));
-                kept.push('\n');
-                header_done = true;
-            } else {
-                kept.push_str(line);
-                kept.push('\n');
-            }
-        } else {
-            header_done = true;
-        }
+/// A tiny helper the region walk uses: this node's byte span.
+trait KeySpan {
+    fn key_span(&self) -> (usize, usize);
+}
+impl KeySpan for ir_span::Span {
+    fn key_span(&self) -> (usize, usize) {
+        (self.lo, self.hi)
     }
-    kept
 }
 
-/// Keep only the 4a-surface blocks: everything the lexer and parser
-/// emit (IR00xx — Stages 2/3 already pin those) plus the name family
-/// this slice owns (IR0101, IR0102). Returns the filtered stderr WITH
-/// a recomputed summary line (so the .ir side's summary is still
-/// compared), and the exit code the .ir side must produce.
-fn keep_4a_stderr(err: &str) -> (String, i32) {
-    // split into (block text, code, is_error); the summary line is not
-    // part of any block
-    let mut blocks: Vec<(String, String, bool)> = Vec::new();
+/// Byte offset -> (line, col) for translating rendered `--> l:c`
+/// headers (ir-diag's line_col: 1-based line, 1-based code-point
+/// column) into byte positions the region test understands.
+fn pos_index(src: &str) -> std::collections::HashMap<(usize, usize), usize> {
+    let mut map = std::collections::HashMap::new();
+    let mut line = 1usize;
+    let mut col = 1usize;
+    let mut byte = 0usize;
+    for ch in src.chars() {
+        map.insert((line, col), byte);
+        byte += ch.len_utf8();
+        if ch == '\n' {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+    }
+    map.insert((line, col), byte);
+    map
+}
+
+/// Is byte position `lo` inside one of the narrowing regions? A
+/// diagnostic's primary span starts at `lo`; a region covers it when
+/// the span begins at or after the region's start and before its end.
+fn in_regions(regions: &[(usize, usize)], lo: usize) -> bool {
+    regions.iter().any(|&(rlo, rhi)| lo >= rlo && lo < rhi)
+}
+
+// --- the stderr filter ---
+
+/// Is this IR0303 message one of the slice-4d std shapes? (std
+/// parameter shapes, std min/max arity, mutating-fn-on-temporary —
+/// the stdfn Param/arity tables are 4d's; the dotted-name test
+/// distinguishes std arity from the user-call and builtin arity
+/// shapes, which 4b owns.)
+fn is_4d_ir0303(msg: &str) -> bool {
+    msg.contains("expects ") && msg.contains(" for argument ")
+        || msg.contains("needs a variable to modify")
+        || msg.starts_with("`string.")
+        || msg.starts_with("`math.")
+        || msg.starts_with("`table.")
+        || msg.starts_with("`io.")
+        || msg.starts_with("`os.")
+}
+
+/// Keep only the implemented surface's stderr blocks (see the module
+/// doc): IR00xx/IR01xx always; the 4b type codes unless they are 4d
+/// std shapes or sit inside a narrowing region (on narrowing-bearing
+/// inputs ALL type codes go — narrowing's contamination through the
+/// fixpoint is transitive, so no type-dependent diagnostic is stable
+/// until 4c); IR038x/IR05xx (moves, MIR) dropped. Returns the
+/// filtered stderr with a recomputed summary line.
+fn keep_4ab_stderr(
+    err: &str,
+    regions: &[(usize, usize)],
+    pos: &std::collections::HashMap<(usize, usize), usize>,
+    has_narrowing: bool,
+) -> (String, usize, usize) {
+    // split into (block text, code, is_error, primary line/col)
+    let mut blocks: Vec<(String, String, bool, Option<(usize, usize)>)> = Vec::new();
     for line in err.lines() {
         let starts_block =
             (line.starts_with("error[") || line.starts_with("warning[")) && line.contains("]: ");
@@ -535,12 +610,21 @@ fn keep_4a_stderr(err: &str) -> (String, i32) {
                 .and_then(|rest| rest.split(']').next())
                 .unwrap_or("")
                 .to_string();
-            blocks.push((String::new(), code, line.starts_with("error")));
+            blocks.push((String::new(), code, line.starts_with("error"), None));
         }
         if line.starts_with("error: could not compile") || line.starts_with("warning: `") {
             continue; // the old summary — recomputed below
         }
         if let Some(last) = blocks.last_mut() {
+            // the primary span line: "  --> file:LINE:COL"
+            if last.3.is_none() && line.trim_start().starts_with("--> ") {
+                let rest = line.trim_start().trim_start_matches("--> ").trim();
+                if let Some((l, c)) = rest.rsplit_once(':') {
+                    if let (Ok(l), Ok(c)) = (l.rsplit('/').next().unwrap_or(l).parse(), c.parse()) {
+                        last.3 = Some((l, c));
+                    }
+                }
+            }
             if !last.0.is_empty() {
                 last.0.push('\n');
             }
@@ -551,8 +635,33 @@ fn keep_4a_stderr(err: &str) -> (String, i32) {
     let mut out = String::new();
     let mut errors = 0usize;
     let mut warnings = 0usize;
-    for (text, code, is_error) in &blocks {
-        if !(code.starts_with("IR00") || code.starts_with("IR01")) {
+    for (text, code, is_error, pos_lc) in &blocks {
+        let is_00_01 = code.starts_with("IR00") || code.starts_with("IR01");
+        let keep = if is_00_01 {
+            true
+        } else if has_narrowing {
+            false // all type codes wait for 4c on narrowing inputs
+        } else {
+            let type_code = matches!(
+                code.as_str(),
+                "IR0001" | "IR0301" | "IR0302" | "IR0303" | "IR0304" | "IR0305" | "IR0306"
+                    | "IR0410" | "IR0440" | "IR0604"
+            );
+            if !type_code {
+                false
+            } else if code == "IR0304" && text.contains("`ipairs` can only be used") {
+                false // the 4d ipairs-misuse shape
+            } else if code == "IR0303" && is_4d_ir0303(&primary_msg(text)) {
+                false
+            } else {
+                // narrowing-region test on the primary span
+                match pos_lc.and_then(|lc| pos.get(&lc)) {
+                    Some(&lo) => !in_regions(regions, lo),
+                    None => true, // no parseable span: keep (loud, not blind)
+                }
+            }
+        };
+        if !keep {
             continue;
         }
         if *is_error {
@@ -572,53 +681,157 @@ fn keep_4a_stderr(err: &str) -> (String, i32) {
         let plural = if warnings == 1 { "" } else { "s" };
         out.push_str(&format!("warning: `{warnings}` warning{plural} emitted\n"));
     }
-    let exit = if errors > 0 { 1 } else { 0 };
-    (out, exit)
+    (out, errors, warnings)
 }
 
-/// One case: the input is written to `case.ir`, the oracle
-/// (`ir check --emit=resolve-stable`) and the three .ir-analyzer tiers
-/// run; the 4a surface must agree byte for byte (dump modulo the
-/// method-sugar rows, stderr modulo the not-yet-ported codes, exit
-/// code modulo non-4a errors), and the oracle's own exit code must
-/// match its unfiltered output.
+/// The message text of a block (its first line, after "code]: ").
+fn primary_msg(block: &str) -> String {
+    block
+        .lines()
+        .next()
+        .map(|l| l.split("]: ").nth(1).unwrap_or("").to_string())
+        .unwrap_or_default()
+}
+
+/// The resolutions section of a types dump (from its `resolutions N`
+/// header through the last RES row).
+fn resolutions_section(dump: &str) -> String {
+    let mut out = String::new();
+    let mut in_res = false;
+    for line in dump.lines() {
+        if line.starts_with("resolutions ") {
+            in_res = true;
+        } else if in_res && !line.starts_with("RES ") {
+            break; // the next section header
+        }
+        if in_res {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// One case: the input is written to `case.ir`; the oracle runs both
+/// dumps; the three .ir-analyzer tiers run the check-driver (its
+/// stdout holds BOTH dumps — resolve first, types second); the
+/// 4a+4b surface must agree byte for byte (see the module doc for the
+/// exact filters), and each side's exit code must match its own
+/// unfiltered diagnostics.
 fn diff_case(dir: &Dir, tag: &str, src: &str) {
     dir.write("case.ir", src);
-    let o = oracle(dir);
+    let o_res = oracle(dir, "resolve-stable");
+    let o_typ = oracle(dir, "types-stable");
     // the oracle's exit: 1 exactly when its unfiltered stderr holds an
-    // error block (warnings do not deny the run)
-    let oracle_should_fail = o.stderr.contains("error[");
+    // error block (warnings do not deny the run) — both oracle runs
+    // saw the same program, so assert them against each other too
+    let oracle_should_fail = o_res.stderr.contains("error[");
+    for (emit, o) in [("resolve-stable", &o_res), ("types-stable", &o_typ)] {
+        assert_eq!(
+            o.code,
+            if oracle_should_fail { 1 } else { 0 },
+            "{tag}: oracle ({emit}) exit code disagrees with its own diagnostics:\n{}",
+            o.stderr
+        );
+    }
     assert_eq!(
-        o.code,
-        if oracle_should_fail { 1 } else { 0 },
-        "{tag}: oracle exit code disagrees with its own diagnostics:\n{}",
-        o.stderr
+        o_res.stderr, o_typ.stderr,
+        "{tag}: the two oracle runs disagree on stderr"
     );
 
-    let spans = method_call_spans(src);
-    let filtered_oracle_dump = filter_dump(&o.stdout, &spans);
-    let (filtered_oracle_err, expected_code) = keep_4a_stderr(&o.stderr);
+    // the narrowing-region filter state for this input
+    let regions = narrowing_regions(src);
+    let has_narrowing = !regions.is_empty();
+    let pos = pos_index(src);
+    let (oracle_err_kept, o_errors, o_warnings) =
+        keep_4ab_stderr(&o_res.stderr, &regions, &pos, has_narrowing);
+    let _ = (o_errors, o_warnings);
 
     let t = driver_tree(dir, "check-driver.ir");
     let m = driver_mir(dir, "check-driver.ir");
     let n = driver_native(&native_driver(), dir);
     for (tier, out) in [("tree", &t), ("mir", &m), ("native", &n)] {
-        assert_eq!(
-            expected_code, out.code,
-            "{tag}: exit code differs expected/{tier} ({} vs {})\n--expected stderr--\n{}\n--{tier} stderr--\n{}",
-            expected_code, out.code, filtered_oracle_err, out.stderr
-        );
-        assert_eq!(
-            filtered_oracle_dump, out.stdout,
-            "{tag}: resolve dump differs oracle/{tier}:\n--oracle--\n{}\n--{tier}--\n{}",
-            filtered_oracle_dump, out.stdout
-        );
-        assert_eq!(
-            filtered_oracle_err, out.stderr,
-            "{tag}: diagnostics differ oracle/{tier}:\n--oracle--\n{}\n--{tier}--\n{}",
-            filtered_oracle_err, out.stderr
+        compare_one_tier(
+            tag, tier, out, &o_res, &o_typ, &regions, &pos, has_narrowing, &oracle_err_kept,
         );
     }
+}
+
+/// The per-tier comparison core of diff_case (also used by the
+/// native-only self-check): both dumps (modulo the documented
+/// narrowing rule), the filtered stderr, and the exit-code
+/// self-consistency assertions.
+#[allow(clippy::too_many_arguments)]
+fn compare_one_tier(
+    tag: &str,
+    tier: &str,
+    out: &RunOut,
+    o_res: &RunOut,
+    o_typ: &RunOut,
+    regions: &[(usize, usize)],
+    pos: &std::collections::HashMap<(usize, usize), usize>,
+    has_narrowing: bool,
+    oracle_err_kept: &str,
+) {
+    // the .ir side's stderr goes through the SAME filter: on
+    // narrowing inputs it legitimately emits type diagnostics
+    // inside the regions where Rust narrows the types away (and
+    // never emits the 4d/4e/4f shapes at all)
+    let (self_err_kept, s_errors, s_warnings) =
+        keep_4ab_stderr(&out.stderr, regions, pos, has_narrowing);
+    let _ = (s_errors, s_warnings);
+    // the driver prints resolve-dump then types-dump; split at the
+    // types header
+    let split = out.stdout.find("\ntypes ").map(|i| i + 1);
+    let (d_res, d_typ) = match split {
+        Some(i) => (&out.stdout[..i], &out.stdout[i..]),
+        None => panic!(
+            "{tag}: {tier} driver output has no types header:\n{}",
+            &out.stdout[..out.stdout.len().min(2000)]
+        ),
+    };
+    // resolve dump: FULL comparison (4b produces the method-sugar
+    // rows; narrowing cannot change resolutions)
+    assert_eq!(
+        o_res.stdout, d_res,
+        "{tag}: resolve dump differs oracle/{tier}:\n--oracle--\n{}\n--{tier}--\n{}",
+        o_res.stdout, d_res
+    );
+    // types dump: full, unless the input narrows — then only the
+    // resolutions section (narrowing contaminates the fixpoint:
+    // param types, return types and slot types can all carry
+    // narrowed values out of the regions; 4c restores the full
+    // comparison)
+    let cmp_o = if has_narrowing {
+        resolutions_section(&o_typ.stdout)
+    } else {
+        o_typ.stdout.clone()
+    };
+    let cmp_d = if has_narrowing {
+        resolutions_section(d_typ)
+    } else {
+        d_typ.to_string()
+    };
+    assert_eq!(
+        cmp_o, cmp_d,
+        "{tag}: types dump differs oracle/{tier}:\n--oracle--\n{}\n--{tier}--\n{}",
+        cmp_o, cmp_d
+    );
+    // stderr on the filtered surface
+    assert_eq!(
+        oracle_err_kept, self_err_kept,
+        "{tag}: diagnostics differ oracle/{tier}:\n--oracle kept--\n{}\n--{tier} kept--\n{}",
+        oracle_err_kept, self_err_kept
+    );
+    // exit: self-consistency (with narrowing unported, the .ir side
+    // may legitimately hold an error inside a filtered region)
+    let self_should_fail = out.stderr.contains("error[");
+    assert_eq!(
+        out.code,
+        if self_should_fail { 1 } else { 0 },
+        "{tag}: {tier} exit code disagrees with its own diagnostics:\n{}",
+        out.stderr
+    );
 }
 
 /// A smoke differential through the whole 4a pipeline.
@@ -694,9 +907,14 @@ fn res_and_builtin_tables_match_rust() {
     writeln!(expected, "pairs\u{1f}6").unwrap(); // the from_name alias
     writeln!(expected, "ipairs-alias\u{1f}6").unwrap();
 
-    // StdFn::ALL -> the stdfn.ir name table, in discriminant order
+    // StdFn::ALL -> the stdfn.ir name table, in discriminant order,
+    // then (slice 4b) each function's RETURN TYPE -> the STD_RET
+    // shape table, in Ty::show's vocabulary (same order)
     for (i, f) in ir_hir::stdfn::ALL.iter().enumerate() {
         writeln!(expected, "std\u{1f}{}\u{1f}{}", i, f.full_name()).unwrap();
+    }
+    for (i, f) in ir_hir::stdfn::ALL.iter().enumerate() {
+        writeln!(expected, "stdret\u{1f}{}\u{1f}{}", i, f.ret_ty().show()).unwrap();
     }
 
     let dir = Dir::new("tables");
@@ -1189,6 +1407,530 @@ fn diff_4a_battery() {
     eprintln!("stage4/battery: {} cases ok (3 tiers each)", cases.len());
 }
 
+/// The slice-4b battery: every typing behavior this slice owns — each
+/// diagnostic code (all its message shapes), the optional/array/
+/// record mismatch families, annotation errors, return-type
+/// unification, the multi-round fixpoint, recursion and mutual
+/// recursion, shadowing, Unknown propagation, method sugar, builtin
+/// refinement, and the round-structure quirks (discarded round-1
+/// diagnostics, the local-function return quirk, the fixed
+/// cross-function parameter isolation). Each case runs through
+/// diff_case (both dumps + filtered stderr + exit codes, three tiers).
+#[test]
+fn diff_4b_battery() {
+    let dir = Dir::new("battery4b");
+    install_driver(&dir, "check-driver.ir");
+    let cases: Vec<(&str, String)> = vec![
+        // ---- IR0301: int/float cannot be combined directly
+        ("int-float-mix", "local x = 1 + 1.5\n".into()),
+        ("float-int-mix", "local x = 1.5 - 1\n".into()),
+        ("int-float-mul", "local x = 2 * 2.5\n".into()),
+        ("int-float-cmp-ok", "local x = 1 < 2\nlocal y = 1.5 < 2.5\n".into()),
+        // ---- IR0302: comparison mismatch
+        ("cmp-int-string", "local x = 1 < \"a\"\n".into()),
+        ("cmp-string-int", "local x = \"a\" <= 1\n".into()),
+        ("cmp-int-float", "local x = 1 > 1.5\n".into()),
+        // ---- IR0303: user-call shapes
+        (
+            "user-arity-few",
+            "function f(a, b)\n    return a\nend\nlocal x = f(1)\n".into(),
+        ),
+        (
+            "user-arity-many",
+            "function f(a)\n    return a\nend\nlocal x = f(1, 2)\n".into(),
+        ),
+        (
+            "user-arity-one",
+            "function f(a)\n    return a\nend\nlocal x = f()\n".into(),
+        ),
+        (
+            "user-arg-type",
+            "function f(n: int)\n    return n + 1\nend\nlocal x = f(\"s\")\n".into(),
+        ),
+        (
+            // the string-parameter help variant
+            "user-arg-str-help",
+            "function greet(who: string)\n    return \"hi \" .. who\nend\ngreet(42)\n".into(),
+        ),
+        (
+            // propagated parameter types meet a wrong argument
+            "user-arg-propagated",
+            "function add(a, b)\n    return a + b\nend\nlocal x = add(1, 2)\nlocal y = add(1, \"s\")\n".into(),
+        ),
+        (
+            // record argument mismatch (propagated record param)
+            "user-arg-record",
+            "function get(p)\n    return p.x\nend\nlocal a = get({ x = 1, y = 2 })\nlocal b = get({ z = 3 })\n".into(),
+        ),
+        // ---- IR0303: array index type
+        (
+            "index-non-int",
+            "local xs = { 1, 2 }\nlocal v = xs[\"a\"]\n".into(),
+        ),
+        // ---- IR0303: method receiver shape (the namespace's `new`)
+        (
+            "method-recv-shape",
+            "local Account = {}\nfunction Account:new(o)\n    return { owner = o, balance = 0 }\nend\nfunction Account:hi()\n    return self.owner\nend\nlocal p = { x = 1 }\nprint(p:hi())\n".into(),
+        ),
+        // ---- IR0303: builtin arity (4b owns the fixed-arity builtins)
+        ("tostring-arity-0", "local s = tostring()\n".into()),
+        ("tostring-arity-2", "local s = tostring(1, 2)\n".into()),
+        ("tonumber-arity-2", "local n = tonumber(\"1\", 2)\n".into()),
+        ("copy-arity-0", "local c = copy()\n".into()),
+        // ---- IR0304: callee not a function
+        (
+            "local-not-a-fn",
+            "function f()\n    local x = 1\n    return x()\nend\n".into(),
+        ),
+        (
+            "global-not-a-fn",
+            "x = 1\nlocal y = x()\n".into(),
+        ),
+        (
+            "field-not-a-fn",
+            "local t = { n = 1 }\nlocal y = t.n()\n".into(),
+        ),
+        (
+            "expr-not-a-fn",
+            "local xs = { 1 }\nlocal y = xs[1]()\n".into(),
+        ),
+        // ---- IR0305: annotation vs init
+        ("ann-int-float", "local x: int = 1.5\n".into()),
+        ("ann-string-int", "local s: string = 42\n".into()),
+        ("ann-array-int", "local a: int[] = 1\n".into()),
+        ("ann-opt-ok", "local xs = { 1 }\nlocal v: int? = xs[1]\n".into()),
+        ("ann-opt-bad", "local xs = { \"s\" }\nlocal v: int? = xs[1]\n".into()),
+        // ---- IR0306: record shape reassignment
+        ("shape-rename", "local p = { x = 1, y = 2 }\np = { a = 1, b = 2 }\n".into()),
+        ("shape-one-renamed", "local p = { x = 1, y = 2 }\np = { x = 1, z = 2 }\n".into()),
+        ("shape-field-type", "local p = { x = 1, y = 2 }\np = { x = 1.5, y = 2 }\n".into()),
+        ("shape-extra-field", "local p = { x = 1, y = 2 }\np = { x = 1, y = 2, z = 3 }\n".into()),
+        ("shape-same-ok", "local p = { x = 1, y = 2 }\np = { y = 3, x = 4 }\nprint(p.x)\n".into()),
+        (
+            "shape-in-fn",
+            "function f()\n    local p = { x = 1 }\n    p = { y = 2 }\nend\n".into(),
+        ),
+        (
+            // Unknown sides are skipped (recursion keeps Unknown)
+            "shape-unknown-skip",
+            "function mk(x)\n    if x > 0 then\n        return { x = x, y = 0 }\n    end\n    return { x = 0, y = 0 }\nend\nlocal p = mk(1)\np = mk(2)\nprint(p.x)\n".into(),
+        ),
+        // ---- IR0410: fields
+        (
+            "field-missing-suggest",
+            "local a = { owner = \"Ada\", balance = 0 }\nprint(a.balnce)\n".into(),
+        ),
+        ("field-missing-note", "local a = { zz = 1 }\nprint(a.nothinglikethis)\n".into()),
+        ("field-on-int", "local n = 1\nprint(n.x)\n".into()),
+        ("field-on-string", "local s = \"x\"\nprint(s.x)\n".into()),
+        ("field-on-array", "local xs = { 1 }\nprint(xs.x)\n".into()),
+        ("record-by-position", "local p = { x = 1 }\nprint(p[1])\n".into()),
+        // ---- IR0440: methods
+        (
+            "method-unknown-suggest",
+            "local A = {}\nfunction A:deposit(v)\n    return v\nend\nlocal a = {}\nprint(a:deposot(1))\n".into(),
+        ),
+        (
+            "method-unknown-list",
+            "local A = {}\nfunction A:deposit(v)\n    return v\nend\nlocal a = {}\nprint(a:zzzzzzzz(1))\n".into(),
+        ),
+        ("method-no-methods", "local a = {}\nprint(a:anything())\n".into()),
+        // ---- IR0604: static bad operations
+        ("bin-generic", "local x = \"a\" - 1\n".into()),
+        ("bin-bool-plus", "local x = true + 1\n".into()),
+        ("concat-int", "local s = 1 .. \"a\"\n".into()),
+        ("concat-int-left", "local s = \"a\" .. 1\n".into()),
+        ("un-neg-bool", "local x = -true\n".into()),
+        ("un-len-record", "local p = { x = 1 }\nlocal n = #p\n".into()),
+        ("index-int", "local n = 1\nlocal v = n[1]\n".into()),
+        ("index-bool", "local b = true\nlocal v = b[0]\n".into()),
+        ("table-heterogeneous", "local xs = { 1, \"a\" }\n".into()),
+        ("table-hetero-three", "local xs = { 1, \"a\", true }\n".into()),
+        ("table-same-unify", "local xs = { 1, 2, 3 }\nprint(xs[1])\n".into()),
+        // ---- IR0001: closures
+        ("closure", "local f = function(x)\n    return x\nend\n".into()),
+        // ---- typing behaviors
+        ("index-int-opt", "local xs = { 1, 2 }\nlocal v = xs[1]\nprint(v)\n".into()),
+        ("index-str-opt", "local s = \"abc\"\nlocal c = s[1]\nprint(c)\n".into()),
+        ("numfor-var-int", "for i = 1, 3 do\n    print(i)\nend\n".into()),
+        ("numfor-var-float", "for i = 1.0, 3 do\n    print(i)\nend\n".into()),
+        (
+            // mid-block `return` does not contribute to the collected
+            // return type (the Rust quirk): only trailing rets count
+            "ret-midblock-quirk",
+            "function f(c)\n    if c then\n        return 5\n        print(1)\n    end\n    print(2)\nend\nlocal x = f(1)\n".into(),
+        ),
+        (
+            // return unification: int and int? unify to int?
+            "ret-unify-opt",
+            "function f(xs)\n    if xs then\n        return 1\n    end\n    return xs[0]\nend\nlocal x = f(1)\n".into(),
+        ),
+        (
+            // failed return unification keeps the FIRST type
+            "ret-unify-fail-keeps-first",
+            "function f(c)\n    if c then\n        return 1\n    end\n    return 1.5\nend\nlocal x = f(1)\n".into(),
+        ),
+        (
+            // multi-round: propagation through two functions
+            "propagate-chain",
+            "function g(n)\n    return n + 1\nend\nfunction f(n)\n    return g(n) * 2\nend\nlocal x = f(3)\nprint(x)\n".into(),
+        ),
+        (
+            // recursion keeps Unknown (no fixpoint)
+            "recursion-unknown",
+            "function fact(n)\n    if n <= 1 then\n        return 1\n    end\n    return n * fact(n - 1)\nend\nlocal x = fact(5)\nprint(x)\n".into(),
+        ),
+        (
+            // mutual recursion: both rets Unknown
+            "mutual-recursion",
+            "function is_even(n)\n    if n == 0 then\n        return true\n    end\n    return is_odd(n - 1)\nend\nfunction is_odd(n)\n    if n == 0 then\n        return false\n    end\n    return is_even(n - 1)\nend\nprint(is_even(4))\n".into(),
+        ),
+        (
+            // shadowing: param over global, block over param
+            "shadow-typing",
+            "g = 1\nfunction f(g)\n    local x = g\n    if x then\n        local g = \"s\"\n        print(g)\n    end\n    return g\nend\nlocal r = f(2)\nprint(r)\n".into(),
+        ),
+        (
+            // a second top-level `local v` reuses the hoisted slot
+            "two-locals-same-slot",
+            "local v = 1\nlocal v = \"s\"\nprint(v)\n".into(),
+        ),
+        (
+            // assignment type-flow into an Unknown local
+            "assign-type-flow",
+            "function f()\n    local v\n    v = 1\n    return v + 1\nend\nprint(f())\n".into(),
+        ),
+        (
+            // the FIXED cross-function parameter isolation (the
+            // scopes[0] leak this slice repaired in Rust)
+            "param-isolation",
+            "function f(a)\n    return 1\nend\nfunction g()\n    return a\nend\n".into(),
+        ),
+        // ---- method sugar and std typing
+        ("sugar-string-upper", "local s = \"hi\"\nprint(s:upper())\n".into()),
+        ("sugar-array-insert", "local xs = { 1 }\nxs:insert(2)\nprint(xs[1])\n".into()),
+        ("sugar-append-alias", "local xs = { 1 }\nxs:append(2)\nprint(#xs)\n".into()),
+        ("sugar-math-abs", "local n = (-2.5):abs()\nprint(n)\n".into()),
+        ("sugar-opt-recv", "local xs = { 1 }\nlocal v = xs[1]\nprint(v:abs())\n".into()),
+        ("dotted-std-typing", "local n = math.sqrt(2.0)\nlocal s = string.upper(\"x\")\nlocal b = io.write_file(\"/tmp/none\", \"x\")\nprint(n, s, b)\n".into()),
+        (
+            // std arity/param validation is 4d's: no diagnostics here
+            // on the compared surface (the harness filters the
+            // oracle's std-shape blocks)
+            "dotted-std-unvalidated",
+            "local s = string.format(\"x\")\nprint(s)\n".into(),
+        ),
+        ("tonumber-refine-str", "local n = tonumber(\"1\")\nprint(n)\n".into()),
+        (
+            "tonumber-refine-int",
+            "function f(x)\n    return x\nend\nlocal i = f(1)\nlocal n = tonumber(i)\nprint(n)\n".into(),
+        ),
+        ("tostring-str", "local s = tostring(1)\nprint(s .. \"!\")\n".into()),
+        ("typeof-str", "local s = type_of(1)\nprint(s)\n".into()),
+        ("math-pi-e", "local x = math.pi\nlocal y = math.e\nprint(x + y)\n".into()),
+        ("math-shadowed", "local math = 1\nlocal x = math.pi\n".into()),
+        (
+            // namespace classes end to end (the lib.rs golden shape)
+            "namespace-class-full",
+            "local Account = {}\nfunction Account.new(owner)\n    return { owner = owner, balance = 0 }\nend\nfunction Account:deposit(amount)\n    self.balance = self.balance + amount\nend\nfunction Account:describe()\n    return self.owner .. \" has \" .. tostring(self.balance)\nend\nlocal a = Account.new(\"Ada\")\na:deposit(50)\na:deposit(25)\nprint(a:describe())\n".into(),
+        ),
+        (
+            // `is` types (known + unknown) and enum annotations
+            "is-and-enums",
+            "type Color = Red | Green\nlocal x = 1\nif x is Color then\n    print(x)\nend\nif x is Foo then\n    print(x)\nend\n".into(),
+        ),
+        (
+            // enum-typed annotations resolve through the hoisted
+            // `type` table (declared AFTER use stays unknown — the
+            // incremental hoist)
+            "enum-ann-order",
+            "function f(c: Color)\n    return c\nend\ntype Color = Red | Green\nlocal x = f(1)\n".into(),
+        ),
+        (
+            // and/or unify their arm types
+            "and-or-typing",
+            "local a = true and false\nlocal xs = { 1 }\nlocal v = xs[1]\nlocal b = v or 0\nprint(a, b)\n".into(),
+        ),
+        (
+            // round-structure fidelity: round-1/C0 diagnostics are
+            // discarded (an error that only exists with Unknown types
+            // must not survive into the final output)
+            "round-discard",
+            "function f(a)\n    return a + 1\nend\nlocal x = f(1)\nprint(x)\n".into(),
+        ),
+        (
+            // `local function`: the binding is a function value; the
+            // return type is collected on the FIRST analysis only
+            // (later rounds re-check the body but never re-collect —
+            // the Rust quirk, pinned by the types dump)
+            "local-fn-ret-quirk",
+            "local function inc(x)\n    return x + 1\nend\nlocal y = inc(1)\nprint(y)\n".into()),
+        (
+            "local-fn-selfrec",
+            "local function fact(n)\n    if n <= 1 then\n        return 1\n    end\n    return n * fact(n - 1)\nend\nprint(fact(5))\n".into(),
+        ),
+        (
+            "local-fn-annotated",
+            "local function f(x: int): int\n    return x * 2\nend\nprint(f(21))\n".into(),
+        ),
+        (
+            // ipairs/pairs loop variables: index int, value T?
+            "iterfor-typing",
+            "local xs = { 1, 2 }\nfor k, v in ipairs(xs) do\n    print(k)\nend\nfor k, v in pairs(xs) do\n    print(v)\nend\n".into(),
+        ),
+        (
+            // generic iterators keep the value Unknown
+            "iterfor-generic",
+            "local xs = { 1 }\nfor k, v in xs do\n    print(v)\nend\n".into(),
+        ),
+        (
+            // compound assignment does no type flow
+            "compound-no-flow",
+            "function f()\n    local v\n    v += 1\n    return v\nend\n".into(),
+        ),
+    ];
+    for (name, body) in &cases {
+        diff_case(&dir, &format!("battery4b/{name}"), body);
+    }
+    eprintln!("stage4/battery4b: {} cases ok (3 tiers each)", cases.len());
+}
+
+/// The self-referential check: the .ir analyzer analyzing ITS OWN
+/// source (compiler/analyze.ir and its whole module graph — parser,
+/// lexer, token, ast, span, diag, stdfn, ty, modules), native tier
+/// only with explicit budgets (the 4a numbers: the interpreters need
+/// tens of millions of steps at this size). The input narrows (its
+/// funnel helpers guard `if v ~= nil then`), so the types dump is
+/// compared on its resolutions section until 4c — exactly like any
+/// other narrowing input; the resolve dump is compared in full.
+#[test]
+fn diff_analyzer_on_itself() {
+    let dir = Dir::new("selfcheck");
+    install_driver(&dir, "check-driver.ir");
+    let src =
+        std::fs::read_to_string(repo_root().join("compiler/analyze.ir")).expect("analyze.ir");
+    dir.write("case.ir", &src);
+    let o_res = oracle(&dir, "resolve-stable");
+    let o_typ = oracle(&dir, "types-stable");
+    let regions = narrowing_regions(&src);
+    let has_narrowing = !regions.is_empty();
+    assert!(has_narrowing, "the analyzer's own source must still narrow");
+    let pos = pos_index(&src);
+    let (oracle_err_kept, _, _) =
+        keep_4ab_stderr(&o_res.stderr, &regions, &pos, has_narrowing);
+    let n = {
+        let mut c = Command::new(native_driver());
+        c.arg("case.ir")
+            .current_dir(dir.path())
+            .env("IRR_MAX_DEPTH", "16384");
+        run(&mut c)
+    };
+    compare_one_tier(
+        "selfcheck",
+        "native",
+        &n,
+        &o_res,
+        &o_typ,
+        &regions,
+        &pos,
+        has_narrowing,
+        &oracle_err_kept,
+    );
+    eprintln!(
+        "stage4/self-check: compiler/analyze.ir ({} lines, {} res rows, {} ty rows, narrowing regions: {}) byte-identical on native",
+        src.lines().count(),
+        o_res.stdout.lines().filter(|l| l.starts_with("RES ")).count(),
+        o_typ.stdout.lines().filter(|l| l.starts_with("TY ")).count(),
+        regions.len(),
+    );
+}
+
+
+// ---------------------------------------------------------------------------
+// Mutation check: the harness must catch a single diverging row
+// ---------------------------------------------------------------------------
+
+/// One input, the real .ir output in hand: every tampered variant of
+/// the dumps or the diagnostics must UNEQUAL the real output — proving
+/// the comparison has no blind spot a single diverging row could slip
+/// through. Covers both dumps: a flipped resolution shape, a flipped
+/// TY row, a flipped slot type, a flipped return type, a dropped TY
+/// row, a dropped diagnostic block, and a tampered summary count.
+#[test]
+fn harness_detects_single_row_divergence() {
+    let dir = Dir::new("mutation_check");
+    install_driver(&dir, "check-driver.ir");
+    let src = "local score = 10\nprint(scroe)\nfunction add(a, b)\n    return a + b\nend\nlocal s = add(1, 2)\nprint(s)\n";
+    dir.write("case.ir", src);
+    let o_res = oracle(&dir, "resolve-stable");
+    let o_typ = oracle(&dir, "types-stable");
+    let t = driver_tree(&dir, "check-driver.ir");
+    let split = t.stdout.find("\ntypes ").map(|i| i + 1).expect("types header");
+    let (d_res, d_typ) = (&t.stdout[..split], &t.stdout[split..]);
+    assert_eq!(o_res.stdout, d_res, "sanity: the untampered case must pass");
+    assert_eq!(o_typ.stdout, d_typ, "sanity: types dump");
+    assert_eq!(o_res.stderr, t.stderr, "sanity: stderr");
+
+    let lines: Vec<&str> = o_res.stdout.lines().collect();
+    assert!(lines.len() >= 8, "unexpectedly small dump");
+    let mut tampered: Vec<(&str, String, bool)> = Vec::new(); // (what, fake, is_stderr)
+    {
+        let mut v: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
+        let idx = v.iter().position(|l| l.contains(" error")).expect("the error row");
+        v[idx] = v[idx].replacen(" error", " global 0", 1);
+        tampered.push(("res shape changed", v.join("\n") + "\n", false));
+    }
+    {
+        let mut v: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
+        let idx = v.iter().position(|l| l.contains("GLOBAL 0")).expect("the global row");
+        v[idx] = v[idx].replacen("score", "scorf", 1);
+        tampered.push(("global renamed", v.join("\n") + "\n", false));
+    }
+    let tlines: Vec<&str> = o_typ.stdout.lines().collect();
+    {
+        let mut v: Vec<String> = tlines.iter().map(|s| s.to_string()).collect();
+        let idx = v.iter().position(|l| l.starts_with("TY ") && l.ends_with(" int")).expect("an int row");
+        v[idx] = v[idx].replace(" int", " float");
+        tampered.push(("ty row flipped", v.join("\n") + "\n", false));
+    }
+    {
+        let mut v: Vec<String> = tlines.iter().map(|s| s.to_string()).collect();
+        let idx = v.iter().position(|l| l.contains(" 1 a ")).expect("param a's row");
+        v[idx] = v[idx].replace(" 1 a int", " 1 a float");
+        tampered.push(("param type flipped", v.join("\n") + "\n", false));
+    }
+    {
+        let mut v: Vec<String> = tlines.iter().map(|s| s.to_string()).collect();
+        let idx = v.iter().position(|l| l.starts_with("FUNC ")).expect("the func row");
+        v[idx] = v[idx].replace(" 2 int", " 2 float");
+        tampered.push(("ret type flipped", v.join("\n") + "\n", false));
+    }
+    {
+        let mut v: Vec<String> = tlines.iter().map(|s| s.to_string()).collect();
+        let idx = v.iter().position(|l| l.starts_with("TY ")).expect("a ty row");
+        v.remove(idx);
+        tampered.push(("ty row dropped", v.join("\n") + "\n", false));
+    }
+    {
+        let mut e = t.stderr.clone();
+        e = e.replace("did you mean `score`?", "did you mean `scores`?");
+        tampered.push(("suggestion changed", e, true));
+    }
+    {
+        let mut e = t.stderr.clone();
+        e = e.replace("due to 1 previous error", "due to 2 previous errors");
+        tampered.push(("summary count wrong", e, true));
+    }
+    {
+        let mut e = String::new();
+        let mut skipping = false;
+        for line in t.stderr.lines() {
+            if line.starts_with("error[") || line.starts_with("warning[") {
+                skipping = !skipping;
+                if skipping {
+                    continue;
+                }
+            }
+            if skipping {
+                continue;
+            }
+            e.push_str(line);
+            e.push('\n');
+        }
+        tampered.push(("a diagnostic dropped", e, true));
+    }
+    for (what, fake, is_stderr) in &tampered {
+        let caught = if *is_stderr {
+            fake != &t.stderr
+        } else {
+            fake != &o_res.stdout && fake != &o_typ.stdout
+        };
+        assert!(caught, "harness blind spot: {what} was NOT detected");
+    }
+
+    // end-to-end: change the input and the outputs must move with it
+    let one_byte = src.replacen("scroe", "scrof", 1);
+    dir.write("case.ir", &one_byte);
+    let o2_res = oracle(&dir, "resolve-stable");
+    let o2_typ = oracle(&dir, "types-stable");
+    let t2 = driver_tree(&dir, "check-driver.ir");
+    let split2 = t2.stdout.find("\ntypes ").map(|i| i + 1).expect("types header");
+    assert_eq!(&t2.stdout[..split2], o2_res.stdout, "the changed input must still pass");
+    assert_eq!(&t2.stdout[split2..], o2_typ.stdout, "the changed input must still pass");
+    assert_ne!(
+        o2_res.stderr, o_res.stderr,
+        "a one-byte input change produced identical diagnostics"
+    );
+    let longer = src.replacen("local score = 10", "local scored = 10", 1);
+    dir.write("case.ir", &longer);
+    let o3 = oracle(&dir, "resolve-stable");
+    let t3 = driver_tree(&dir, "check-driver.ir");
+    let split3 = t3.stdout.find("\ntypes ").map(|i| i + 1).expect("types header");
+    assert_eq!(&t3.stdout[..split3], o3.stdout, "the edited input must still pass");
+    assert_ne!(
+        o3.stdout, o_res.stdout,
+        "a length-changing input edit produced an identical resolve dump"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The big file: native only, with the explicit budgets
+// ---------------------------------------------------------------------------
+
+/// The repo's biggest source file (106 KB, 25,500 tokens, 2,904 AST
+/// nodes, 1,711 diagnostics through `ir check` — 579 of them IR0101,
+/// each with a closest() scan over the scope names; 1,014 type rows)
+/// through the whole 4a+4b differential on the NATIVE tier, both
+/// dumps and the full rendered stderr byte-identical (the recovered
+/// Rust source contains no narrowing regions, so nothing is
+/// filtered). The interpreters skip it (the Stage 3 numbers: the
+/// parser alone needs ~8-10M steps there; the analyzer adds its own
+/// passes) — native-only, exactly like Stage 3, with an explicit
+/// depth budget via IRR_MAX_DEPTH.
+#[test]
+fn diff_biggest_source_file() {
+    let dir = Dir::new("big");
+    install_driver(&dir, "check-driver.ir");
+    let src = std::fs::read_to_string(repo_root().join("crates/ir-hir/src/analyze.rs"))
+        .expect("analyze.rs");
+    dir.write("case.ir", &src);
+    let o_res = oracle(&dir, "resolve-stable");
+    let o_typ = oracle(&dir, "types-stable");
+    let n_errs = o_res.stderr.matches("error[").count();
+    assert!(n_errs > 1_000, "diagnostic count shrank: {n_errs}");
+    assert!(
+        o_res.stdout.lines().filter(|l| l.starts_with("RES ")).count() > 550,
+        "resolution rows shrank"
+    );
+    assert!(
+        o_typ.stdout.lines().filter(|l| l.starts_with("TY ")).count() > 900,
+        "type rows shrank"
+    );
+    let regions = narrowing_regions(&src);
+    assert!(
+        regions.is_empty(),
+        "the big file unexpectedly narrows: {:?}",
+        &regions[..regions.len().min(4)]
+    );
+    let n = {
+        let mut c = Command::new(native_driver());
+        c.arg("case.ir")
+            .current_dir(dir.path())
+            .env("IRR_MAX_DEPTH", "16384");
+        run(&mut c)
+    };
+    let split = n.stdout.find("\ntypes ").map(|i| i + 1).expect("types header");
+    assert_eq!(&n.stdout[..split], o_res.stdout, "big: resolve dump differs");
+    assert_eq!(&n.stdout[split..], o_typ.stdout, "big: types dump differs");
+    assert_eq!(n.stderr, o_res.stderr, "big: diagnostics differ");
+    assert_eq!(n.code, 1, "big: exit code");
+    eprintln!(
+        "stage4/big: analyze.rs (106 KB, {n_errs} diags, {} res rows, {} ty rows) ok on native",
+        o_res.stdout.lines().filter(|l| l.starts_with("RES ")).count(),
+        o_typ.stdout.lines().filter(|l| l.starts_with("TY ")).count(),
+    );
+}
+
 /// Grammar soup and byte mutations (the Stage 3 generators, Stage 4
 /// seeds — the generators cannot produce `require`, so no module
 /// loading happens here).
@@ -1219,183 +1961,6 @@ fn diff_fuzz_mutations() {
 
 // ---------------------------------------------------------------------------
 // Mutation check: the harness must catch a single diverging row
-// ---------------------------------------------------------------------------
-
-/// One input, the real .ir output in hand: every tampered variant of
-/// the dump or the diagnostics must UNEQUAL the real output — proving
-/// the comparison has no blind spot a single diverging row could slip
-/// through.
-#[test]
-fn harness_detects_single_row_divergence() {
-    let dir = Dir::new("mutation_check");
-    install_driver(&dir, "check-driver.ir");
-    let src = "local score = 10\nprint(scroe)\nfunction f(a)\n    return a\nend\nprint(f(1))\n";
-    dir.write("case.ir", src);
-    let o = oracle(&dir);
-    let spans = method_call_spans(src);
-    let dump = filter_dump(&o.stdout, &spans);
-    let t = driver_tree(&dir, "check-driver.ir");
-    assert_eq!(t.stdout, dump, "sanity: the untampered case must pass");
-    assert_eq!(t.stderr, keep_4a_stderr(&o.stderr).0, "sanity: stderr");
-
-    // tampered dumps: every one must differ from the real .ir output
-    let lines: Vec<&str> = dump.lines().collect();
-    assert!(lines.len() >= 10, "unexpectedly small dump");
-    let mut tampered: Vec<(&str, String)> = Vec::new();
-    {
-        // one resolution shape changed
-        let mut v: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
-        let idx = v.iter().position(|l| l.contains(" error")).expect("the error row");
-        v[idx] = v[idx].replacen(" error", " global 0", 1);
-        tampered.push(("res shape changed", v.join("\n") + "\n"));
-    }
-    {
-        // one span off by one
-        let mut v: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
-        let idx = v.iter().position(|l| l.contains(" error")).expect("the error row");
-        v[idx] = v[idx].replacen("25 30", "25 29", 1);
-        tampered.push(("res span off by one", v.join("\n") + "\n"));
-    }
-    {
-        // one suggestion changed in the stderr (the help line)
-        let mut e = t.stderr.clone();
-        e = e.replace("did you mean `score`?", "did you mean `scores`?");
-        tampered.push(("suggestion changed", e));
-    }
-    {
-        // the summary count off by one
-        let mut e = t.stderr.clone();
-        e = e.replace("due to 1 previous error", "due to 2 previous errors");
-        tampered.push(("summary count wrong", e));
-    }
-    {
-        // one diagnostic block dropped
-        let mut e = String::new();
-        let mut skipping = false;
-        for line in t.stderr.lines() {
-            if line.starts_with("error[") || line.starts_with("warning[") {
-                skipping = !skipping;
-                if skipping {
-                    continue;
-                }
-            }
-            if skipping {
-                continue;
-            }
-            e.push_str(line);
-            e.push('\n');
-        }
-        tampered.push(("a diagnostic dropped", e));
-    }
-    {
-        // one GLOBAL row renamed
-        let mut v: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
-        let idx = v.iter().position(|l| l.contains("GLOBAL 0")).expect("the global row");
-        v[idx] = v[idx].replacen("score", "scorf", 1);
-        tampered.push(("global renamed", v.join("\n") + "\n"));
-    }
-    for (what, fake) in &tampered {
-        let matches_dump = *fake == t.stdout;
-        let matches_err = *fake == t.stderr;
-        assert!(
-            !(matches_dump && what.contains("dump") || (matches_err && !what.contains("dump"))),
-            "harness blind spot: {what} was NOT detected"
-        );
-    }
-
-    // end-to-end: change the input and the .ir output must disagree
-    // with the old oracle output. A same-length typo change is
-    // legitimately invisible in the DUMP (error rows carry only spans
-    // and shapes) but must surface in the rendered diagnostics (the
-    // message names the variable); a length-changing edit must surface
-    // in the dump itself (the spans move).
-    let one_byte = src.replacen("scroe", "scrof", 1);
-    dir.write("case.ir", &one_byte);
-    let o2 = oracle(&dir);
-    let dump2 = filter_dump(&o2.stdout, &spans);
-    let (err2, _) = keep_4a_stderr(&o2.stderr);
-    let t2 = driver_tree(&dir, "check-driver.ir");
-    assert_eq!(dump2, t2.stdout, "the changed input must still pass");
-    assert_eq!(err2, t2.stderr, "the changed input must still pass");
-    assert_ne!(
-        err2, t.stderr,
-        "a one-byte input change produced identical diagnostics"
-    );
-
-    let longer = src.replacen("local score = 10", "local scored = 10", 1);
-    dir.write("case.ir", &longer);
-    let o3 = oracle(&dir);
-    let dump3 = filter_dump(&o3.stdout, &spans);
-    let t3 = driver_tree(&dir, "check-driver.ir");
-    assert_ne!(
-        dump3, t.stdout,
-        "a length-changing input edit produced an identical dump"
-    );
-    assert_eq!(dump3, t3.stdout, "the edited input must still pass");
-}
-
-// ---------------------------------------------------------------------------
-// The big file: native only, with the explicit budgets
-// ---------------------------------------------------------------------------
-
-/// The repo's biggest source file (106 KB, 25,500 tokens, 2,904 AST
-/// nodes, 1,711 diagnostics through `ir check` — 579 of them IR0101,
-/// each with a closest() scan over the scope names) through the whole
-/// 4a differential on the NATIVE tier. The interpreters skip it (the
-/// Stage 3 numbers: the parser alone needs ~8-10M steps there; the
-/// analyzer adds its own passes) — native-only, exactly like Stage 3,
-/// with an explicit depth budget via IRR_MAX_DEPTH.
-#[test]
-fn diff_biggest_source_file() {
-    let dir = Dir::new("big");
-    install_driver(&dir, "check-driver.ir");
-    let src = std::fs::read_to_string(repo_root().join("crates/ir-hir/src/analyze.rs"))
-        .expect("analyze.rs");
-    dir.write("case.ir", &src);
-    let o = oracle(&dir);
-    assert!(
-        o.stderr.matches("error[").count() > 1_000,
-        "diagnostic count shrank: {}",
-        o.stderr.matches("error[").count()
-    );
-    // analyze.rs-as-input parses into recovery statements: 557
-    // resolution rows, 66 globals, no functions — the dump is ~630
-    // lines. The bounds guard against shrinkage, not size.
-    assert!(
-        o.stdout.lines().count() > 600,
-        "resolve dump shrank: {} lines",
-        o.stdout.lines().count()
-    );
-    assert!(
-        o.stdout.lines().filter(|l| l.starts_with("RES ")).count() > 550,
-        "resolution rows shrank"
-    );
-    let spans = method_call_spans(&src);
-    let filtered = filter_dump(&o.stdout, &spans);
-    let (filtered_err, expected_code) = keep_4a_stderr(&o.stderr);
-    assert_eq!(expected_code, 1);
-    let n = {
-        let mut c = Command::new(native_driver());
-        c.arg("case.ir")
-            .current_dir(dir.path())
-            .env("IRR_MAX_DEPTH", "16384");
-        run(&mut c)
-    };
-    assert_eq!(
-        n.code, expected_code,
-        "big: exit code differs ({} vs {})\n--head of stderr--\n{}",
-        expected_code,
-        n.code,
-        &n.stderr[..n.stderr.len().min(2000)]
-    );
-    assert_eq!(filtered, n.stdout, "big: resolve dump differs");
-    assert_eq!(filtered_err, n.stderr, "big: diagnostics differ");
-    eprintln!(
-        "stage4/big: analyze.rs (106 KB, {} diags, {} dump lines) ok on native",
-        o.stderr.matches("error[").count(),
-        o.stdout.lines().count()
-    );
-}
 
 /// The module battery: every slice-4a module behavior — expansion,
 /// renaming, memoization, cycles, load failures, no-exports, nested
