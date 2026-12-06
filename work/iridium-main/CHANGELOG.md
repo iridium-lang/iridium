@@ -1,3 +1,90 @@
+## [Unreleased] — Stage 3: the self-hosted parser
+
+Stage 3 ports crates/ir-parser to Iridium itself: `compiler/ast.ir`
+(the arena vocabulary) and `compiler/parser.ir` (recursive descent +
+Pratt expressions, statement-level error recovery, the same
+diagnostics with the same codes/messages/spans, never panics),
+with `ir parse` — the stable AST dump — as the oracle, and a
+three-tier differential harness holding the port byte-for-byte
+against it.
+
+### Added (Stage 3)
+- **`ir parse FILE`** — the stable AST dump: one line per node,
+  pre-order, two-space indentation, kind names (46 kinds: every Rust
+  AST enum variant plus the structs and tuple helpers, with
+  `Stmt::Expr` -> `ExprStmt` and the trailing `RetStmt` struct
+  disambiguated from `Stmt::Return`), byte-offset spans, payloads
+  (Bool/Int/Float/Str/Name/operator variant names), one count per
+  list on the parent line, and a `-` placeholder line for every
+  absent optional child. Spanless Rust helpers print documented
+  derivations. Lexical and parse diagnostics render to stderr
+  through the standard renderer; exit 1 on errors. Specified in
+  ir-parser's `dump` module and docs/USAGE.md.
+- **`compiler/ast.ir`** — 46 node kinds + the BinOp/UnOp tables with
+  dump names, pinned to the Rust AST by an exhaustive match in
+  stage3.rs (a new variant fails the test compile); the slot layout
+  each kind uses in the arena is documented in the module header.
+- **`compiler/parser.ir`** — the self-hosted port. The AST is an
+  arena of 12 parallel primitive arrays inside one parser record
+  (the span.ir/lexer.ir pattern; lists are sibling chains); the
+  token stream comes from compiler/lexer.ir through a memoized
+  require; every Rust Option is a 0-or-id and every `?` an explicit
+  check; span joins are span.span_to's min/max; 1-based indices,
+  bump clamped at Eof. stable_lines walks the arena into the `ir
+  parse` dump; make_diags materializes lexical-then-parse
+  diagnostics for compiler/diag.ir.
+- **`tests/selfhost/parse-driver.ir`** — the .ir dump driver
+  (`parse-driver FILE [quiet]`), mirroring `ir parse` byte for byte.
+- **`crates/ir-driver/tests/stage3.rs`** — the differential: the
+  46-kind pin + golden table run, two compiler-bug regressions (see
+  Fixed), the whole UI tree (63 files), the examples, a 36-case
+  parse-error battery (every IR0xxx the parser emits, recovery, the
+  32-error budget, soft keywords), a 14-case deep-nesting battery
+  (300 parens, 400 unary ops, right-assoc chains, nested
+  blocks/functions/tables, 500-element lists), the fuzz corpus (60
+  grammar-soup + 60 byte-mutations, Stage 3 seeds), the repo's
+  biggest source file (25,500 tokens, 697 diags, 2,904 AST nodes)
+  with explicit step/depth budgets, and a mutation check proving the
+  comparison has no single-node blind spot.
+- **`docs/SELFHOST_NOTES.md`** — the fresh-session briefing: stage
+  plan and status, harness commands, the working .ir patterns and
+  language limitations, and the performance tables (kept updated at
+  every commit unit).
+
+### Fixed (Stage 3 prerequisites, found by the port)
+- **Declared parameter annotations are real types.** Top-level
+  `function` declarations (and namespace methods) registered every
+  parameter as Unknown, ignoring `id: int` — while local functions
+  already resolved annotations. Parameter types depended entirely on
+  call-site propagation, which runs before callee return types are
+  known; passing a call result as an index argument
+  (`set_a(p, new_node(p), v)` — the arena pattern) left the
+  parameter Unknown and the indexed write failed with IR0303.
+  Annotations are now resolved at hoisting for every function shape.
+- **Labels on the same source line share it.** compiler/diag.ir
+  printed the source line once per label; IR0010 (duplicate
+  parameter, primary + secondary on one line — the first real
+  producer) rendered the line twice. Now grouped by line like the
+  Rust renderer, markers in declaration order.
+- **The native tier's call-depth budget is configurable.** Native
+  binaries enforced the interpreters' default 512 call depth as a
+  compiled-in constant with no knob; the self-hosted parser needs
+  ~670 levels on the repo's biggest source file. ir-rt now reads
+  `IRR_MAX_DEPTH` (default 512, unchanged); interpreters keep
+  `--max-depth`.
+
+### Performance (Stage 3, measured on this container)
+`analyze.rs` (106 KB, 25,500 tokens, 697 diags, 2,904 AST nodes),
+native tier best of 5: `ir parse` 8.3 ms; .ir lexer alone 1,015 ms;
+lexer+parser 1,421 ms (**parser alone ≈ 405 ms**); with the AST dump
+1,854 ms; driver build 877 ms. Interpreters (debug): tree 35.1 s /
+~8.2M steps, MIR 21.4 s / ~10.2M steps — past the 5M default step
+budget, hence the explicit budgets in the harness. Mid-sized file
+(compiler/lexer.ir, 1,276 lines): tree 7.9 s / ~2.08M steps, MIR
+3.2 s / ~2.75M steps, native full pipeline 293 ms. Parse depth on
+the big file is ~670 levels (three tiers need a depth budget past
+the 512 default).
+
 ## [Unreleased] — Stage 2: the self-hosted lexer (+ Stage 1 / 1.5 below)
 
 Stage 2 ports crates/ir-lexer to Iridium itself: `compiler/lexer.ir`

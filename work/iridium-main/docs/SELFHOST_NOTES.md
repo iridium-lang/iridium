@@ -27,7 +27,7 @@ and the `.ir` side must run on **all three tiers**:
 | 1 | leaf ports: `compiler/span.ir`, `compiler/diag.ir`, `compiler/token.ir` (+ 2 latent driver/analyzer bug fixes) | done |
 | 1.5 | hardening: module memoization, value-field copies, nil-narrowing after early exit, record-shape reassign is an error | done |
 | 2 | `compiler/lexer.ir` (port of crates/ir-lexer) + `ir lex` stable dump + three-tier differential (`tests/stage2.rs`) | done |
-| 3 | `compiler/ast.ir` + `compiler/parser.ir` (port of crates/ir-parser lib.rs + ast.rs) + `ir parse` stable AST dump + differential (`tests/stage3.rs`) | in progress — everything landed except the final performance pass |
+| 3 | `compiler/ast.ir` + `compiler/parser.ir` (port of crates/ir-parser lib.rs + ast.rs) + `ir parse` stable AST dump + differential (`tests/stage3.rs`) | done (6 commits + 2 prep) |
 | 4+ | HIR/analyze, MIR lower, codegen — not planned yet | — |
 
 Approvals so far: Stage 1.5 approved Stage 2; Stage 2 approved Stage 3.
@@ -180,9 +180,34 @@ big-file tests pass `--max-steps` explicitly.
 
 ## Stage 3 performance numbers
 
-Measured at the end of Stage 3 (see the final commit for the exact
-table): parser alone and lexer+parser on `analyze.rs` on the native
-tier; step counts for a mid-sized file on the interpreters.
+Measured on this container, best of 5 (native) / single runs
+(debug interpreters). `analyze.rs`: 106 KB, 2,620 lines, 25,500
+tokens, 697 diagnostics, 2,904 AST nodes.
+
+**Native tier (`--release`, parse-driver.ir built once in 877 ms):**
+
+| run on analyze.rs | time |
+|---|---|
+| `ir parse` (Rust oracle) | 8.3 ms |
+| .ir lexer alone (no dump) | 1,015 ms |
+| .ir lexer + parser (no dump) | 1,421 ms |
+| **.ir parser alone (the difference)** | **≈ 405 ms** |
+| .ir lexer + parser + AST dump | 1,854 ms |
+| (mid-sized file, lexer.ir itself: oracle 3.8 ms, full .ir pipeline 293 ms) | |
+
+**Interpreters (debug binary; steps = the minimal successful
+`--max-steps`, ±0.5%):**
+
+| file | tree | MIR |
+|---|---|---|
+| analyze.rs | 35.1 s / ~8.2M steps | 21.4 s / ~10.2M steps |
+| compiler/lexer.ir (1,276 lines, mid-sized) | 7.9 s / ~2.08M steps | 3.2 s / ~2.75M steps |
+
+The parser recurses ~670 levels deep on analyze.rs (about three
+frames per nesting level) — past the 512 default on every tier, which
+is why the big-file and deep-nesting tests pass explicit depth
+budgets. The 5M default step budget covers the mid-sized file but
+NOT analyze.rs (8.2M tree / 10.2M MIR).
 
 ### Stage 3 harness budgets (measured, see stage3.rs doc comments)
 
