@@ -33,6 +33,7 @@ pub fn analyze(chunk: &a::Chunk, file: ir_span::FileId) -> Analysis {
         types: BTreeMap::new(),
         diags: Vec::new(),
         scopes: vec![Scope::default()],
+        top_scope: Scope::default(),
         cur_fn: None,
         file,
         local_fn_decls: BTreeMap::new(),
@@ -47,6 +48,7 @@ pub fn analyze(chunk: &a::Chunk, file: ir_span::FileId) -> Analysis {
     // builtins-in-scope): every per-function and main-chunk scope stack
     // starts from a copy of it.
     let top_scope = cx.scopes[0].clone();
+    cx.top_scope = top_scope.clone();
     // Globals after hoisting; intermediate rounds append loop-var and
     // local-fn globals per round, so the final rounds start from this
     // exact table (indices in the resolution table must stay stable).
@@ -135,6 +137,16 @@ struct Cx {
     types: TypeTable,
     diags: Vec<Diagnostic>,
     scopes: Vec<Scope>,
+    /// The hoisted top-level scope (functions, globals, builtins in
+    /// scope), captured once after hoisting: every per-function and
+    /// main-chunk scope stack starts from a copy of IT — never from
+    /// the current `scopes[0]`, which a previous function's analysis
+    /// may have left its parameters in (the cross-function parameter
+    /// leak: a later function could see an earlier function's — with
+    /// modules, a MODULE function's — parameter names, shadowing
+    /// same-named globals; parameters are locals of their own
+    /// function, SPEC §2).
+    top_scope: Scope,
     /// None = main chunk.
     cur_fn: Option<FuncId>,
     #[allow(dead_code)]
@@ -447,7 +459,10 @@ fn analyze_local_fn_with_self(cx: &mut Cx, fid: FuncId, self_res: Option<Res>) {
 
 fn analyze_fn_body(cx: &mut Cx, fid: FuncId) {
     cx.cur_fn = Some(fid);
-    cx.scopes = vec![cx.scopes[0].clone()];
+    // from the HOISTED top scope (cx.top_scope) — not the current
+    // scopes[0], which previous functions' analyses left their
+    // parameters in (see Cx::top_scope).
+    cx.scopes = vec![cx.top_scope.clone()];
     // declare params
     for &pidx in cx.funcs[fid].params.clone().iter() {
         let name = cx.funcs[fid].locals[pidx].name.clone();

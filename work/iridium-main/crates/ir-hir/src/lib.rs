@@ -548,6 +548,54 @@ mod tests {
         assert!(d.is_empty(), "{d:#?}");
     }
 
+    // ---- cross-function parameter isolation (the scopes[0] leak) ----
+
+    /// A function's parameters are locals of THAT function: a later
+    /// function must not see them (analyze_fn_body used to clone the
+    /// accumulating `scopes[0]`, so each function saw every earlier
+    /// function's parameters — shadowing same-named globals).
+    #[test]
+    fn later_function_does_not_see_earlier_params() {
+        let src = "function f(a)\n    return 1\nend\nfunction g()\n    return a\nend\n";
+        let (a, d) = run(src);
+        assert!(
+            codes(&d).contains(&code::UNDEFINED_VARIABLE),
+            "g's `a` must be undefined: {d:#?}"
+        );
+        // and the resolution must not point into f
+        assert!(
+            a.resolutions.values().all(|r| !matches!(r, Res::Local(0, _))),
+            "no row may resolve to f's local: {:?}",
+            a.resolutions
+        );
+    }
+
+    /// Same for the suggestion machinery: an undefined name in a later
+    /// function must not suggest an earlier function's parameter.
+    #[test]
+    fn suggestions_ignore_earlier_function_params() {
+        let src = "function f(a)\n    return 1\nend\nfunction g()\n    return zzy\nend\n";
+        let (_, d) = run(src);
+        let d0 = d.iter().find(|x| x.code == code::UNDEFINED_VARIABLE).unwrap();
+        assert!(
+            !d0.helps.iter().any(|h| h.contains("`a`")),
+            "must not suggest f's parameter: {d0:#?}"
+        );
+    }
+
+    /// Same-name parameters in different functions stay independent
+    /// (the shadowing must not cross functions either way).
+    #[test]
+    fn same_name_params_in_different_functions_are_independent() {
+        let src = "function f(x: int)\n    return x + 1\nend\nfunction g(x: string)\n    return x .. \"!\"\nend\nprint(f(1))\nprint(g(\"a\"))\n";
+        let (a, d) = run(src);
+        assert!(d.is_empty(), "{d:#?}");
+        let g = a.program.funcs.iter().find(|f| f.name == "g").unwrap();
+        assert_eq!(g.locals[0].ty, Ty::Str);
+        let f = a.program.funcs.iter().find(|f| f.name == "f").unwrap();
+        assert_eq!(f.locals[0].ty, Ty::Int);
+    }
+
     /// Unknown-typed sides are skipped: recursion (Unknown return) and
     /// unannotated params must not false-positive.
     #[test]
