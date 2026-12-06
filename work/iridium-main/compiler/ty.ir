@@ -1,0 +1,547 @@
+-- compiler/ty.ir — Stage 4 self-hosted port of the HIR type system
+-- (crates/ir-hir/src/lib.rs, the Ty enum + binop/unop result rules).
+--
+-- Iridium has no enums and no recursive record types, so types live in
+-- an ARENA (the ast.ir / parser.ir pattern): one record `t` holding
+-- parallel primitive arrays, every row a type, referenced by 1-based
+-- id. Payloads:
+--
+--   kind 1..6  Int / Float / Bool / Str / Nil / Unknown — the
+--              singletons, preallocated as ids 1..6 (like ast.ir's
+--              pinned token kinds)
+--   kind 7     Opt     ta = the inner type id
+--   kind 8     Array   ta = the element type id
+--   kind 9     Record  trf = head of the field chain; fields are
+--                       chained rows (rf_name, rf_ty, rf_next) kept
+--                       NAME-SORTED, because Rust's Ty::Record is a
+--                       BTreeMap — its iteration order is alphabetical
+--                       and Ty::show prints that order (diagnostics
+--                       text depends on it)
+--   kind 10    Func    ta = the function id (the .ir analyzer's
+--                       1-based fn row; show prints just "function",
+--                       same as Rust)
+--   kind 11    Enum    ts = the type name
+--
+-- The kind numbering is pinned to the Rust Ty enum by an exhaustive
+-- match in crates/ir-driver/tests/stage4.rs (ty-driver golden); adding
+-- a variant fails that test's compile until this table is updated.
+--
+-- ty_eq is Rust's derived PartialEq (structural; records compare as
+-- maps — same fields, same types, order-insensitive, which the sorted
+-- chains make a merge-walk). ty_unify ports Ty::unify arm for arm,
+-- including the Unknown-wildcard rule (eq_kind) and the `T and T?`
+-- arm. ty_show ports Ty::show byte for byte. ty_is_copy ports
+-- Ty::is_copy. binop_result_ty / unop_result_ty port the lib.rs rules
+-- the expression checker types with.
+--
+-- Slice 4b scope note: this module is the TYPE ALGEBRA only. The
+-- stdfn parameter-shape tables (Param/arity, 4d) and every
+-- type-dependent ANALYSIS decision live in compiler/analyze.ir.
+
+local A = require("./ast")
+
+-- Kinds (pinned; see the header).
+K_INT = 1
+K_FLOAT = 2
+K_BOOL = 3
+K_STR = 4
+K_NIL = 5
+K_UNKNOWN = 6
+K_OPT = 7
+K_ARRAY = 8
+K_RECORD = 9
+K_FUNC = 10
+K_ENUM = 11
+
+-- Preallocated singleton ids (kinds 1..6 are rows 1..6).
+T_INT = 1
+T_FLOAT = 2
+T_BOOL = 3
+T_STR = 4
+T_NIL = 5
+T_UNKNOWN = 6
+
+function id_at(ids: int[], i: int): int
+    local v = ids[i]
+    if v ~= nil then
+        return v
+    end
+    return 0
+end
+
+function sd_at(xs: string[], i: int): string
+    local v = xs[i]
+    if v ~= nil then
+        return v
+    end
+    return ""
+end
+
+function new_types()
+    local t = {
+        tk = { },
+        ta = { },
+        ts = { },
+        -- record field chain rows, name-sorted per record
+        rf_name = { },
+        rf_ty = { },
+        rf_next = { },
+        trf = { },
+    }
+    -- the singletons: rows 1..6 are kinds 1..6 (ids are 1-based, like
+    -- every other arena; 0 means "absent")
+    local k = K_INT
+    while k <= K_UNKNOWN do
+        table.insert(t.tk, k)
+        table.insert(t.ta, 0)
+        table.insert(t.ts, "")
+        table.insert(t.trf, 0)
+        k += 1
+    end
+    return t
+end
+
+-- The kind of a type row (0 on a hole).
+function ty_kind_of(t, id: int): int
+    return id_at(t.tk, id)
+end
+
+-- The payload (Opt/Array inner id, or the function id).
+function ty_payload(t, id: int): int
+    return id_at(t.ta, id)
+end
+
+-- The Enum type name.
+function ty_sval(t, id: int): string
+    return sd_at(t.ts, id)
+end
+
+-- Count funnel (`#t.tk` never appears where t is used whole).
+function ty_count(t): int
+    return #t.tk
+end
+
+-- T? — the optional wrapper.
+function ty_opt(t, inner: int): int
+    table.insert(t.tk, K_OPT)
+    table.insert(t.ta, inner)
+    table.insert(t.ts, "")
+    table.insert(t.trf, 0)
+    return #t.tk
+end
+
+-- T[] — the array wrapper.
+function ty_array(t, elem: int): int
+    table.insert(t.tk, K_ARRAY)
+    table.insert(t.ta, elem)
+    table.insert(t.ts, "")
+    table.insert(t.trf, 0)
+    return #t.tk
+end
+
+-- A function type (fid = the .ir analyzer's 1-based fn row).
+function ty_func(t, fid: int): int
+    table.insert(t.tk, K_FUNC)
+    table.insert(t.ta, fid)
+    table.insert(t.ts, "")
+    table.insert(t.trf, 0)
+    return #t.tk
+end
+
+-- An enum type name.
+function ty_enum(t, name: string): int
+    table.insert(t.tk, K_ENUM)
+    table.insert(t.ta, 0)
+    table.insert(t.ts, name)
+    table.insert(t.trf, 0)
+    return #t.tk
+end
+
+-- A fresh, empty record type. Fields land through ty_record_field
+-- (name-sorted, BTreeMap-insert semantics: a later duplicate name
+-- OVERWRITES the row's type, exactly like Rust's rec.insert).
+function ty_record(t): int
+    table.insert(t.tk, K_RECORD)
+    table.insert(t.ta, 0)
+    table.insert(t.ts, "")
+    table.insert(t.trf, 0)
+    return #t.tk
+end
+
+-- Insert or overwrite one field, keeping the chain name-sorted.
+function ty_record_field(t, rid: int, name: string, fty: int)
+    local prev = 0
+    local row = id_at(t.trf, rid)
+    while row ~= 0 do
+        local rn = sd_at(t.rf_name, row)
+        if rn == name then
+            -- BTreeMap insert over an existing key: replace the value
+            t.rf_ty[row] = fty
+            return
+        end
+        if rn > name then
+            break
+        end
+        prev = row
+        row = id_at(t.rf_next, row)
+    end
+    table.insert(t.rf_name, name)
+    table.insert(t.rf_ty, fty)
+    table.insert(t.rf_next, row)
+    local new_row = #t.rf_name
+    if prev == 0 then
+        t.trf[rid] = new_row
+    else
+        t.rf_next[prev] = new_row
+    end
+end
+
+-- The type of a record field, or 0 when the record has no such field.
+function ty_record_get(t, rid: int, name: string): int
+    local row = id_at(t.trf, rid)
+    while row ~= 0 do
+        local rn = sd_at(t.rf_name, row)
+        if rn == name then
+            return id_at(t.rf_ty, row)
+        end
+        if rn > name then
+            return 0
+        end
+        row = id_at(t.rf_next, row)
+    end
+    return 0
+end
+
+-- The field count of a record.
+function ty_record_count(t, rid: int): int
+    local n = 0
+    local row = id_at(t.trf, rid)
+    while row ~= 0 do
+        n += 1
+        row = id_at(t.rf_next, row)
+    end
+    return n
+end
+
+-- Field-chain access (for diagnostics: the sorted names walk).
+function ty_rec_head(t, rid: int): int
+    return id_at(t.trf, rid)
+end
+
+function ty_rf_name(t, row: int): string
+    return sd_at(t.rf_name, row)
+end
+
+function ty_rf_ty(t, row: int): int
+    return id_at(t.rf_ty, row)
+end
+
+function ty_rf_next(t, row: int): int
+    return id_at(t.rf_next, row)
+end
+
+-- ---------------------------------------------------------------------------
+-- ty_eq — Rust's derived PartialEq (structural; NO Unknown wildcard —
+-- that rule is unify's eq_kind, not equality)
+-- ---------------------------------------------------------------------------
+
+function ty_eq(t, a: int, b: int): bool
+    local ka = ty_kind_of(t, a)
+    local kb = ty_kind_of(t, b)
+    if ka ~= kb then
+        return false
+    end
+    if ka == K_OPT or ka == K_ARRAY or ka == K_FUNC then
+        return ty_payload(t, a) == ty_payload(t, b)
+    end
+    if ka == K_ENUM then
+        return ty_sval(t, a) == ty_sval(t, b)
+    end
+    if ka == K_RECORD then
+        -- same fields (names and types); the chains are sorted, so a
+        -- parallel walk decides (same length + pairwise equal)
+        local ra = ty_rec_head(t, a)
+        local rb = ty_rec_head(t, b)
+        while ra ~= 0 and rb ~= 0 do
+            if ty_rf_name(t, ra) ~= ty_rf_name(t, rb) then
+                return false
+            end
+            if not ty_eq(t, ty_rf_ty(t, ra), ty_rf_ty(t, rb)) then
+                return false
+            end
+            ra = ty_rf_next(t, ra)
+            rb = ty_rf_next(t, rb)
+        end
+        return ra == 0 and rb == 0
+    end
+    -- Int/Float/Bool/Str/Nil/Unknown: the kind IS the type
+    return true
+end
+
+-- eq_kind (unify's helper): structural equality OR either side
+-- Unknown.
+function ty_eq_kind(t, a: int, b: int): bool
+    if ty_kind_of(t, a) == K_UNKNOWN or ty_kind_of(t, b) == K_UNKNOWN then
+        return true
+    end
+    return ty_eq(t, a, b)
+end
+
+-- ---------------------------------------------------------------------------
+-- ty_unify — Ty::unify, arm for arm. Returns the unified type id, or 0
+-- for a mismatch (Rust's None).
+-- ---------------------------------------------------------------------------
+
+function ty_unify(t, a: int, b: int): int
+    -- (Unknown, t) | (t, Unknown) => Some(t)
+    local ka = ty_kind_of(t, a)
+    local kb = ty_kind_of(t, b)
+    if ka == K_UNKNOWN then
+        return b
+    end
+    if kb == K_UNKNOWN then
+        return a
+    end
+    -- (Nil, Opt(t)) | (Opt(t), Nil) => Some(Opt(t))
+    if ka == K_NIL and kb == K_OPT then
+        return b
+    end
+    if ka == K_OPT and kb == K_NIL then
+        return a
+    end
+    -- (Opt(a), Opt(b)) => Some(Opt(unify(a, b)?))
+    if ka == K_OPT and kb == K_OPT then
+        local u = ty_unify(t, ty_payload(t, a), ty_payload(t, b))
+        if u == 0 then
+            return 0
+        end
+        return ty_opt(t, u)
+    end
+    -- (a, Opt(b)) | (Opt(b), a) if eq_kind(a, b) => Some(Opt(b))
+    -- "T and T? unify to T?"
+    if kb == K_OPT then
+        if ty_eq_kind(t, a, ty_payload(t, b)) then
+            return b
+        end
+    end
+    if ka == K_OPT then
+        if ty_eq_kind(t, ty_payload(t, a), b) then
+            return a
+        end
+    end
+    -- (Record(a), Record(b)): same field set, every field unifies
+    if ka == K_RECORD and kb == K_RECORD then
+        if ty_record_count(t, a) ~= ty_record_count(t, b) then
+            return 0
+        end
+        local out = ty_record(t)
+        local ra = ty_rec_head(t, a)
+        while ra ~= 0 do
+            local fname = ty_rf_name(t, ra)
+            local bv = ty_record_get(t, b, fname)
+            if bv == 0 then
+                return 0
+            end
+            local u = ty_unify(t, ty_rf_ty(t, ra), bv)
+            if u == 0 then
+                return 0
+            end
+            ty_record_field(t, out, fname, u)
+            ra = ty_rf_next(t, ra)
+        end
+        return out
+    end
+    -- (Array(a), Array(b)) => Some(Array(unify(a, b)?))
+    if ka == K_ARRAY and kb == K_ARRAY then
+        local u = ty_unify(t, ty_payload(t, a), ty_payload(t, b))
+        if u == 0 then
+            return 0
+        end
+        return ty_array(t, u)
+    end
+    -- (a, b) if eq_kind(a, b) => Some(a)   (neither is Unknown here)
+    if ty_eq(t, a, b) then
+        return a
+    end
+    return 0
+end
+
+-- ---------------------------------------------------------------------------
+-- ty_show — Ty::show, byte for byte (diagnostics print these)
+-- ---------------------------------------------------------------------------
+
+function ty_show(t, id: int): string
+    local k = ty_kind_of(t, id)
+    if k == K_INT then
+        return "int"
+    end
+    if k == K_FLOAT then
+        return "float"
+    end
+    if k == K_BOOL then
+        return "bool"
+    end
+    if k == K_STR then
+        return "string"
+    end
+    if k == K_NIL then
+        return "nil"
+    end
+    if k == K_UNKNOWN then
+        return "unknown"
+    end
+    if k == K_OPT then
+        return ty_show(t, ty_payload(t, id)) .. "?"
+    end
+    if k == K_ARRAY then
+        return ty_show(t, ty_payload(t, id)) .. "[]"
+    end
+    if k == K_RECORD then
+        local parts: string[] = { }
+        local row = ty_rec_head(t, id)
+        while row ~= 0 do
+            table.insert(parts, ty_rf_name(t, row) .. ": " .. ty_show(t, ty_rf_ty(t, row)))
+            row = ty_rf_next(t, row)
+        end
+        local out = "{ "
+        local i = 1
+        local n = #parts
+        while i <= n do
+            if i > 1 then
+                out = out .. ", "
+            end
+            out = out .. sd_at(parts, i)
+            i += 1
+        end
+        return out .. " }"
+    end
+    if k == K_FUNC then
+        return "function"
+    end
+    if k == K_ENUM then
+        return ty_sval(t, id)
+    end
+    return "?"
+end
+
+-- ---------------------------------------------------------------------------
+-- ty_is_copy — Ty::is_copy (docs/MEMORY_MODEL.md §1)
+-- ---------------------------------------------------------------------------
+
+function ty_is_copy(t, id: int): bool
+    local k = ty_kind_of(t, id)
+    if k == K_INT or k == K_FLOAT or k == K_BOOL or k == K_STR or k == K_NIL or k == K_UNKNOWN then
+        return true
+    end
+    if k == K_OPT then
+        return ty_is_copy(t, ty_payload(t, id))
+    end
+    return false
+end
+
+-- ---------------------------------------------------------------------------
+-- binop_result_ty / unop_result_ty — the typing rules the expression
+-- checker uses (lib.rs). None is 0 here. T_UNKNOWN stands for both
+-- operand wildcarding ("any Unknown operand short-circuits").
+-- ---------------------------------------------------------------------------
+
+function binop_result_ty(t, op: int, lt: int, rt: int): int
+    local lk = ty_kind_of(t, lt)
+    local rk = ty_kind_of(t, rt)
+    if op == A.BIN_ADD or op == A.BIN_SUB or op == A.BIN_MUL or op == A.BIN_MOD or op == A.BIN_INT_DIV then
+        if lk == K_INT and rk == K_INT then
+            return T_INT
+        end
+        if lk == K_FLOAT and rk == K_FLOAT then
+            return T_FLOAT
+        end
+        if lk == K_UNKNOWN or rk == K_UNKNOWN then
+            return T_UNKNOWN
+        end
+        return 0
+    end
+    if op == A.BIN_DIV then
+        -- SPEC §8.1: `/` on two ints is integer division; any float
+        -- makes the result a float
+        if lk == K_INT and rk == K_INT then
+            return T_INT
+        end
+        if lk == K_FLOAT and rk == K_FLOAT then
+            return T_FLOAT
+        end
+        if (lk == K_FLOAT and rk == K_INT) or (lk == K_INT and rk == K_FLOAT) then
+            return T_FLOAT
+        end
+        if lk == K_UNKNOWN or rk == K_UNKNOWN then
+            return T_UNKNOWN
+        end
+        return 0
+    end
+    if op == A.BIN_POW then
+        local both_int = lk == K_INT and rk == K_INT
+        local both_float = lk == K_FLOAT and rk == K_FLOAT
+        local float_int = lk == K_FLOAT and rk == K_INT
+        local int_float = lk == K_INT and rk == K_FLOAT
+        if both_int or both_float or float_int or int_float then
+            return T_FLOAT
+        end
+        if lk == K_UNKNOWN or rk == K_UNKNOWN then
+            return T_UNKNOWN
+        end
+        return 0
+    end
+    if op == A.BIN_CONCAT then
+        if lk == K_STR and rk == K_STR then
+            return T_STR
+        end
+        if lk == K_UNKNOWN or rk == K_UNKNOWN then
+            return T_UNKNOWN
+        end
+        return 0
+    end
+    if op == A.BIN_EQ or op == A.BIN_NE then
+        return T_BOOL
+    end
+    if op == A.BIN_LT or op == A.BIN_GT or op == A.BIN_LE or op == A.BIN_GE then
+        if (lk == K_INT and rk == K_INT) or (lk == K_FLOAT and rk == K_FLOAT) or (lk == K_STR and rk == K_STR) then
+            return T_BOOL
+        end
+        if lk == K_UNKNOWN or rk == K_UNKNOWN then
+            return T_BOOL
+        end
+        return 0
+    end
+    if op == A.BIN_AND or op == A.BIN_OR then
+        return ty_unify(t, lt, rt)
+    end
+    return 0
+end
+
+function unop_result_ty(t, op: int, ot: int): int
+    local k = ty_kind_of(t, ot)
+    if op == A.UN_NEG then
+        if k == K_INT then
+            return T_INT
+        end
+        if k == K_FLOAT then
+            return T_FLOAT
+        end
+        if k == K_UNKNOWN then
+            return T_UNKNOWN
+        end
+        return 0
+    end
+    if op == A.UN_NOT then
+        return T_BOOL
+    end
+    if op == A.UN_LEN then
+        if k == K_STR or k == K_ARRAY then
+            return T_INT
+        end
+        if k == K_UNKNOWN then
+            return T_UNKNOWN
+        end
+        return 0
+    end
+    return 0
+end

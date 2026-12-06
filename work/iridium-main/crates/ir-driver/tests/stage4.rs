@@ -710,6 +710,219 @@ fn res_and_builtin_tables_match_rust() {
 }
 
 // ---------------------------------------------------------------------------
+// Slice 4b, unit 1: the ty.ir type arena, golden against Rust
+// ---------------------------------------------------------------------------
+
+/// compiler/ty.ir (the self-hosted type arena) must agree with the
+/// Rust `Ty` enum — kind numbers (pinned by the exhaustive match
+/// below), show text, structural equality, unify and is_copy — on the
+/// fixed battery built by `tests/selfhost/ty-driver.ir`. The expected
+/// lines are COMPUTED here from `ir_hir::Ty`, never hand-written, so
+/// any Rust-side change (or ty.ir divergence) fails the test. Runs on
+/// all three tiers.
+#[test]
+fn ty_arena_matches_rust() {
+    use ir_hir::Ty;
+    use std::collections::BTreeMap;
+
+    // The exhaustive kind pin: adding a Ty variant fails this test's
+    // compile until compiler/ty.ir's table is updated.
+    fn ty_kind(t: &Ty) -> i64 {
+        match t {
+            Ty::Int => 1,
+            Ty::Float => 2,
+            Ty::Bool => 3,
+            Ty::Str => 4,
+            Ty::Nil => 5,
+            Ty::Unknown => 6,
+            Ty::Opt(_) => 7,
+            Ty::Array(_) => 8,
+            Ty::Record(_) => 9,
+            Ty::Func(_) => 10,
+            Ty::Enum(_) => 11,
+        }
+    }
+    let _ = ty_kind(&Ty::Int);
+
+    fn rec(pairs: &[(&str, Ty)]) -> Ty {
+        let mut m = BTreeMap::new();
+        for (k, v) in pairs {
+            m.insert(k.to_string(), v.clone());
+        }
+        Ty::Record(m)
+    }
+
+    // the battery — mirrors ty-driver.ir's constructions exactly
+    let optint = Ty::Opt(Box::new(Ty::Int));
+    let optoptint = Ty::Opt(Box::new(optint.clone()));
+    let arrint = Ty::Array(Box::new(Ty::Int));
+    let arrstr = Ty::Array(Box::new(Ty::Str));
+    let arroptint = Ty::Array(Box::new(optint.clone()));
+    let optarrint = Ty::Opt(Box::new(arrint.clone()));
+    let rec1 = rec(&[("a", Ty::Int)]);
+    let rec2 = rec(&[("a", Ty::Int), ("b", Ty::Str)]);
+    // same map, inserted in the other order (ty-driver's rec2swapped)
+    let rec2swapped = {
+        let mut m = BTreeMap::new();
+        m.insert("b".to_string(), Ty::Str);
+        m.insert("a".to_string(), Ty::Int);
+        Ty::Record(m)
+    };
+    let rec3 = rec(&[("a", Ty::Int), ("b", Ty::Int)]);
+    let rec4 = rec(&[("a", optint.clone())]);
+    let rec5 = rec(&[("z", Ty::Unknown)]);
+    let recnest = rec(&[("inner", rec1.clone()), ("n", Ty::Int)]);
+    let optrec = Ty::Opt(Box::new(rec2.clone()));
+    let func0 = Ty::Func(0);
+    let func1 = Ty::Func(1);
+    let color = Ty::Enum("Color".into());
+    let shape = Ty::Enum("Shape".into());
+    // duplicate field insert: the second value wins (BTreeMap insert)
+    let recdup = rec(&[("a", Ty::Float)]);
+
+    let mut types: Vec<(&str, Ty)> = vec![
+        ("int", Ty::Int),
+        ("float", Ty::Float),
+        ("bool", Ty::Bool),
+        ("str", Ty::Str),
+        ("nil", Ty::Nil),
+        ("unknown", Ty::Unknown),
+        ("optint", optint.clone()),
+        ("optoptint", optoptint.clone()),
+        ("arrint", arrint.clone()),
+        ("arrstr", arrstr.clone()),
+        ("arroptint", arroptint.clone()),
+        ("optarrint", optarrint.clone()),
+        ("rec1", rec1.clone()),
+        ("rec2", rec2.clone()),
+        ("rec2swapped", rec2swapped.clone()),
+        ("rec3", rec3.clone()),
+        ("rec4", rec4.clone()),
+        ("rec5", rec5.clone()),
+        ("recnest", recnest.clone()),
+        ("optrec", optrec.clone()),
+        ("func0", func0.clone()),
+        ("func1", func1.clone()),
+        ("color", color.clone()),
+        ("shape", shape.clone()),
+        ("recdup", recdup.clone()),
+    ];
+    let get = |name: &str| -> Ty {
+        types
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, t)| t.clone())
+            .unwrap()
+    };
+
+    let mut expected = String::new();
+    use std::fmt::Write as _;
+    for (name, t) in &types {
+        writeln!(expected, "kind {name} {}", ty_kind(t)).unwrap();
+        writeln!(expected, "show {name} {}", t.show()).unwrap();
+        writeln!(expected, "copy {name} {}", if t.is_copy() { "true" } else { "false" }).unwrap();
+    }
+    for (a, b) in [
+        ("int", "int"),
+        ("int", "float"),
+        ("float", "float"),
+        ("str", "str"),
+        ("nil", "nil"),
+        ("unknown", "unknown"),
+        ("unknown", "int"),
+        ("optint", "optint"),
+        ("optint", "int"),
+        ("optint", "optoptint"),
+        ("arrint", "arrint"),
+        ("arrint", "arrstr"),
+        ("arroptint", "arroptint"),
+        ("rec1", "rec1"),
+        ("rec1", "rec2"),
+        ("rec2", "rec2swapped"),
+        ("rec2", "rec3"),
+        ("rec2", "rec4"),
+        ("recnest", "recnest"),
+        ("recnest", "rec2"),
+        ("func0", "func0"),
+        ("func0", "func1"),
+        ("color", "color"),
+        ("color", "shape"),
+        ("color", "str"),
+        ("recdup", "rec1"),
+        ("recdup", "recdup"),
+    ] {
+        writeln!(
+            expected,
+            "eq {a} {b} {}",
+            if get(a) == get(b) { "true" } else { "false" }
+        )
+        .unwrap();
+    }
+    for (a, b) in [
+        ("int", "int"),
+        ("int", "float"),
+        ("unknown", "int"),
+        ("int", "unknown"),
+        ("unknown", "unknown"),
+        ("nil", "optint"),
+        ("optint", "nil"),
+        ("nil", "int"),
+        ("optint", "optint"),
+        ("int", "optint"),
+        ("optint", "float"),
+        ("optint", "optoptint"),
+        ("optrec", "rec2"),
+        ("rec2", "optrec"),
+        ("optrec", "rec1"),
+        ("rec1", "rec1"),
+        ("rec1", "rec2"),
+        ("rec2", "rec2swapped"),
+        ("rec2", "rec3"),
+        ("rec2", "rec4"),
+        ("rec4", "optint"),
+        ("rec5", "rec1"),
+        ("rec1", "rec5"),
+        ("arrint", "arrint"),
+        ("arrint", "arrstr"),
+        ("arroptint", "arrint"),
+        ("func0", "func0"),
+        ("func0", "func1"),
+        ("func0", "int"),
+        ("color", "color"),
+        ("color", "shape"),
+        ("color", "int"),
+        ("recdup", "recdup"),
+        ("str", "str"),
+        ("str", "int"),
+    ] {
+        let u = Ty::unify(&get(a), &get(b));
+        let text = u.map(|t| t.show()).unwrap_or_else(|| "none".into());
+        writeln!(expected, "unify {a} {b} {text}").unwrap();
+    }
+    types.clear(); // silence the unused-mut style lint on the vec
+
+    // the driver, all three tiers
+    let dir = Dir::new("ty_golden");
+    install_driver(&dir, "ty-driver.ir");
+    let t = driver_tree(&dir, "ty-driver.ir");
+    assert_eq!(t.code, 0, "tree stderr: {}", t.stderr);
+    assert_eq!(t.stdout, expected, "tree tier differs from the Rust Ty battery");
+    let m = driver_mir(&dir, "ty-driver.ir");
+    assert_eq!(m.code, 0, "mir stderr: {}", m.stderr);
+    assert_eq!(m.stdout, expected, "mir tier differs from the Rust Ty battery");
+    let mut b = Command::new(ir_binary());
+    b.args(["build", "ty-driver.ir", "--out=ty_native"])
+        .current_dir(dir.path());
+    let build = run(&mut b);
+    assert_eq!(build.code, 0, "native build failed: {}", build.stderr);
+    let mut c = Command::new(dir.path().join("ty_native"));
+    c.current_dir(dir.path());
+    let n = run(&mut c);
+    assert_eq!(n.code, 0, "native stderr: {}", n.stderr);
+    assert_eq!(n.stdout, expected, "native tier differs from the Rust Ty battery");
+}
+
+// ---------------------------------------------------------------------------
 // The corpus differential
 // ---------------------------------------------------------------------------
 
