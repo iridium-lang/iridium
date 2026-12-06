@@ -1,3 +1,76 @@
+## [Unreleased] — Stage 1: self-hosted foundation + Stage 1.5 hardening
+
+Stage 1 ports the compiler's leaf crates to Iridium itself, one
+commit per file: the language can now express its own source maps,
+diagnostics and token tables, and golden tests hold the ports
+byte-for-byte against the Rust implementation on all three tiers.
+It builds on the Stage 0 entry below (the bootstrap stdlib surface).
+
+### Added (Stage 1)
+- **`compiler/span.ir`** — self-hosted port of crates/ir-span: source
+  map, line/column computation over UTF-8 (CRLF, tabs, 1-4 byte
+  characters, no trailing newline), line text, span algebra.
+- **`compiler/diag.ir`** — self-hosted port of crates/ir-diag:
+  the full diagnostic code table, builders (labels, secondaries,
+  children, notes, helps, suggestions) and the rustc-shaped terminal
+  renderer (colors off), including the summary lines.
+- **`compiler/token.ir`** — self-hosted token kind table: kinds as
+  integer constants 1..=61 in ir-lexer's `Tok` declaration order,
+  with `text()`/`describe()` phrases. A Rust test pins the numbering
+  exhaustively against the enum, so adding a variant fails the build
+  until both tables are updated.
+- **Golden tests** (`crates/ir-driver/tests/stage1.rs`): the
+  self-hosted span module must produce the same line/column facts as
+  crates/ir-span and the self-hosted renderer the same bytes as
+  crates/ir-diag (`ColorMode::Never`), computed live in the test
+  process — on the tree, MIR and native tiers.
+- `tests/selfhost/` drivers: `stage1-span.ir`, `stage1-diag.ir`
+  (requires `compiler/diag` and `compiler/span` directly),
+  `stage1-token.ir`.
+
+### Fixed (Stage 1 prerequisites, found by the ports)
+- A module's own `require("./sibling")` resolved against the module's
+  *file path* instead of its directory (`cannot load module`).
+- Analyzer tables keyed spans by `(lo, hi)` without the file id, so
+  same-range spans in different files cross-wired resolution and
+  types (phantom IR0304/IR0390 in modular programs).
+- Reading a chunk global inside a function could false-positive
+  IR0390: `Place::Global` roots share the local-slot id space in the
+  MIR, and an unwritten global looked like an uninitialized local.
+- The module expander's synthesized per-export spans could collide
+  with the module's own declarations, writing values into the wrong
+  global slots (observed with a 60-global module).
+
+### Language hardening (Stage 1.5)
+- **Nil-narrowing after an early-exit guard** (SPEC §2.5): `if x ==
+  nil then return end` — also `break`, `continue`, `os.exit` —
+  narrows `x` to its inner type for the rest of the block.
+  Assigning to or re-declaring the binding drops the narrowing (the
+  new value may be nil again); this also closes a latent unsoundness
+  in the arm form (`if x ~= nil then x = tonumber(s) ... end`).
+- **Value-typed field reads copy** (SPEC §3.2): reading an
+  int/float/bool/string field no longer counts as a partial move —
+  the record stays usable as a whole (IR0384 now fires only for
+  owning fields: records, arrays). Projection chains
+  (`r.profile.name`) extract only the leaf. All three tiers already
+  cloned on getfield; the static check was the outlier.
+- **Modules are memoized per canonical path** (SPEC §9): a module's
+  top level runs exactly once per program, at its first require
+  site; every later require — same file or diamond dependency —
+  observes the same instance (same values, functions, shared
+  state). The Stage 1 per-site inlining cross-wired the span-keyed
+  tables (its documented limitation); `compiler/diag.ir`'s span
+  re-export wrappers are gone, and the modules UI corpus now checks
+  `.out` expectations (`ui_runner::ui_modules`).
+- **IR0306 `WRONG_RECORD_SHAPE`**: reassigning a record-typed local
+  to a record of a different shape (renamed/missing/extra field, or
+  a field of a different kind) is a compile error showing both
+  shapes; same-shape updates are unaffected.
+- Native backend fixes found by the new tests: `not` used a bitwise
+  bnot on the unboxed i8 (printing `true` for every operand), `not
+  <non-bool const>` crashed the compiler, and boxed `not` called the
+  neg runtime.
+
 ## [Unreleased] — Stage 0: self-hosting enablement
 
 The Rust runtime and front end gain everything the .ir compiler needs
