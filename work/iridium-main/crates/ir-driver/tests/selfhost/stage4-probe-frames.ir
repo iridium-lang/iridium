@@ -1,0 +1,157 @@
+-- stage4-probe-frames.ir — Stage 4 prep: the sorted scope-row pattern
+-- compiler/analyze.ir will use for scopes.
+--
+-- Scope frames are row-count boundaries in one flat, name-sorted row
+-- set: push records the current row count (which becomes the new
+-- frame's exclusive start), pop truncates back to it. The innermost
+-- frame extends to the current row count. declare inserts sorted
+-- into the CURRENT frame (append + shift-right, no positional insert
+-- in the language) and overwrites a same-name row in the current
+-- frame (BTreeMap insert semantics). Lookup walks frames
+-- innermost-first. Run on all three tiers by tests/stage4.rs.
+--
+-- Phase 1 discipline: every array read is funneled through a typed
+-- helper (id_at / sd_at — the parser.ir pattern).
+
+function id_at(ids: int[], i: int): int
+    local v = ids[i]
+    if v ~= nil then
+        return v
+    end
+    return 0
+end
+
+function sd_at(xs: string[], i: int): string
+    local v = xs[i]
+    if v ~= nil then
+        return v
+    end
+    return ""
+end
+
+function sc_new()
+    return {
+        name = { },
+        val = { },
+        nrows = 0,
+        fr = { },       -- frame boundaries: row counts, fr[1] = top frame end
+    }
+end
+
+function sc_push(t)
+    table.insert(t.fr, t.nrows)
+end
+
+function sc_pop(t)
+    local keep = id_at(t.fr, #t.fr)
+    table.remove(t.fr, #t.fr)
+    while t.nrows > keep do
+        table.remove(t.name, t.nrows)
+        table.remove(t.val, t.nrows)
+        t.nrows -= 1
+    end
+end
+
+-- declare into the current frame, sorted, with overwrite
+function sc_declare(t, name: string, val: int)
+    local flo = 1
+    if #t.fr > 0 then
+        flo = id_at(t.fr, #t.fr) + 1
+    end
+    local pos = t.nrows + 1
+    local i = flo
+    while i <= t.nrows do
+        if sd_at(t.name, i) == name then
+            t.val[i] = val
+            return
+        end
+        if sd_at(t.name, i) > name then
+            pos = i
+            break
+        end
+        i += 1
+    end
+    -- append, then shift right from the end down to pos
+    table.insert(t.name, name)
+    table.insert(t.val, val)
+    t.nrows += 1
+    local j = t.nrows
+    while j > pos do
+        t.name[j] = sd_at(t.name, j - 1)
+        t.val[j] = id_at(t.val, j - 1)
+        j -= 1
+    end
+    t.name[pos] = name
+    t.val[pos] = val
+end
+
+function sc_lookup(t, name: string): int
+    local f = #t.fr
+    while f >= 1 do
+        -- fr[f] is frame f's exclusive start (the row count recorded
+        -- when it was pushed); frame f ends at fr[f + 1], and only
+        -- the innermost frame extends to the live row count
+        local flo = id_at(t.fr, f) + 1
+        local fhi = t.nrows
+        if f < #t.fr then
+            fhi = id_at(t.fr, f + 1)
+        end
+        local i = flo
+        while i <= fhi do
+            if sd_at(t.name, i) == name then
+                return id_at(t.val, i)
+            end
+            if sd_at(t.name, i) > name then
+                break
+            end
+            i += 1
+        end
+        f -= 1
+    end
+    return -1
+end
+
+function sc_show(t): string
+    local out = ""
+    local i = 1
+    while i <= t.nrows do
+        if i > 1 then
+            out = out .. ","
+        end
+        out = out .. sd_at(t.name, i) .. "=" .. tostring(id_at(t.val, i))
+        i += 1
+    end
+    return out
+end
+
+-- everything through a function: the main chunk must not extract a
+-- field of a local record (that moves it)
+function probe_main(t)
+    sc_push(t)
+    sc_declare(t, "b", 1)
+    sc_declare(t, "a", 2)
+    sc_declare(t, "c", 3)
+    print("top: " .. sc_show(t))
+    sc_push(t)
+    sc_declare(t, "x", 10)
+    sc_declare(t, "b", 20)
+    sc_declare(t, "a", 99)
+    print("top+inner: " .. sc_show(t))
+    print("lookup a=" .. tostring(sc_lookup(t, "a")))
+    print("lookup c=" .. tostring(sc_lookup(t, "c")))
+    print("lookup z=" .. tostring(sc_lookup(t, "z")))
+    sc_pop(t)
+    print("after pop: " .. sc_show(t))
+    print("lookup a=" .. tostring(sc_lookup(t, "a")))
+    sc_declare(t, "a", 7)
+    print("overwrite in top: " .. sc_show(t))
+    sc_push(t)
+    sc_push(t)
+    sc_declare(t, "q", 42)
+    sc_pop(t)
+    sc_pop(t)
+    print("nested push/pop: " .. sc_show(t))
+end
+
+probe_main(sc_new())
+os.exit(0)
