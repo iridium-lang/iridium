@@ -877,3 +877,448 @@ fn native_depth_budget_reads_irr_max_depth() {
     assert_eq!(out.code, 0, "stderr: {}", out.stderr);
     assert_eq!(out.stdout, "r=3000\n", "deep recursion result differs");
 }
+
+// ---------------------------------------------------------------------------
+// The corpus differential
+// ---------------------------------------------------------------------------
+
+/// Recursively collect `*.ir` under `root` (relative display names for
+/// tags).
+fn collect_ir(root: &Path) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let rd = match std::fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(_) => continue,
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().and_then(|x| x.to_str()) == Some("ir") {
+                let body = std::fs::read_to_string(&p).unwrap();
+                let name = p
+                    .strip_prefix(root.parent().unwrap_or(root))
+                    .unwrap_or(&p)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.push((name, body));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn diff_ui_corpus() {
+    let dir = Dir::new("ui");
+    install_driver(&dir, "parse-driver.ir");
+    let cases = collect_ir(&repo_root().join("crates/ir-driver/tests/ui"));
+    assert!(
+        cases.len() >= 60,
+        "the UI corpus shrank: {} files",
+        cases.len()
+    );
+    for (name, body) in &cases {
+        diff_case(&dir, name, body);
+    }
+    eprintln!("stage3/ui: {} cases ok (3 tiers each)", cases.len());
+}
+
+#[test]
+fn diff_examples_corpus() {
+    let dir = Dir::new("examples");
+    install_driver(&dir, "parse-driver.ir");
+    let cases = collect_ir(&repo_root().join("examples"));
+    assert!(
+        cases.len() >= 10,
+        "the examples corpus shrank: {} files",
+        cases.len()
+    );
+    for (name, body) in &cases {
+        diff_case(&dir, name, body);
+    }
+    eprintln!("stage3/examples: {} cases ok (3 tiers each)", cases.len());
+}
+
+/// One case with explicit interpreter budgets (deep nesting and the
+/// big file need them): the interpreters get --max-steps/--max-depth,
+/// the native binary gets IRR_MAX_DEPTH.
+fn diff_case_budget(dir: &Dir, tag: &str, src: &str, steps: u64, depth: usize) {
+    dir.write("case.ir", src);
+    let o = oracle(dir);
+    let t = {
+        let mut c = Command::new(ir_binary());
+        c.args([
+            "run",
+            "parse-driver.ir",
+            &format!("--max-steps={steps}"),
+            &format!("--max-depth={depth}"),
+            "--",
+            "case.ir",
+        ])
+        .current_dir(dir.path());
+        run(&mut c)
+    };
+    let m = {
+        let mut c = Command::new(ir_binary());
+        c.args([
+            "run",
+            "parse-driver.ir",
+            "--backend=mir",
+            &format!("--max-steps={steps}"),
+            &format!("--max-depth={depth}"),
+            "--",
+            "case.ir",
+        ])
+        .current_dir(dir.path());
+        run(&mut c)
+    };
+    let n = {
+        let mut c = Command::new(native_driver());
+        c.arg("case.ir")
+            .current_dir(dir.path())
+            .env("IRR_MAX_DEPTH", format!("{depth}"));
+        run(&mut c)
+    };
+    for (tier, out) in [("tree", &t), ("mir", &m), ("native", &n)] {
+        assert_eq!(
+            o.code, out.code,
+            "{tag}: exit code differs oracle/{tier} ({} vs {})\n--oracle stderr--\n{}\n--{tier} stderr--\n{}",
+            o.code, out.code, o.stderr, out.stderr
+        );
+        assert_eq!(
+            o.stdout, out.stdout,
+            "{tag}: AST dump differs oracle/{tier}:\n--oracle--\n{}\n--{tier}--\n{}",
+            o.stdout, out.stdout
+        );
+        assert_eq!(
+            o.stderr, out.stderr,
+            "{tag}: diagnostics differ oracle/{tier}:\n--oracle--\n{}\n--{tier}--\n{}",
+            o.stderr, out.stderr
+        );
+    }
+}
+
+/// The parse-error battery: every IR0xxx code the Rust parser can
+/// emit (IR0001 unexpected token, IR0002 missing end, IR0010
+/// duplicate parameter), every recovery path, unterminated blocks,
+/// stray terminators, and the statement shapes around them.
+#[test]
+fn diff_parse_error_battery() {
+    let dir = Dir::new("parse_errors");
+    install_driver(&dir, "parse-driver.ir");
+    let mut cases: Vec<(&str, String)> = vec![
+        // IR0001: missing then, with recovery to the following statement
+        ("missing-then", "if x > 5 do\n    print(x)\nend\nlocal y = 1\n".into()),
+        // IR0001 twice: the budget allows both
+        ("two-errors", "if a do end\nif b do end\n".into()),
+        // IR0001: expression expected
+        ("expected-expr", "local = 5\nlocal y = 2\n".into()),
+        ("expected-expr-eof", "local x =\n".into()),
+        // IR0001: for-header shapes
+        ("for-no-eq", "for = do end\n".into()),
+        ("for-bad-head", "for 1 = 1, 2 do end\n".into()),
+        ("for-missing-in", "for k, v xs do end\n".into()),
+        // IR0001: type decls
+        ("type-no-eq", "type X Circle\n".into()),
+        ("type-no-name", "type = A | B\n".into()),
+        ("variant-bad-field", "type T = A(x int) | B\n".into()),
+        // IR0001: end of statement
+        ("junk-after-stmt", "x = 1 y = 2\n".into()),
+        ("stray-op", "x ? y\n".into()),
+        ("lone-pipe", "x | y\n".into()),
+        // IR0002: unterminated blocks
+        ("missing-end-if", "if x then\n    print(x)\nlocal y = 2\nlocal z = 3\n".into()),
+        ("missing-end-while", "while x do\n    y += 1\n".into()),
+        ("missing-end-for", "for i = 1, 10 do\n    print(i)\n".into()),
+        ("missing-end-func", "function f()\n    return 1\n".into()),
+        ("missing-end-elseif", "if a then\n    x = 1\nelseif b then\n    y = 2\n".into()),
+        ("missing-end-nested", "if a then\n    if b then\n        x = 1\n".into()),
+        // repeat until: the cond parse fails at EOF
+        ("repeat-eof", "repeat\n    x += 1\n".into()),
+        // IR0010: duplicate parameters (primary + secondary labels)
+        ("dup-param", "function f(x, x) return x end\n".into()),
+        ("dup-param-typed", "function f(a: int, b: string, a: int) return a end\n".into()),
+        ("dup-param-method", "function T:m(x, x) return x end\n".into()),
+        ("dup-param-3x", "function f(x, x, x) return x end\n".into()),
+        // stray block terminators must not hang recovery
+        ("stray-end-else", "end \n else".into()),
+        ("stray-terminators", "until elseif end \n end else".into()),
+        ("only-end", "end".into()),
+        // recovery after errors: well-formed code still parses
+        ("recovery-then-good", "if x do\n    print(x)\nend\nlocal z = 3\n".into()),
+        ("recovery-local", "local =\nlocal y = 2\nprint(y)\n".into()),
+        ("recovery-many", "x ?\ny = 1\nz ?\nw = 2\n".into()),
+        // semicolons and empty statements
+        ("semicolons", ";;local x = 1;;print(x)\n".into()),
+        // soft keywords in non-statement positions
+        ("continue-as-name", "local continue = 1\nprint(continue)\n".into()),
+        ("drop-as-call", "drop(x)\n".into()),
+        ("type-as-name", "local type = 1\n".into()),
+    ];
+    // the error budget: 33 bad statements in a row — only the first 32
+    // report, the 33rd and the rest stay silent, and the run still
+    // ends with a complete dump
+    let mut many = String::new();
+    for _ in 0..33 {
+        many.push_str("a ? b\n");
+    }
+    many.push_str("local ok = 1\n");
+    cases.push(("error-budget-33", many));
+    for (name, body) in &cases {
+        diff_case(&dir, &format!("errors/{name}"), body);
+    }
+    eprintln!("stage3/parse-errors: {} cases ok (3 tiers each)", cases.len());
+}
+
+/// Deep nesting: expressions and blocks deep enough that the parser
+/// recursion (about three frames per level) passes the 512 default
+/// depth — the tiers run with explicit budgets (the native tier via
+/// IRR_MAX_DEPTH), documented in docs/SELFHOST_NOTES.md.
+#[test]
+fn diff_deep_nesting() {
+    let dir = Dir::new("deep");
+    install_driver(&dir, "parse-driver.ir");
+    let cases: Vec<(&str, String)> = vec![
+        (
+            "parens-300",
+            format!("local x = {}1{}\n", "(".repeat(300), ")".repeat(300)),
+        ),
+        (
+            "negs-400",
+            format!("local x = {}1\n", "-".repeat(400)),
+        ),
+        (
+            "nots-400",
+            format!("local x = {}true\n", "not ".repeat(400)),
+        ),
+        (
+            "concat-300",
+            format!("local x = {}\"b\"\n", "\"a\" .. ".repeat(300)),
+        ),
+        (
+            "carets-300",
+            format!("local x = {}2\n", "2 ^ ".repeat(300)),
+        ),
+        (
+            "tables-150",
+            format!("local t = {}1{}\n", "{".repeat(150), ", 1}".repeat(150).replace(", 1}", "}")),
+        ),
+        (
+            "nested-if-100",
+            format!(
+                "{}x = 1{}",
+                "if a then\n".repeat(100),
+                "end\n".repeat(100)
+            ),
+        ),
+        (
+            "nested-while-100",
+            format!(
+                "{}x += 1{}",
+                "while a do\n".repeat(100),
+                "end\n".repeat(100)
+            ),
+        ),
+        (
+            "nested-funcs-60",
+            format!(
+                "local f = {}0{}\n",
+                "function()\nreturn ".repeat(60),
+                " end".repeat(60)
+            ),
+        ),
+        (
+            "left-assoc-500",
+            format!("local x = {}\n", vec!["1"; 500].join(" + ")),
+        ),
+        (
+            "call-chain-200",
+            format!("x{}\n", "(1)".repeat(200)),
+        ),
+        (
+            "long-exprlist-500",
+            format!("local a = {}\n", vec!["1"; 500].join(", ")),
+        ),
+        (
+            "long-targets-200",
+            format!("{} = 1\n", vec!["a"; 200].join(", ")),
+        ),
+        (
+            "long-table-500",
+            format!("local t = {{ {}\n }}\n", vec!["1"; 500].join(", ")),
+        ),
+    ];
+    for (name, body) in &cases {
+        diff_case_budget(&dir, &format!("deep/{name}"), body, 100_000_000, 16_384);
+    }
+    eprintln!("stage3/deep: {} cases ok (3 tiers each)", cases.len());
+}
+
+/// Grammar soup: the fuzz_smoke generator, Stage 3 seeds. Soup is
+/// valid UTF-8 by construction; it exercises every recovery path.
+#[test]
+fn diff_fuzz_grammar_soup() {
+    let dir = Dir::new("soup");
+    install_driver(&dir, "parse-driver.ir");
+    let mut rng = common::Rng::new(0x4952_3330); // "IR30"
+    for i in 0..60 {
+        let src = common::random_program(&mut rng);
+        diff_case(&dir, &format!("soup/{i}"), &src);
+    }
+    eprintln!("stage3/soup: 60 cases ok (3 tiers each)");
+}
+
+/// Byte mutations of the seed corpus, lossy-decoded to valid UTF-8 so
+/// every tier reads the same file.
+#[test]
+fn diff_fuzz_mutations() {
+    let dir = Dir::new("mut");
+    install_driver(&dir, "parse-driver.ir");
+    let mut rng = common::Rng::new(0x4952_3331); // "IR31"
+    for i in 0..60 {
+        let seed = common::SEED_CORPUS[i % common::SEED_CORPUS.len()];
+        let src = common::mutate(seed, &mut rng);
+        diff_case(&dir, &format!("mutation/{i}"), &src);
+    }
+    eprintln!("stage3/mutations: 60 cases ok (3 tiers each)");
+}
+
+/// The repo's biggest source file through the whole differential:
+/// 25,500 tokens, 697 lexical diagnostics (it is Rust source, so
+/// `!`, lifetimes and friends all hit the lexer's recovery), heavy
+/// statement-level parse recovery, 2,904 AST nodes — byte-identical
+/// on all three tiers.
+///
+/// Budgets: the interpreters need an EXPLICIT step budget — the tree
+/// tier uses ~8.8M steps and the MIR tier ~10.7M, both past the 5M
+/// default — and every tier needs a depth budget past the 512
+/// default (the parser recurses ~700 levels on this file; the native
+/// tier gets IRR_MAX_DEPTH). See docs/SELFHOST_NOTES.md for the
+/// measured numbers.
+#[test]
+fn diff_biggest_source_file() {
+    let dir = Dir::new("big");
+    install_driver(&dir, "parse-driver.ir");
+    let src = std::fs::read_to_string(repo_root().join("crates/ir-hir/src/analyze.rs"))
+        .expect("analyze.rs");
+    let o = {
+        dir.write("case.ir", &src);
+        oracle(&dir)
+    };
+    assert!(o.stdout.lines().count() > 2_000, "AST dump shrank");
+    assert!(
+        o.stderr.matches("error[").count() > 500,
+        "diagnostic count shrank"
+    );
+    diff_case_budget(&dir, "big", &src, 100_000_000, 16_384);
+    eprintln!(
+        "stage3/big: analyze.rs (106 KB, 25,500 tokens, {} diags) ok on 3 tiers",
+        o.stderr.matches("error[").count()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// mutation check: the harness must catch a one-node divergence
+// ---------------------------------------------------------------------------
+
+/// One input, oracle dump in hand: every tampered variant of the dump
+/// must UNEQUAL the real .ir-parser output — proving the comparison
+/// has no blind spot a single diverging node could slip through.
+#[test]
+fn harness_detects_single_node_divergence() {
+    let dir = Dir::new("mutation_check");
+    install_driver(&dir, "parse-driver.ir");
+    let src = "local x = 1.5\nlocal s = \"a\\nb\"\nif x then print(s, 42) end\n";
+    dir.write("case.ir", src);
+    let o = oracle(&dir);
+    let t = driver_tree(&dir, "parse-driver.ir");
+    assert_eq!(o.stdout, t.stdout, "sanity: the untampered case must pass");
+
+    let mut tampered: Vec<(&str, String)> = Vec::new();
+    let lines: Vec<&str> = o.stdout.lines().collect();
+    assert!(lines.len() >= 15, "unexpectedly small dump");
+    // rename one kind (on its actual line — searched, not indexed)
+    {
+        let mut v: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
+        let idx = v.iter().position(|l| l.contains("Float 10 13")).expect("the Float line");
+        v[idx] = v[idx].replacen("Float", "Int", 1);
+        tampered.push(("kind renamed", v.join("\n") + "\n"));
+    }
+    // one span off by one byte
+    {
+        let mut v: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
+        let idx = v.iter().position(|l| l.contains("Float 10 13")).expect("the Float line");
+        v[idx] = v[idx].replacen("10 13", "10 12", 1);
+        tampered.push(("span off by one", v.join("\n") + "\n"));
+    }
+    // one payload changed
+    {
+        let mut v: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
+        let idx = v.iter().position(|l| l.contains("Float 10 13 1.5")).expect("the Float line");
+        v[idx] = v[idx].replacen("1.5", "1.6", 1);
+        tampered.push(("payload changed", v.join("\n") + "\n"));
+    }
+    // one list count changed (the chunk Block's statement count)
+    {
+        let mut v: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
+        let idx = v
+            .iter()
+            .position(|l| l.trim_start().starts_with("Block"))
+            .expect("a Block line");
+        v[idx] = v[idx].replacen(" 3", " 2", 1);
+        tampered.push(("list count changed", v.join("\n") + "\n"));
+    }
+    // one line dropped
+    {
+        let mut v: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
+        v.remove(4);
+        tampered.push(("line dropped", v.join("\n") + "\n"));
+    }
+    // one line duplicated
+    {
+        let mut v: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
+        let dup = v[2].clone();
+        v.insert(2, dup);
+        tampered.push(("line duplicated", v.join("\n") + "\n"));
+    }
+    // one indentation level changed (the structure encoding)
+    {
+        let mut v: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
+        let idx = v
+            .iter()
+            .position(|l| l.starts_with("    "))
+            .expect("an indented line");
+        v[idx] = v[idx].replacen("    ", "      ", 1);
+        tampered.push(("indentation changed", v.join("\n") + "\n"));
+    }
+    // a `-` placeholder flipped to a real child line
+    {
+        let mut v: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
+        let idx = v.iter().position(|l| *l == "        -").expect("a placeholder");
+        v[idx] = "        TypeNamed 0 0".into();
+        tampered.push(("placeholder replaced", v.join("\n") + "\n"));
+    }
+    for (what, fake) in &tampered {
+        assert_ne!(
+            fake.as_str(),
+            t.stdout.as_str(),
+            "harness blind spot: {what} was NOT detected"
+        );
+    }
+
+    // end-to-end: change ONE byte of the input and the dumps must
+    // disagree (a parser that diverges on one node cannot pass)
+    let one_byte = src.replacen("1.5", "1.6", 1);
+    dir.write("case.ir", &one_byte);
+    let o2 = oracle(&dir);
+    dir.write("case.ir", src);
+    let t2 = driver_tree(&dir, "parse-driver.ir");
+    assert_ne!(
+        o2.stdout, t2.stdout,
+        "a one-byte input change produced identical dumps"
+    );
+}

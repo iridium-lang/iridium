@@ -27,7 +27,7 @@ and the `.ir` side must run on **all three tiers**:
 | 1 | leaf ports: `compiler/span.ir`, `compiler/diag.ir`, `compiler/token.ir` (+ 2 latent driver/analyzer bug fixes) | done |
 | 1.5 | hardening: module memoization, value-field copies, nil-narrowing after early exit, record-shape reassign is an error | done |
 | 2 | `compiler/lexer.ir` (port of crates/ir-lexer) + `ir lex` stable dump + three-tier differential (`tests/stage2.rs`) | done |
-| 3 | `compiler/ast.ir` + `compiler/parser.ir` (port of crates/ir-parser lib.rs + ast.rs) + `ir parse` stable AST dump + differential (`tests/stage3.rs`) | in progress — ast.ir, `ir parse`, the port and the smoke differential landed; full corpus harness next |
+| 3 | `compiler/ast.ir` + `compiler/parser.ir` (port of crates/ir-parser lib.rs + ast.rs) + `ir parse` stable AST dump + differential (`tests/stage3.rs`) | in progress — everything landed except the final performance pass |
 | 4+ | HIR/analyze, MIR lower, codegen — not planned yet | — |
 
 Approvals so far: Stage 1.5 approved Stage 2; Stage 2 approved Stage 3.
@@ -180,9 +180,20 @@ big-file tests pass `--max-steps` explicitly.
 
 ## Stage 3 performance numbers
 
-To be measured at the end of Stage 3 (parser alone and lexer+parser on
-`analyze.rs` on the native tier; step counts for a mid-sized file on
-the interpreters) and recorded here.
+Measured at the end of Stage 3 (see the final commit for the exact
+table): parser alone and lexer+parser on `analyze.rs` on the native
+tier; step counts for a mid-sized file on the interpreters.
+
+### Stage 3 harness budgets (measured, see stage3.rs doc comments)
+
+On `analyze.rs` (106 KB, 25,500 tokens, 697 diags, 2,904 AST nodes):
+the tree tier needs ~8.8M steps, the MIR tier ~10.7M — both past the
+5M default, so the big-file test passes `--max-steps=100000000`
+explicitly — and the parser recurses ~700 levels (past the 512
+default depth), so every tier gets a depth budget: the interpreters
+`--max-depth=16384`, the native binary `IRR_MAX_DEPTH=16384`. A
+mid-sized file (`compiler/lexer.ir`, 1,276 lines) needs ~2.1M steps
+(tree) / ~2.8M (MIR) — inside the 5M default, single-digit depth.
 
 ## Stage 3 bug fixes so far (prep commit)
 

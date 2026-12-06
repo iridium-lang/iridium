@@ -1,6 +1,6 @@
 -- parse-driver.ir — Stage 3 differential driver for compiler/parser.ir.
 --
---   usage: parse-driver FILE
+--   usage: parse-driver FILE [quiet]
 --
 -- Reads FILE (from os.args), lexes and parses it with
 -- compiler/parser.ir (which uses compiler/lexer.ir through a memoized
@@ -44,12 +44,18 @@ local sm = span.smap_new()
 local id = span.smap_load(sm, path, src)
 local p = P.parse(id, src)
 
-P.stable_lines(p)
-local i = 1
-local n = P.line_count(p)
-while i <= n do
-    print(P.line_at(p, i))
-    i += 1
+-- the optional second argument "quiet" skips printing the dump (the
+-- parse still happens) — used by the Stage 3 performance measurement
+-- to time the parser without stdout volume; the harness never passes
+-- it
+if args[2] ~= "quiet" then
+    P.stable_lines(p)
+    local i = 1
+    local n = P.line_count(p)
+    while i <= n do
+        print(P.line_at(p, i))
+        i += 1
+    end
 end
 
 local diags = P.make_diags(p)
