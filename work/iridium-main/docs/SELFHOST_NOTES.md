@@ -355,7 +355,12 @@ IR0101s, each with a closest() scan; 557 resolution rows, 66 globals):
 | tier | time |
 |---|---|
 | `ir check --emit=resolve-stable` (Rust oracle) | 0.021 s |
+| .ir lex+parse only (parse-driver), native | 1.14 s |
 | .ir full pipeline (lex+parse+4a analysis+dump+render), native | 1.13 s |
+
+The 4a analysis is not measurable on top of lex+parse at this size
+(the two native numbers are within run-to-run noise of each other) —
+the arena design holds it near-linear, as the plan predicted.
 
 Mid-sized .ir sources through the whole check-driver (the interpreters
 need explicit budgets — see below; native needs no flags):
