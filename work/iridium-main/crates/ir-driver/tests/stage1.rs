@@ -304,3 +304,128 @@ fn span_golden_empty_source() {
 fn span_golden_newlines_only() {
     run_span_golden("span_newlines", "\n\n\n");
 }
+
+// ---------------------------------------------------------------------------
+// compiler/diag.ir — golden diagnostic-rendering tests
+// ---------------------------------------------------------------------------
+//
+// tests/selfhost/stage1-diag.ir builds a fixed set of diagnostics
+// (labels, secondary labels, child snippets, suggestions, ICEs,
+// multi-line spans, far-apart gaps, warnings) against three sources
+// and prints render_all for five groups. The expected output is
+// computed HERE, live, with crates/ir-diag (ColorMode::Never) — the
+// Rust implementation is the oracle, so any divergence in the
+// rendered text or the summary lines fails on every tier.
+
+/// The oracle: the same output the .ir driver must produce, computed
+/// with the Rust diag crate. Mirrors stage1-diag.ir group for group.
+fn diag_golden() -> String {
+    use ir_diag::{Applicability, ColorMode, Diagnostic, Level};
+
+    let src_a = "local a = { 1, 2, 3 }\nlocal b = a\nprint(a[1])\n";
+    let src_b = "if x then\n  y()\nend\n";
+    let src_c = "l1\nl2\nl3\nl4\nl5\nl6\n";
+    let mut sm = ir_span::SourceMap::new();
+    let fa = sm.load("main.ir", src_a);
+    let fb = sm.load("m.ir", src_b);
+    let fc = sm.load("g.ir", src_c);
+
+    let mut out = String::new();
+
+    // group 1: four errors together (plural summary)
+    let d1 = Diagnostic::error(
+        ir_diag::code::USE_AFTER_MOVE,
+        "`a` was moved to `b` and can no longer be used",
+        ir_span::Span::new(fa, 40, 41),
+    )
+    .label("`a` is used here after the move")
+    .secondary(
+        ir_span::Span::new(fa, 32, 33),
+        "`a` is moved here (tables are not copied automatically)",
+    )
+    .help("if you need both, copy it: `local b = copy(a)`");
+    let d2 = Diagnostic::error(
+        ir_diag::code::USE_AFTER_MOVE,
+        "moved",
+        ir_span::Span::new(fa, 40, 41),
+    )
+    .help("copy it")
+    .suggest(
+        ir_span::Span::new(fa, 32, 33),
+        "copy(a)",
+        Applicability::MachineApplicable,
+        "use `copy(a)`",
+    );
+    let d3 = Diagnostic::error(
+        ir_diag::code::UNDEFINED_VARIABLE,
+        "`x` is not defined",
+        ir_span::Span::new(fa, 0, 1),
+    )
+    .child(ir_span::Span::new(fa, 22, 27), "`b` is declared here");
+    let mut d4 = Diagnostic::error(
+        ir_diag::code::ICE,
+        "unexpected token kind",
+        ir_span::Span::new(fa, 12, 13),
+    );
+    d4.level = Level::Ice;
+    out.push_str(&ir_diag::render_all(&[d1, d2, d3, d4], &sm, ColorMode::Never));
+    out.push('\n'); // print() appends exactly one newline
+
+    // group 2: one error (singular summary) — the multi-line span
+    let d5 = Diagnostic::error(
+        ir_diag::code::MISSING_END,
+        "test",
+        ir_span::Span::new(fb, 0, 20),
+    );
+    out.push_str(&ir_diag::render_all(&[d5], &sm, ColorMode::Never));
+    out.push('\n');
+
+    // group 3: labels six lines apart — the `...` gap line
+    let d6 = Diagnostic::error(
+        ir_diag::code::UNEXPECTED_TOKEN,
+        "far apart",
+        ir_span::Span::new(fc, 15, 16),
+    )
+    .secondary(ir_span::Span::new(fc, 0, 1), "starts here");
+    out.push_str(&ir_diag::render_all(&[d6], &sm, ColorMode::Never));
+    out.push('\n');
+
+    // group 4: two warnings only (plural warning summary)
+    let w1 = Diagnostic::warning(
+        ir_diag::code::UNUSED_VARIABLE,
+        "`x` is assigned but never used",
+        ir_span::Span::new(fa, 6, 7),
+    );
+    let w2 = Diagnostic::warning(
+        ir_diag::code::UNREACHABLE_CODE,
+        "unreachable code after `return`",
+        ir_span::Span::new(fa, 34, 39),
+    );
+    out.push_str(&ir_diag::render_all(&[w1, w2], &sm, ColorMode::Never));
+    out.push('\n');
+
+    // group 5: one warning (singular warning summary)
+    let w3 = Diagnostic::warning(
+        ir_diag::code::SHADOWED_VARIABLE,
+        "`a` shadows an outer binding",
+        ir_span::Span::new(fb, 6, 7),
+    );
+    out.push_str(&ir_diag::render_all(&[w3], &sm, ColorMode::Never));
+    out.push('\n');
+
+    out
+}
+
+#[test]
+fn diag_golden_rendering_matches_rust() {
+    let dir = Dir::new("diag_golden");
+    stage1_compiler_dir(&dir);
+    selfhost_driver(&dir, "stage1-diag.ir");
+    let (tree, _, _) = three_tiers(&dir, "stage1-diag.ir");
+    assert_eq!(tree.code, 0, "stderr: {}", tree.stderr);
+    assert_eq!(
+        tree.stdout,
+        diag_golden(),
+        "self-hosted diagnostic rendering differs from the Rust implementation"
+    );
+}

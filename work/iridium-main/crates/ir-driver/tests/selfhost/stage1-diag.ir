@@ -1,0 +1,73 @@
+-- stage1-diag.ir — Stage 1 golden driver for compiler/diag.ir.
+--
+-- Builds a fixed set of diagnostics against three sources and prints
+-- render_all for five groups (errors with every feature: labels,
+-- secondary labels, child snippets, suggestions, ICEs, multi-line
+-- spans, far-apart gaps; then warning-only groups for the summary
+-- lines). The Rust test (crates/ir-driver/tests/stage1.rs) builds
+-- the same diagnostics with crates/ir-diag and renders with
+-- ColorMode::Never; the outputs must match byte for byte on all
+-- three tiers.
+--
+-- The driver requires only compiler/diag (which requires
+-- compiler/span once); a direct require of span here would load it a
+-- second time, and this compiler inlines a module per require site —
+-- two copies of one module cross-wire the span-keyed analysis tables.
+
+local D = require("./compiler/diag")
+
+local src_a = "local a = { 1, 2, 3 }\nlocal b = a\nprint(a[1])\n"
+local src_b = "if x then\n  y()\nend\n"
+local src_c = "l1\nl2\nl3\nl4\nl5\nl6\n"
+
+local sm = D.smap_new()
+local fa = D.smap_load(sm, "main.ir", src_a)
+local fb = D.smap_load(sm, "m.ir", src_b)
+local fc = D.smap_load(sm, "g.ir", src_c)
+
+-- group 1: four errors together (plural summary)
+-- (a) ir-diag's own renders_rustc_shape case: primary + secondary
+--     label + help
+local d1 = D.error(D.USE_AFTER_MOVE, "`a` was moved to `b` and can no longer be used", fa, 40, 41)
+D.label(d1, "`a` is used here after the move")
+D.secondary(d1, fa, 32, 33, "`a` is moved here (tables are not copied automatically)")
+D.help(d1, "if you need both, copy it: `local b = copy(a)`")
+-- (b) a machine-applicable suggestion
+local d2 = D.error(D.USE_AFTER_MOVE, "moved", fa, 40, 41)
+D.help(d2, "copy it")
+D.suggest(d2, fa, 32, 33, "copy(a)", D.MACHINE_APPLICABLE, "use `copy(a)`")
+-- (c) a child snippet pointing at a declaration site
+local d3 = D.error(D.UNDEFINED_VARIABLE, "`x` is not defined", fa, 0, 1)
+D.child(d3, fa, 22, 27, "`b` is declared here")
+-- (d) an internal compiler error
+local d4 = D.ice(D.ICE_CODE, "unexpected token kind", fa, 12, 13)
+local group1 = { d1 }
+table.insert(group1, d2)
+table.insert(group1, d3)
+table.insert(group1, d4)
+print(D.render_all(group1, sm))
+
+-- group 2: one error (singular summary) — the multi-line span case
+local d5 = D.error(D.MISSING_END, "test", fb, 0, 20)
+local group2 = { d5 }
+print(D.render_all(group2, sm))
+
+-- group 3: labels six lines apart — the `...` gap line
+local d6 = D.error(D.UNEXPECTED_TOKEN, "far apart", fc, 15, 16)
+D.secondary(d6, fc, 0, 1, "starts here")
+local group3 = { d6 }
+print(D.render_all(group3, sm))
+
+-- group 4: two warnings only (plural warning summary)
+local w1 = D.warning(D.UNUSED_VARIABLE, "`x` is assigned but never used", fa, 6, 7)
+local w2 = D.warning(D.UNREACHABLE_CODE, "unreachable code after `return`", fa, 34, 39)
+local group4 = { w1 }
+table.insert(group4, w2)
+print(D.render_all(group4, sm))
+
+-- group 5: one warning (singular warning summary)
+local w3 = D.warning(D.SHADOWED_VARIABLE, "`a` shadows an outer binding", fb, 6, 7)
+local group5 = { w3 }
+print(D.render_all(group5, sm))
+
+os.exit(0)
