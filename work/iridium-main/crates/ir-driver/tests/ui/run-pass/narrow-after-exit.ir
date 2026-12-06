@@ -1,0 +1,63 @@
+-- SPEC §2.5: an early-exit guard narrows for the rest of the block.
+-- `if x == nil then return/break/continue end` cannot fall through,
+-- so below the guard x is known non-nil (same for os.exit, which
+-- never returns).
+
+local xs = { 10, 20 }
+
+-- return guard (trailing `return <value>` lives in Block::ret)
+function first_or(n: int[]): int
+    local v = n[3]
+    if v == nil then
+        return -1
+    end
+    return v * 2
+end
+print(first_or(xs))
+print(first_or({ 3, 4, 5 }))
+
+-- bare `return` as a mid-block statement
+function twice_or_zero(n: int[]): int
+    local v = n[1]
+    if v == nil then
+        return 0
+    end
+    local r = v + v
+    return r
+end
+print(twice_or_zero({}))
+print(twice_or_zero({ 7 }))
+
+-- break guard inside a while body
+local total = 0
+local i = 1
+while i <= 3 do
+    local v = xs[i]
+    if v == nil then
+        break
+    end
+    total += v
+    i += 1
+end
+print(total)
+
+-- continue guard inside a numeric for body
+local sum = 0
+for j = 1, 4 do
+    local v = xs[j]
+    if v == nil then
+        continue
+    end
+    sum += v
+end
+print(sum)
+
+-- tonumber + early-exit guard (the Stage 0 idiom)
+function parse_height(text: string): float
+    local n = tonumber(text)
+    if n == nil then
+        return 0.0
+    end
+    return n
+end
+print(parse_height("1.5") + parse_height("x"))

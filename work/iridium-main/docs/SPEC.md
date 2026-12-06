@@ -180,6 +180,23 @@ is needed. A `T?` value flows into: comparisons against nil, `or`
 fallback (`x or 0`), or must be narrowed first. Using `T?` where `T` is
 needed is IR0420 with a suggested `if x ~= nil then` or `x or default`.
 
+Narrowing is flow-sensitive. Two forms narrow a `T?` binding to `T`:
+
+- **Guard arm**: inside `if x ~= nil then ... end` (and in the `else`
+  arm of `if x == nil then ... end`), `x` is `T`.
+- **Early-exit guard**: `if x == nil then return end` — the first arm
+  cannot fall through, so reaching past the `end` means the condition
+  was false and `x` is `T` for the rest of the enclosing block. The
+  same holds when the arm ends in `break`, `continue` or `os.exit`:
+  those statements never continue the block, so control below the
+  guard implies `x ~= nil`.
+
+Assigning to the binding (or re-declaring it) discards the narrowing:
+the new value may be nil again, and the binding reverts to its
+declared type until narrowed once more. Only the direct `x == nil` /
+`x ~= nil` comparison of a simple name is narrowed (no `and`/`or`
+combinations, no field or index expressions) in Phase 1.
+
 ### 2.6 Enums, `is`, exhaustiveness
 
 ```lua

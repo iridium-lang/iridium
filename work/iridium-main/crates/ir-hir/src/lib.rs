@@ -439,4 +439,72 @@ mod tests {
         // (loop vars are in the chunk's global table for Phase 1; not asserted)
         let _ = v;
     }
+
+    // ---- SPEC §2.5: nil-narrowing after an early-exit guard ----
+
+    /// `if x == nil then return end` narrows x for the rest of the
+    /// block: reaching past the guard means the condition was false.
+    #[test]
+    fn early_exit_return_narrows_nil() {
+        let src = "local xs = { 1, 2 }\nlocal v = xs[3]\nif v == nil then\n    return\nend\nprint(v + 1)\n";
+        let (_, d) = run(src);
+        assert!(d.is_empty(), "{d:#?}");
+    }
+
+    /// A trailing `return <value>` is a `Block::ret`, not a statement —
+    /// it must narrow exactly like a bare `return`. (The call site is
+    /// what pins the parameter to `int[]` in the final round.)
+    #[test]
+    fn early_exit_return_value_narrows_nil() {
+        let src = "function first_or(xs: int[]): int\n    local v = xs[3]\n    if v == nil then\n        return -1\n    end\n    return v * 2\nend\nprint(first_or({ 1, 2 }))\n";
+        let (_, d) = run(src);
+        assert!(d.is_empty(), "{d:#?}");
+    }
+
+    /// `if x == nil then os.exit(n) end` narrows too: os.exit never
+    /// returns (SPEC §13).
+    #[test]
+    fn early_exit_os_exit_narrows_nil() {
+        let src = "local xs = { 1, 2 }\nlocal v = xs[3]\nif v == nil then\n    os.exit(3)\nend\nprint(v + 1)\n";
+        let (_, d) = run(src);
+        assert!(d.is_empty(), "{d:#?}");
+    }
+
+    /// `break` and `continue` guards narrow the rest of the loop body.
+    #[test]
+    fn early_exit_break_continue_narrows_nil() {
+        let src = "local xs = { 1, 2 }\nlocal i = 1\nwhile i <= 3 do\n    local v = xs[i]\n    if v == nil then\n        break\n    end\n    print(v + 1)\n    i += 1\nend\n";
+        let (_, d) = run(src);
+        assert!(d.is_empty(), "{d:#?}");
+        let src = "local xs = { 1, 2 }\nlocal sum = 0\nfor j = 1, 4 do\n    local v = xs[j]\n    if v == nil then\n        continue\n    end\n    sum += v\nend\nprint(sum)\n";
+        let (_, d) = run(src);
+        assert!(d.is_empty(), "{d:#?}");
+    }
+
+    /// A guard that only *prints* (does not exit) narrows nothing:
+    /// control falls through with x still nil-able.
+    #[test]
+    fn non_exiting_guard_does_not_narrow() {
+        let src = "local xs = { 1, 2 }\nlocal v = xs[3]\nif v == nil then\n    print(\"nil\")\nend\nprint(v + 1)\n";
+        let (_, d) = run(src);
+        assert!(codes(&d).contains(&code::BAD_OPERATION), "{d:#?}");
+    }
+
+    /// Reassigning the narrowed variable invalidates the narrowing:
+    /// the new value may be nil again.
+    #[test]
+    fn reassignment_invalidates_early_exit_narrowing() {
+        let src = "local xs = { 1, 2 }\nlocal v = xs[3]\nif v == nil then\n    return\nend\nv = xs[3]\nprint(v + 1)\n";
+        let (_, d) = run(src);
+        assert!(codes(&d).contains(&code::BAD_OPERATION), "{d:#?}");
+    }
+
+    /// A second `local v` shadowing the narrowed global reuses the
+    /// slot; its (possibly nil) value must not inherit the narrowing.
+    #[test]
+    fn shadowing_local_invalidates_early_exit_narrowing() {
+        let src = "local xs = { 1, 2 }\nlocal v = xs[3]\nif v == nil then\n    return\nend\nlocal v = xs[2]\nprint(v + 1)\n";
+        let (_, d) = run(src);
+        assert!(codes(&d).contains(&code::BAD_OPERATION), "{d:#?}");
+    }
 }

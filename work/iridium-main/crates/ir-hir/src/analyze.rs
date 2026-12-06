@@ -144,8 +144,13 @@ struct Cx {
     /// so function ids stay stable).
     local_fn_decls: BTreeMap<ir_span::SpanKey, FuncId>,
     /// Flow narrowing (SPEC §2.5): inside `if x ~= nil then`, `x`'s
-    /// type is `T` instead of `T?`. One frame per narrowed scope;
-    /// pushed by check_stmt's If/While/Repeat arms, popped after.
+    /// type is `T` instead of `T?`. Two kinds of frames, same stack:
+    /// scope frames (pushed by check_stmt's If/While/Repeat arms,
+    /// popped when the arm ends) and rest-of-block frames (pushed by
+    /// check_block after an early-exit guard `if x == nil then return
+    /// end`, popped when the enclosing block ends). Assigning to or
+    /// re-declaring a binding removes its entry from every frame
+    /// (the "not nil here" fact is about the old value).
     narrow: Vec<BTreeMap<(Option<FuncId>, LocalIdx), Ty>>,
 }
 
@@ -208,6 +213,21 @@ impl Cx {
             .expect("scope stack")
             .moved
             .remove(name);
+    }
+
+    /// Drop all flow narrowing (SPEC §2.5) for the binding `res`.
+    /// Assigning to a variable, or re-declaring its slot, replaces the
+    /// value: the old "not nil here" fact no longer holds, and the
+    /// binding is back to its declared (maybe nil-able) type.
+    fn clear_narrow(&mut self, res: &Res) {
+        let key = match res {
+            Res::Local(f, i) => (Some(*f), *i),
+            Res::Global(i) => (None, *i),
+            _ => return,
+        };
+        for frame in &mut self.narrow {
+            frame.remove(&key);
+        }
     }
 
     fn key(&self, span: Span) -> ir_span::SpanKey {
@@ -628,15 +648,77 @@ fn arg_type_via_tables(cx: &Cx, arg: &a::Expr) -> Option<Ty> {
 
 fn check_block(cx: &mut Cx, block: &a::Block) {
     cx.push_scope();
+    // Narrowing frames pushed by early-exit guards (SPEC §2.5:
+    // `if x == nil then return end` and friends) stay live for the
+    // REST of this block: reaching past the guard means the condition
+    // was false, so x is not nil below it. Popped when the block ends.
+    let mut held_narrow_frames = 0usize;
     for stmt in &block.stmts {
         check_stmt(cx, stmt);
+        if let Some(n) = early_exit_narrowing(cx, stmt) {
+            cx.narrow.push(n);
+            held_narrow_frames += 1;
+        }
     }
     if let Some(ret) = &block.ret {
         for v in &ret.values {
             check_expr(cx, v);
         }
     }
+    for _ in 0..held_narrow_frames {
+        cx.narrow.pop();
+    }
     cx.pop_scope();
+}
+
+/// Does executing this statement never fall through to the next one?
+/// `return`, `break` and `continue` leave the enclosing construct;
+/// `os.exit(code)` terminates the process (SPEC §13). Code after such
+/// a statement is dead but still checked, so the whole block cannot
+/// reach its end.
+fn stmt_unconditionally_exits(cx: &Cx, s: &a::Stmt) -> bool {
+    use a::Stmt as S;
+    match s {
+        S::Return(_) | S::Break(_) | S::Continue(_) => true,
+        // `os.exit` never returns — but only the real std function
+        // counts: a user record field or local named `os.exit` is an
+        // ordinary call that may return.
+        S::Expr(a::Expr::Call { func, .. }) => {
+            matches!(cx.get_res(func.span()), Some(Res::Std(StdFn::OsExit)))
+        }
+        _ => false,
+    }
+}
+
+/// Can this block complete and fall through to whatever follows it?
+/// False when any top-level statement (or the trailing `return`, kept
+/// in `Block::ret`) unconditionally exits.
+fn block_unconditionally_exits(cx: &Cx, block: &a::Block) -> bool {
+    if block.ret.is_some() {
+        return true;
+    }
+    block.stmts.iter().any(|s| stmt_unconditionally_exits(cx, s))
+}
+
+/// SPEC §2.5 flow narrowing after an early-exit guard: an `if` whose
+/// first arm tests `x == nil` (or `not (x ~= nil)`) and whose first
+/// arm cannot fall through (it returns, breaks, continues or calls
+/// os.exit) proves `x ~= nil` for the rest of the enclosing block —
+/// control only reaches past the `end` when the condition was false.
+fn early_exit_narrowing(
+    cx: &Cx,
+    s: &a::Stmt,
+) -> Option<BTreeMap<(Option<FuncId>, LocalIdx), Ty>> {
+    if let a::Stmt::If { arms, .. } = s {
+        if let Some((c, b)) = arms.first() {
+            if block_unconditionally_exits(cx, b) {
+                // the INVERSE of the condition holds past the `if`:
+                // x == nil is false, so x is the inner type T.
+                return narrow_from_cond(cx, c, true);
+            }
+        }
+    }
+    None
 }
 
 fn check_stmt(cx: &mut Cx, stmt: &a::Stmt) {
@@ -838,6 +920,11 @@ fn check_stmt(cx: &mut Cx, stmt: &a::Stmt) {
                     None => {
                         // main chunk: reuse the hoisted global if present
                         if let Some(Res::Global(idx)) = cx.lookup_global(&n.name) {
+                            // the slot is re-bound (a second top-level
+                            // `local v` shadows the first): any flow
+                            // narrowing on the old value is stale —
+                            // the new value may be nil again.
+                            cx.clear_narrow(&Res::Global(idx));
                             cx.globals[idx].ty = ty.clone();
                             Res::Global(idx)
                         } else {
@@ -866,6 +953,10 @@ fn check_stmt(cx: &mut Cx, stmt: &a::Stmt) {
                 // type-flow: assignment updates the local's type if Unknown
                 if let a::Expr::Var(n) = t {
                     if let Some(res) = cx.lookup(&n.name) {
+                        // assignment replaces the value: any flow
+                        // narrowing ("x is not nil here") on the old
+                        // value is gone — the new one may be nil again
+                        cx.clear_narrow(&res);
                         if let Res::Local(f, idx) = res {
                             if let Some(v) = values.first() {
                                 let vt = cx.expr_ty(v).unwrap_or(Ty::Unknown);
