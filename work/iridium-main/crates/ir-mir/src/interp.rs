@@ -171,13 +171,16 @@ pub struct MirVm<'a> {
     prog: &'a MirProgram,
     #[allow(dead_code)]
     an: &'a Analysis,
+    /// The main chunk's EXECUTION view (`lower::main_for_execution`):
+    /// its global slots are rewritten to `Place::Global`, so the
+    /// chunk addresses the store below exactly like function bodies
+    /// do. The analyses ran on the un-rewritten lowering.
+    main_fn: MirFn,
     print: RefCell<&'a mut dyn FnMut(&str)>,
-    /// The chunk-global store (Phase 8). Function bodies address
-    /// globals as `Place::Global(i)`; the main chunk's frame slots
-    /// 0..n_globals ARE the same storage — `BindGlobal` publishes
-    /// them at entry and every main-chunk write to a global slot is
-    /// mirrored here (see `sync_global`), so both views stay
-    /// consistent no matter which piece of code touched the value.
+    /// The chunk-global store (Phase 8) — the ONE storage for chunk
+    /// globals on this tier: the main chunk and every function body
+    /// read and write it through `Place::Global(i)`, exactly like the
+    /// tree interpreter's globals table.
     globals: RefCell<Vec<Value>>,
     alloc_sites: RefCell<BTreeMap<usize, AllocSite>>,
     steps: Cell<u64>,
@@ -198,9 +201,11 @@ impl<'a> MirVm<'a> {
         an: &'a Analysis,
         print: &'a mut dyn FnMut(&str),
     ) -> MirVm<'a> {
+        let main_fn = crate::lower::main_for_execution(prog);
         MirVm {
             prog,
             an,
+            main_fn,
             print: RefCell::new(print),
             globals: RefCell::new(vec![Value::Nil; prog.n_globals]),
             alloc_sites: RefCell::new(BTreeMap::new()),
@@ -832,7 +837,13 @@ impl<'a> MirVm<'a> {
             };
             return Err(self.recursion_panic(&name, call_span));
         }
-        let fn_ = &self.prog.funcs[fid];
+        // the main chunk runs from its EXECUTION view (global slots as
+        // Place::Global — see lower::main_for_execution)
+        let fn_: &MirFn = if fid == self.prog.main {
+            &self.main_fn
+        } else {
+            &self.prog.funcs[fid]
+        };
         let mut frame = Frame {
             slots: vec![Value::Nil; fn_.local_names.len()],
         };
@@ -894,34 +905,7 @@ impl<'a> MirVm<'a> {
         match s {
             Stmt::Assign { place, value, .. } => {
                 let v = self.eval_operand(value, f, fn_)?;
-                // main-chunk global slots alias the store: a write to
-                // Local(i) in main IS a write to globals[i] (mirror
-                // before write_place takes the value)
-                let mirror = if std::ptr::eq(fn_, &self.prog.funcs[self.prog.main]) {
-                    match place {
-                        Place::Local(l) if *l < self.prog.n_globals => Some((*l, v.clone())),
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
                 self.write_place(place, v, f, fn_)?;
-                if let Some((l, v2)) = mirror {
-                    let mut g = self.globals.borrow_mut();
-                    if g.len() <= l {
-                        g.resize(l + 1, Value::Nil);
-                    }
-                    g[l] = v2;
-                }
-            }
-            Stmt::BindGlobal { idx, .. } => {
-                // main prologue: publish slot idx into the store
-                let v = f.slots.get(*idx).cloned().unwrap_or(Value::Nil);
-                let mut g = self.globals.borrow_mut();
-                if g.len() <= *idx {
-                    g.resize(*idx + 1, Value::Nil);
-                }
-                g[*idx] = v;
             }
             Stmt::GetField { place, base, field, span } => {
                 let b = self.read_place(base, f, fn_)?;

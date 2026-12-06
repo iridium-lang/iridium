@@ -39,11 +39,133 @@ pub struct MirProgram {
     /// Function id -> MIR function index (identical order, but main is
     /// appended last as `funcs[len]`).
     pub main: usize,
-    /// Number of chunk globals (the main chunk's slots 0..N). Function
-    /// bodies address them as `Place::Global(i)`; the store is filled
-    /// by the main prologue (`Stmt::BindGlobal`) and kept live by the
-    /// executor for the whole run. Phase 8.
+    /// Number of chunk globals (the main chunk's slots 0..N).
+    /// Function bodies address them as `Place::Global(i)`; the main
+    /// chunk's execution view (see [`main_for_execution`]) rewrites
+    /// its own global slots to `Global` places too, so every tier
+    /// addresses the one runtime store. Phase 8.
     pub n_globals: usize,
+}
+
+/// The main chunk's EXECUTION view: a copy of the lowered chunk in
+/// which every `Place::Local(i)` with `i < n_globals` is rewritten to
+/// `Place::Global(i)`, recursively through field/index projections
+/// and copy/move operands.
+///
+/// Why a rewrite instead of lowering globals as `Global` places from
+/// the start: the MIR analyses (partial moves, borrow conflicts,
+/// iterator invalidation, drop elaboration, definite init) reason
+/// about the chunk's globals as its `Local` slots — the lowering
+/// keeps that shape, the analyses run on it, and only the executors
+/// (the MIR interpreter and the native backend) swap in this view.
+/// `--emit=mir` prints the un-rewritten program.
+///
+/// This closes a three-tier divergence: main-chunk writes used to
+/// live in main's frame slots and were *mirrored* into the global
+/// store (one direction only), so a function mutating a global was
+/// invisible to the chunk and vice versa, and a move out of a global
+/// poisoned the slot but not the store — while the tree interpreter
+/// has always treated the globals table as the single source of
+/// truth. After the rewrite all three tiers do exactly that.
+pub fn main_for_execution(prog: &MirProgram) -> MirFn {
+    let mut f = prog.funcs[prog.main].clone();
+    let n = prog.n_globals;
+    for blk in f.blocks.iter_mut() {
+        for s in blk.stmts.iter_mut() {
+            rewrite_stmt_places(s, n);
+        }
+        match &mut blk.term {
+            Term::Branch { cond, .. } => rewrite_operand(cond, n),
+            Term::Return(Some(v), _) => rewrite_operand(v, n),
+            Term::Goto(..) | Term::Return(None, _) | Term::Abort(..) => {}
+        }
+    }
+    f
+}
+
+/// Rewrite one statement's places (write targets, read bases,
+/// operands). The match is exhaustive so a future `Stmt` variant
+/// fails the build until it is taught to the execution view.
+fn rewrite_stmt_places(s: &mut Stmt, n_globals: usize) {
+    match s {
+        Stmt::Assign { place, value, .. } => {
+            rewrite_place(place, n_globals);
+            rewrite_operand(value, n_globals);
+        }
+        Stmt::GetField { place, base, .. } => {
+            rewrite_place(place, n_globals);
+            rewrite_place(base, n_globals);
+        }
+        Stmt::GetIndex { place, base, index, .. } => {
+            rewrite_place(place, n_globals);
+            rewrite_place(base, n_globals);
+            rewrite_operand(index, n_globals);
+        }
+        Stmt::SetField { base, value, .. } => {
+            rewrite_place(base, n_globals);
+            rewrite_operand(value, n_globals);
+        }
+        Stmt::SetIndex { base, index, value, .. } => {
+            rewrite_place(base, n_globals);
+            rewrite_operand(index, n_globals);
+            rewrite_operand(value, n_globals);
+        }
+        Stmt::Bin { place, lhs, rhs, .. }
+        | Stmt::Concat { place, lhs, rhs, .. }
+        | Stmt::Cmp { place, lhs, rhs, .. } => {
+            rewrite_place(place, n_globals);
+            rewrite_operand(lhs, n_globals);
+            rewrite_operand(rhs, n_globals);
+        }
+        Stmt::Un { place, operand, .. } | Stmt::Len { place, operand, .. } => {
+            rewrite_place(place, n_globals);
+            rewrite_operand(operand, n_globals);
+        }
+        Stmt::DeepCopy { place, base, .. } => {
+            rewrite_place(place, n_globals);
+            rewrite_operand(base, n_globals);
+        }
+        Stmt::Array { place, items, .. } => {
+            rewrite_place(place, n_globals);
+            for o in items.iter_mut() {
+                rewrite_operand(o, n_globals);
+            }
+        }
+        Stmt::Record { place, fields, .. } => {
+            rewrite_place(place, n_globals);
+            for (_, o) in fields.iter_mut() {
+                rewrite_operand(o, n_globals);
+            }
+        }
+        Stmt::Drop(p, _) => rewrite_place(p, n_globals),
+        Stmt::Call { place, args, .. } => {
+            rewrite_place(place, n_globals);
+            for o in args.iter_mut() {
+                rewrite_operand(o, n_globals);
+            }
+        }
+        Stmt::Use(o, _) => rewrite_operand(o, n_globals),
+    }
+}
+
+fn rewrite_place(p: &mut Place, n_globals: usize) {
+    match p {
+        Place::Local(l) if *l < n_globals => *p = Place::Global(*l),
+        Place::Local(_) => {}
+        Place::Global(_) => {}
+        Place::Field { base, .. } => rewrite_place(base, n_globals),
+        Place::Index { base, index, .. } => {
+            rewrite_place(base, n_globals);
+            rewrite_place(index, n_globals);
+        }
+    }
+}
+
+fn rewrite_operand(o: &mut Operand, n_globals: usize) {
+    match o {
+        Operand::Copy(p) | Operand::Move(p) => rewrite_place(p, n_globals),
+        Operand::Const(_) => {}
+    }
 }
 
 /// Lower every function plus the top-level chunk. Panics are turned
@@ -158,16 +280,12 @@ fn lower_fn(
     b.finish()
 }
 
-/// The top-level chunk: globals are its locals. Its FIRST statements
-/// publish each global slot into the runtime global store
-/// (`Stmt::BindGlobal`), so function bodies — which address globals
-/// as `Place::Global` — read the same storage the chunk writes. After
-/// the prologue, chunk-local `Place::Local(i)` and the store's
-/// `Global(i)` alias the same value only through the executor keeping
-/// them in sync: chunk writes go to both (the executor's BindGlobal
-/// is re-executed per write is NOT needed — writes through `Assign`
-/// on a Local slot in main are mirrored by the executor: main's frame
-/// slots ARE the store; see interp.rs).
+/// The top-level chunk: globals are its locals (the analyses reason
+/// about them as `Local` slots). For EXECUTION, the executors swap in
+/// [`main_for_execution`]'s view, where those slots become
+/// `Place::Global` — the runtime global store — exactly how function
+/// bodies address them. No prologue is needed: the chunk's own
+/// assignments initialize the store through the same places.
 fn lower_chunk(an: &Analysis) -> MirFn {
     let mut slots = Slots::new();
     let mut param_ids: Vec<usize> = Vec::new();
@@ -176,10 +294,6 @@ fn lower_chunk(an: &Analysis) -> MirFn {
     }
     let _ = &mut param_ids;
     let mut b = Builder::new_main(an, slots, "main".to_string(), Vec::new());
-    // prologue: publish every global slot into the store
-    for (i, g) in an.program.globals.iter().enumerate() {
-        b.push_stmt(Stmt::BindGlobal { idx: i, span: g.span });
-    }
     b.block(&an.program.main, ROOT);
     b.finish()
 }

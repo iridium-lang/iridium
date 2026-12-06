@@ -350,12 +350,6 @@ struct FnCtx<'a, M: Module> {
     str_defs: Vec<(DataId, Vec<u8>)>,
     /// Return-value slot for the exit block.
     ret_slot: Option<StackSlot>,
-    /// True when compiling the main chunk: Assign writes to slots
-    /// 0..n_globals must mirror into the runtime global store (they
-    /// alias; function bodies see the store through Place::Global).
-    is_main: bool,
-    /// Number of chunk globals (valid when is_main).
-    n_globals: usize,
 }
 
 /// A local slot's Val address (Boxed kind only).
@@ -574,22 +568,57 @@ impl<'a, M: Module> FnCtx<'a, M> {
                 out
             }
             Operand::Move(p) => {
-                let v = self.place_ptr(b, p, key);
-                if let Place::Local(l) = p {
-                    if self.kind(*l) == SlotKind::Boxed {
-                        // poison the source slot: moved(site)
-                        let sp = p
-                            .span()
-                            .or_else(|| self.mir.local_spans.get(*l).copied())
+                match p {
+                    Place::Global(i) => {
+                        // moving out of a chunk global (function bodies
+                        // always did this; the main chunk's execution
+                        // view does too): gget yields a BORROWED value,
+                        // so the destination takes its own ref (clone),
+                        // and the store gets the moved marker — the old
+                        // ref releases inside gset. This is the MIR
+                        // interpreter's Move(Global) semantics exactly
+                        // (read + poison), which the tree tier has
+                        // always had through Res::Global.
+                        let borrowed = self.place_ptr(b, p, key);
+                        let owned = scratch_addr(self, b, key + 8);
+                        let f = self.rt_ref(b, Rt::Clone);
+                        b.ins().call(f, &[borrowed, owned]);
+                        let sp = self
+                            .mir
+                            .local_spans
+                            .get(*i)
+                            .copied()
                             .unwrap_or_else(Span::dummy);
                         let site = self.sites.intern(sp);
                         let site_v = i32imm(b, site);
-                        let dst = self.slot_addr(b, *l);
-                        let f = self.rt_ref(b, Rt::ValMoved);
-                        b.ins().call(f, &[site_v, dst]);
+                        let moved = scratch_addr(self, b, key + 9);
+                        let fm = self.rt_ref(b, Rt::ValMoved);
+                        b.ins().call(fm, &[site_v, moved]);
+                        let iv = b.ins().iconst(types::I64, *i as i64);
+                        let fs = self.rt_ref(b, Rt::GSet);
+                        b.ins().call(fs, &[iv, moved]);
+                        owned
                     }
+                    Place::Local(l) => {
+                        let v = self.place_ptr(b, p, key);
+                        if self.kind(*l) == SlotKind::Boxed {
+                            // poison the source slot: moved(site)
+                            let sp = p
+                                .span()
+                                .or_else(|| self.mir.local_spans.get(*l).copied())
+                                .unwrap_or_else(Span::dummy);
+                            let site = self.sites.intern(sp);
+                            let site_v = i32imm(b, site);
+                            let dst = self.slot_addr(b, *l);
+                            let f = self.rt_ref(b, Rt::ValMoved);
+                            b.ins().call(f, &[site_v, dst]);
+                        }
+                        v
+                    }
+                    // field/index moves poison through SetField/SetIndex
+                    // on the base place, not here
+                    Place::Field { .. } | Place::Index { .. } => self.place_ptr(b, p, key),
                 }
-                v
             }
         }
     }
@@ -716,40 +745,12 @@ fn hash_str(s: &str) -> u64 {
 fn emit_stmt<M: Module>(ctx: &mut FnCtx<'_, M>, b: &mut FunctionBuilder, s: &Stmt) {
     match s {
         Stmt::Assign { place, value, .. } => {
-            // main-chunk global slots alias the runtime store: the
-            // value must live in BOTH (the slot keeps the ref for
-            // later main-chunk reads; the store gets its own ref for
-            // function-body reads). operand_ptr yields an owned ref,
-            // so clone one for the store.
-            let mirror_global = if ctx.is_main {
-                match place {
-                    Place::Local(l) if *l < ctx.n_globals => Some(*l),
-                    _ => None,
-                }
-            } else {
-                None
-            };
+            // the main chunk compiles from its execution view (global
+            // slots as Place::Global — see lower::main_for_execution),
+            // so globals live ONLY in the runtime store here; there is
+            // no slot mirroring to keep in sync
             let v = ctx.operand_ptr(b, value, 100);
-            if let Some(g) = mirror_global {
-                let cloned = scratch_addr(ctx, b, 120);
-                let f = ctx.rt_ref(b, Rt::Clone);
-                b.ins().call(f, &[v, cloned]);
-                let iv = b.ins().iconst(types::I64, g as i64);
-                let fs = ctx.rt_ref(b, Rt::GSet);
-                b.ins().call(fs, &[iv, cloned]);
-            }
             ctx.write_place(b, place, v);
-        }
-        Stmt::BindGlobal { idx, .. } => {
-            // main prologue: publish slot idx into the store (clone:
-            // the slot keeps its own ref for later main-chunk reads)
-            let src = ctx.slot_addr(b, *idx);
-            let cloned = scratch_addr(ctx, b, 121);
-            let f = ctx.rt_ref(b, Rt::Clone);
-            b.ins().call(f, &[src, cloned]);
-            let iv = b.ins().iconst(types::I64, *idx as i64);
-            let fs = ctx.rt_ref(b, Rt::GSet);
-            b.ins().call(fs, &[iv, cloned]);
         }
         Stmt::GetField { place, base, field, span } => {
             let baddr = ctx.place_ptr(b, base, 100);
@@ -1391,8 +1392,6 @@ fn compile_fn<M: Module>(
         str_ids: std::collections::HashMap::new(),
         str_defs: Vec::new(),
         ret_slot: None,
-        is_main,
-        n_globals: if is_main { n_globals } else { 0 },
     };
 
     let mut fbc = FunctionBuilderContext::new();
@@ -1540,8 +1539,9 @@ fn compile_fn<M: Module>(
             }
         }
 
-        // main chunk: size the runtime global store before the body's
-        // BindGlobal prologue publishes the slot values (Phase 8)
+        // main chunk: size the runtime global store up front (the
+        // chunk's execution view and every function body address it
+        // through Place::Global; irrt_gset also grows on demand)
         if is_main && n_globals > 0 {
             let f = ctx.rt_ref(&mut b, Rt::GAlloc);
             let n = b.ins().iconst(types::I64, n_globals as i64);
@@ -1705,10 +1705,16 @@ pub fn compile_program<M: Module>(
     //    is the chunk since lower_program appends it)
     let main_idx = mir.main;
     let n_globals = mir.n_globals;
+    // The main chunk compiles from its EXECUTION view: its global
+    // slots are rewritten to Place::Global, so the chunk and every
+    // function body address the one runtime global store (mirroring
+    // the MIR interpreter and the tree interpreter's globals table).
+    let main_exec = ir_mir::lower::main_for_execution(mir);
     let mut defined_data: std::collections::HashSet<cranelift_module::DataId> =
         std::collections::HashSet::new();
     for (i, f) in mir.funcs.iter().enumerate() {
         let is_main = i == main_idx;
+        let f: &MirFn = if is_main { &main_exec } else { f };
         compile_fn(module, f, &user_fns, &mut sites, i, is_main, n_globals, &mut defined_data);
     }
 

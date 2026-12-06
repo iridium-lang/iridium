@@ -660,3 +660,53 @@ fn token_kind_table_matches_rust() {
         "self-hosted token kind table differs from the Rust Tok enum"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Stage 2 (prep): the chunk-global store is one storage on every tier
+// ---------------------------------------------------------------------------
+
+/// Functions mutating chunk globals must be visible to the chunk (and
+/// every other function) on all three tiers. Before the fix, the MIR
+/// and native tiers kept main's globals in its frame slots and only
+/// mirrored chunk writes INTO the store (one direction), so a
+/// function's write was invisible: this program printed 0 on MIR and
+/// native, 3 on the tree interpreter.
+#[test]
+fn global_writes_cross_functions_on_every_tier() {
+    let dir = Dir::new("global_writes");
+    dir.write(
+        "prog.ir",
+        "n = 0\nfunction bump()\n    n += 1\nend\nbump()\nbump()\nbump()\nprint(tostring(n))\n",
+    );
+    let (tree, mir, native) = three_tiers(&dir, "prog.ir");
+    assert_eq!(tree.code, 0, "stderr: {}", tree.stderr);
+    assert_eq!(tree.stdout, "3\n");
+    assert_eq!(mir.stdout, "3\n", "MIR tier lost function writes to globals");
+    assert_eq!(native.stdout, "3\n", "native tier lost function writes to globals");
+}
+
+/// Moving a global inside a function poisons the GLOBAL STORE on every
+/// tier (the tree always did through Res::Global); the later use is a
+/// use-after-move panic. Compared by exit code only: the runtime
+/// IR0382 rendering still points MIR/native at the declaration span
+/// while the tree uses the move/use spans — a known, separate
+/// divergence (no move-panic case is in ui/panics for that reason).
+#[test]
+fn global_move_poisons_the_store_on_every_tier() {
+    let dir = Dir::new("global_move");
+    dir.write(
+        "prog.ir",
+        "local xs = { 1, 2, 3 }\nfunction take(): int\n    local sink = xs\n    return #sink\nend\nprint(tostring(take()))\nprint(tostring(#xs))\n",
+    );
+    // exit codes only (see the test's doc comment for why stderr is
+    // not compared); stdout stops at the panic on every tier
+    let tree = run_interp(dir.path(), "prog.ir", false);
+    let mir = run_interp(dir.path(), "prog.ir", true);
+    let native = run_native(dir.path(), "prog.ir");
+    assert_eq!(tree.code, 101, "tree stderr: {}", tree.stderr);
+    assert_eq!(tree.stdout, "3\n");
+    assert_eq!(mir.code, 101, "MIR tier did not see the poisoned global store");
+    assert_eq!(mir.stdout, "3\n");
+    assert_eq!(native.code, 101, "native tier did not see the poisoned global store");
+    assert_eq!(native.stdout, "3\n");
+}

@@ -82,7 +82,7 @@ pub fn stable_escape(s: &str) -> String {
 
 /// One dump line for a token (no trailing newline), per the module
 /// documentation.
-pub fn stable_line(t: &Token) -> String {
+pub fn stable_line(t: &crate::Token) -> String {
     use crate::Tok;
     let head = format!("{} {} {}", t.tok.stable_name(), t.span.lo, t.span.hi);
     match &t.tok {
@@ -114,9 +114,16 @@ mod tests {
     fn stable_dump_shape() {
         assert_eq!(dump(""), "Eof 0 0\n");
         assert_eq!(dump("x"), "Ident 0 1 x\nEof 1 1\n");
+        // the trailing Newline is dropped before Eof (run()'s trim),
+        // so the dump is exactly five lines
         assert_eq!(
             dump("local x = 1.5\n"),
-            "Local 0 5\nIdent 6 7 x\nAssign 8 9\nFloat 10 12 1.5\nNewline 12 13\nEof 13 13\n"
+            "Local 0 5\nIdent 6 7 x\nAssign 8 9\nFloat 10 13 1.5\nEof 14 14\n"
+        );
+        // interior newlines survive (one per run)
+        assert_eq!(
+            dump("a\n\nb"),
+            "Ident 0 1 a\nNewline 1 2\nIdent 3 4 b\nEof 4 4\n"
         );
     }
 
@@ -127,9 +134,20 @@ mod tests {
             dump("\"a\\nb\\t\\\"\\\\é\""),
             "Str 0 14 \"a\\nb\\t\\\"\\\\é\"\nEof 14 14\n"
         );
+        // an invalid escape pushes nothing to the value (it only
+        // produces a diagnostic, which the dump does not carry)
         assert_eq!(
             dump("'\\1'"),
-            "Str 0 4 \"\\u{1}\"\nEof 4 4\n"
+            "Str 0 4 \"\"\nEof 4 4\n"
+        );
+        // \\u{h} escapes cover the control-code points
+        assert_eq!(
+            dump("'\\u{1}'"),
+            "Str 0 7 \"\\u{1}\"\nEof 7 7\n"
+        );
+        assert_eq!(
+            dump("'\\u{7f}'"),
+            "Str 0 8 \"\\u{7f}\"\nEof 8 8\n"
         );
     }
 

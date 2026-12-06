@@ -42,9 +42,12 @@ pub type BlockId = usize;
 pub enum Place {
     /// A local slot.
     Local(LocalId),
-    /// A chunk global slot. Only produced when lowering FUNCTION
-    /// bodies (the main chunk's slots 0..N ARE the globals, so it
-    /// keeps bare `Local` places — no indirection cost there).
+    /// A chunk global slot (the runtime global store, index into the
+    /// program's globals table). Produced when lowering FUNCTION
+    /// bodies, and for the main chunk by
+    /// [`lower::main_for_execution`](crate::lower::main_for_execution)
+    /// (the execution view rewrites the chunk's global slots to
+    /// `Global` places so every tier addresses the one store).
     Global(LocalId),
     /// `base.field`
     Field { base: Box<Place>, field: String, span: Span },
@@ -87,15 +90,15 @@ impl Place {
         }
     }
 
-    /// Render as `_1.balance` for MIR dumps.
+    /// Render as `_1.balance` for MIR dumps. Chunk globals render as
+    /// `g0`, `g1`, ... — always the global-store index, never a local
+    /// slot name (the index spaces coincide by construction, but a
+    /// global rendered with the current function's slot names was
+    /// actively misleading while debugging cross-tier global bugs).
     pub fn show(&self, names: &[String]) -> String {
         match self {
             Place::Local(l) => names.get(*l).cloned().unwrap_or_else(|| format!("_{l}")),
-            Place::Global(l) => names
-                .get(*l)
-                .cloned()
-                .unwrap_or_else(|| format!("_{l}"))
-                .to_string(),
+            Place::Global(l) => format!("g{l}"),
             Place::Field { base, field, .. } => format!("{}.{}", base.show(names), field),
             Place::Index { base, index, .. } => {
                 format!("{}[{}]", base.show(names), index.show(names))
@@ -200,13 +203,6 @@ pub enum Stmt {
     Len { place: Place, operand: Operand, span: Span },
     /// Drop elaboration: release the value in `place` now.
     Drop(Place, Span),
-    /// Main-chunk prologue: `globals[idx] = <slot idx>` — publishes
-    /// the chunk's slot values into the runtime global store so
-    /// function bodies (`Place::Global`) observe writes and reads
-    /// (Phase 8; the store is the single source of truth for globals
-    /// after the prologue runs). Lowered as the FIRST statements of
-    /// the main chunk, one per global.
-    BindGlobal { idx: LocalId, span: Span },
     /// Call: `place = callee(args...)`.
     Call { place: Place, callee: Callee, args: Vec<Operand>, span: Span },
     /// Statement is only meaningful to the analyses: asserts a place
@@ -234,7 +230,6 @@ impl Stmt {
             Stmt::SetField { .. }
             | Stmt::SetIndex { .. }
             | Stmt::Drop(..)
-            | Stmt::BindGlobal { .. }
             | Stmt::Use(..) => None,
         }
     }
@@ -274,7 +269,6 @@ impl Stmt {
             Stmt::Array { items, .. } => items.iter().for_each(|o| ops(&mut out, o)),
             Stmt::Record { fields, .. } => fields.iter().for_each(|(_, o)| ops(&mut out, o)),
             Stmt::Drop(p, _) => out.push(p),
-            Stmt::BindGlobal { .. } => {}
             Stmt::Call { args, .. } => args.iter().for_each(|o| ops(&mut out, o)),
         }
         out
@@ -298,7 +292,6 @@ impl Stmt {
             | Stmt::Call { span, .. }
             | Stmt::Use(_, span) => *span,
             Stmt::Drop(_, span) => *span,
-            Stmt::BindGlobal { span, .. } => *span,
         }
     }
 
@@ -376,9 +369,6 @@ impl Stmt {
                 format!("{} = len({})", place.show(names), operand.show(names))
             }
             Stmt::Drop(p, _) => format!("drop({})", p.show(names)),
-            Stmt::BindGlobal { idx, .. } => {
-                format!("bind_global[{idx}] = {}", Place::local(*idx).show(names))
-            }
             Stmt::Call { place, callee, args, .. } => {
                 let c = match callee {
                     Callee::Func(f) => format!("fn{f}"),
