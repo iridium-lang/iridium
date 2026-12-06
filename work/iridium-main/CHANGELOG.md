@@ -1,3 +1,90 @@
+## [Unreleased] — Stage 4, slice 4b: the self-hosted type inference
+
+Slice 4b ports the type system and inference (the plan's docs/
+STAGE4_PLAN.md): the Ty algebra as compiler/ty.ir, the typing walk and
+the multi-round fixpoint in compiler/analyze.ir, every 4b diagnostic
+byte-identical, and `ir check --emit=types-stable` — the stable
+type-tables dump — as the second oracle. The differential now compares
+BOTH dumps in full (the 4a-era method-sugar row filter is gone: the
+.ir analyzer infers receiver types itself) on all three tiers, with
+two documented carve-outs for later slices: slice-4d std validation
+shapes (std parameter/arity IR0303s, the IR0304 ipairs misuse) and
+slice-4c narrowing regions (nil-compare if arms, early-exit guards,
+ipairs bodies), where type-dependent rows and blocks are dropped from
+BOTH sides until those slices land. The Rust analyzer remains the
+default everywhere.
+
+### Fixed (Rust side)
+- **Cross-function parameter leak.** `analyze_fn_body` cloned the
+  current `scopes[0]` instead of the hoisted top-scope snapshot, so
+  each function's analysis left its parameters in `scopes[0]` and
+  every later function saw them — shadowing same-named globals. With
+  module expansion the blast radius was the whole requiring chunk: a
+  module function's parameter names could capture references to the
+  chunk's own globals inside function bodies, silently misresolving
+  them (surfaced by the ty.ir golden driver: `local xs` resolved to a
+  module function's `xs` parameter slot). Fixed by cloning
+  `Cx::top_scope`, as the code's own comment always intended;
+  parameters are locals of their own function (SPEC §2). Three
+  regression tests; the whole UI corpus and the differential
+  snapshots are unchanged (the corpus never hits the shape).
+
+### Added (4b)
+- **`ir check FILE --emit=types-stable`** — the stable type-tables
+  dump (dump.rs, docs/USAGE.md): `TY FILE LO HI T` rows (the type
+  table, Ty::show text, records name-sorted, `T?`/`T[]` wrapping)
+  sorted by span key; the resolutions section verbatim; `FUNC` rows
+  with the inferred return type; `LOC`/`GLOBAL` rows with slot types.
+  Six unit goldens, including call-site param propagation, colon
+  method sugar's std row, and the IR0305 slot-keeps-the-annotation
+  behavior.
+- **`compiler/ty.ir`** — the type arena: kinds 1-11 pinned to the
+  Rust `Ty` enum by an exhaustive match (singletons as rows 1-6,
+  Opt/Array/Func payloads, Enum names, records as NAME-SORTED field
+  chains — Rust's BTreeMap iteration order, which Ty::show and the
+  diagnostics text depend on — with BTreeMap-overwrite duplicate
+  inserts); ty_eq (derived PartialEq, no Unknown wildcard), ty_unify
+  arm-for-arm (eq_kind's Unknown rule, the T-and-T? arm), ty_show,
+  ty_is_copy, and the binop/unop result rules. A 25-type golden
+  battery (ty-driver.ir) runs on all three tiers against lines
+  COMPUTED from ir_hir::Ty.
+- **The 4b analyzer surface in compiler/analyze.ir** — the type table
+  (span-keyed, bucket-indexed); expression and statement typing;
+  call typing (user calls with per-argument unification and the
+  first-use secondary, builtins incl. the tonumber int?/float?
+  refinement, dotted std calls, colon method sugar with the append->
+  insert alias and one Opt unwrap, user-namespace methods with the
+  receiver-shape check, math.pi/e); the multi-round fixpoint with
+  Rust's exact structure (round 1, propagate, C0, propagate, discard,
+  truncate, final rounds); local_fn_decls span-keyed; collect_ret_ty
+  (block-trailing rets and if/loop arms only — the mid-block return
+  quirk); assignment type-flow and IR0306 record-shape reassigns;
+  IR0001/IR0301/IR0302/IR0303/IR0304/IR0305/IR0306/IR0410/IR0440/
+  IR0604-static, byte-identical (codes, messages, spans, labels,
+  helps, notes, ordering).
+- **`compiler/stdfn.ir` grows the STD_RET return-type table** — one
+  row per StdFn discriminant in Ty::show vocabulary, pinned against
+  `StdFn::ret_ty().show()` (the pin caught `string.split` on its
+  first run).
+- **The 4b differential** (stage4.rs, 15 tests) — both dumps on all
+  three tiers over the whole corpus (UI tree, examples, modules, 120
+  fuzz cases, 36+74-case batteries, mutation checks over both dumps);
+  the big file natively (both dumps + full stderr byte-identical,
+  1,014 TY rows); and the SELF-CHECK: the .ir analyzer on its own
+  3,713-line source (7014 res rows, 11631 ty rows) byte-identical on
+  the native tier.
+
+### Performance (this container)
+- The 106 KB analyze.rs through the whole .ir check pipeline:
+  **native 2.98 s** (lex+parse was 1.14 s — the typing passes add
+  ~1.8 s); tree interpreter 12.7 s / ~28.2M steps; MIR 3.8 s /
+  ~27.2M steps; ~730 call frames deep (explicit budgets, as at
+  Stage 3). The interpreters now run the big file byte-identically
+  with those budgets; the harness keeps it native-only for runtime.
+- 2,519 new .ir lines vs the plan's ~2,400 estimate (ty.ir 547,
+  analyze.ir +1,930, stdfn.ir +42) — 5% over, inside the 50%
+  report threshold.
+
 ## [Unreleased] — Stage 4, slice 4a: the self-hosted name resolution
 
 Stage 4 ports the HIR analysis to Iridium itself, slice by slice (the

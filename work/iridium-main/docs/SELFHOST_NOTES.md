@@ -28,7 +28,7 @@ and the `.ir` side must run on **all three tiers**:
 | 1.5 | hardening: module memoization, value-field copies, nil-narrowing after early exit, record-shape reassign is an error | done |
 | 2 | `compiler/lexer.ir` (port of crates/ir-lexer) + `ir lex` stable dump + three-tier differential (`tests/stage2.rs`) | done |
 | 3 | `compiler/ast.ir` + `compiler/parser.ir` (port of crates/ir-parser lib.rs + ast.rs) + `ir parse` stable AST dump + differential (`tests/stage3.rs`) | done (6 commits + 2 prep) |
-| 4 | HIR + semantic analysis (`compiler/ty.ir`, `compiler/analyze.ir`, `compiler/modules.ir`, `compiler/stdfn.ir`, `compiler/mir.ir`), `ir check --emit=resolve-stable/types-stable` dumps, differential (`tests/stage4.rs`) | plan approved with amendments (docs/STAGE4_PLAN.md). **4a done**: name resolution, scopes and module expansion (`compiler/analyze.ir` + `compiler/modules.ir` + `compiler/stdfn.ir`, `ir check --emit=resolve-stable`, tests/stage4.rs). Next stop: 4b types — one slice at a time, approval between slices; after 4d a decision gate on 4e/4f. The Rust analyzer stays the default everywhere; the .ir analysis runs only behind the harness and drivers |
+| 4 | HIR + semantic analysis (`compiler/ty.ir`, `compiler/analyze.ir`, `compiler/modules.ir`, `compiler/stdfn.ir`, `compiler/mir.ir`), `ir check --emit=resolve-stable/types-stable` dumps, differential (`tests/stage4.rs`) | plan approved with amendments (docs/STAGE4_PLAN.md). **4a done**: name resolution, scopes and module expansion. **4b done**: types and inference — `compiler/ty.ir` (the type arena) + the 4b analyzer surface + `ir check --emit=types-stable` + the 4b differential (both dumps, three tiers, 74-case battery, the self-check). Next stop: 4c narrowing, then 4d stdlib validation, then the decision gate on 4e/4f. The Rust analyzer stays the default everywhere; the .ir analysis runs only behind the harness and drivers |
 
 Approvals so far: Stage 1.5 approved Stage 2; Stage 2 approved Stage 3;
 Stage 3 approved Stage 4 scoping; the Stage 4 plan was approved with
@@ -307,10 +307,16 @@ Data layout inside the analyzer record (the plan's design, realized):
 - **Diags**: the parser's parallel-store shape, with a `dfile` column
   (module spans live in other files).
 
-Round structure: ONE round. Rust's round 1 / C0 exist for type
-propagation and their diagnostics are discarded; every resolution row
-and local index is identical to a single final-round walk. 4b will
-need the multi-round structure back (and `local_fn_decls`) for types.
+Round structure (4b): the multi-round structure is back, Rust's
+exact shape — round 1 over the hoisted functions, propagate_arg_types,
+pass C0 over the main chunk, propagate again, DISCARD all round-1/C0
+diagnostics, truncate body locals to params and globals to the hoisted
+set, then the final rounds (functions in id order, then main).
+`local_fn_decls` is span-keyed: the first visit pushes the FnInfo and
+collects the return type; later rounds re-check the body but never
+re-collect (the Rust quirk). Body locals truncated between rounds are
+flagged `loc_dead` (not removed), so per-fn indices stay stable — the
+Rust Vec::truncate refill.
 
 Module expansion (`compiler/modules.ir`): parse each module into its
 own record, expand nested requires in it, collect+sort exports, rename
@@ -379,3 +385,113 @@ analyzer (~8M+ even for the mid-sized file): any harness case that
 feeds compiler/*.ir to the check-driver must pass `--max-steps`
 explicitly (the stage4 suite's corpus cases are all small; only the
 big-file test and manual runs need the flags).
+
+## Stage 4 slice 4b: what exists and how it fits together
+
+Files: `compiler/ty.ir` (547 lines — the type arena: kinds 1-11
+pinned to the Rust Ty enum, name-sorted record field chains,
+ty_eq/ty_unify/ty_show/ty_is_copy, the binop/unop rules), analyze.ir
+grown 1,783 -> 3,713 lines (the typing walk, the multi-round
+fixpoint, all 4b diagnostics), `compiler/stdfn.ir` grown 94 -> 136
+(the STD_RET return-type table, pinned row-for-row against
+StdFn::ret_ty().show()). Driver: `tests/selfhost/check-driver.ir`
+(prints BOTH dumps). New oracle: `ir check FILE --emit=types-stable`
+(dump.rs; format in docs/USAGE.md). Harness: stage4.rs, 15 tests.
+
+The 4a surface, precisely (what the differential compares):
+- **resolve dump** — IN FULL now. The 4a-era method-sugar row filter
+  is gone: the .ir analyzer infers receiver types and picks the std
+  function itself (`s:upper()`, `xs:append(v)`, `(-2.5):abs()`; one
+  Opt layer unwraps; `append` spells `insert` on arrays).
+- **types dump** — in full on non-narrowing inputs; on inputs whose
+  parse contains a NARROWING REGION (nil-compare `if` arms incl. the
+  else arm, the rest of a block after an early-exit nil guard, ipairs
+  bodies with a value variable — computed by the harness from the
+  AST) only the resolutions section is compared: the 4c slice owns
+  narrowing, and its contamination through the fixpoint (param types,
+  return types, slot types) is transitive, so no type-dependent row
+  is stable there until 4c. The filter drops rows from BOTH sides and
+  is documented in stage4.rs's module doc; 4c removes it.
+- **stderr** — IR00xx/IR01xx always; the 4b type codes (IR0001,
+  IR0301, IR0302, IR0303, IR0304, IR0305, IR0306, IR0410, IR0440,
+  IR0604) except (a) the slice-4d shapes — std parameter/arity
+  IR0303s (dotted-name messages) and the IR0304 ipairs-misuse block —
+  and (b) everything on narrowing inputs (same contamination rule);
+  IR038x/IR05xx (4e/4f moves and MIR) stay dropped. Summary line
+  recomputed from the surviving blocks; BOTH sides filtered
+  identically. The 4b-owned builtin arity shapes (tostring/tonumber/
+  copy) ARE compared byte-for-byte.
+- **exit code** — each side must agree with ITS OWN unfiltered
+  diagnostics (with narrowing unported, the .ir side can legitimately
+  hold an error inside a filtered region where Rust narrows the type
+  away; the corpus's nil-safety cases do exactly this).
+
+Corpus additions: a 74-case 4b battery (every code and message shape,
+opt/array/record mismatches, annotations, return unification incl.
+the failed-unify-keeps-first quirk and the mid-block-return quirk,
+the propagation chain, recursion + mutual recursion keeping Unknown,
+shadowing, Unknown propagation, method sugar + the append alias, the
+tonumber refinement, math.pi, the fixed param isolation, the local-fn
+return quirk, iterfor typing) and the SELF-CHECK: the .ir analyzer on
+its own source (3,713 lines, 7014 res rows, 11631 ty rows), native,
+byte-identical. The big file natively: both dumps + the full rendered
+stderr byte-identical (1,014 TY rows). Pins: Ty kinds (exhaustive
+match), STD_RET vs StdFn::ret_ty().show() (the pin caught
+string.split being wrong on its first run).
+
+Rust-side fixes this slice (the standing rule, each with regression
+tests): the cross-function parameter LEAK — analyze_fn_body cloned
+the accumulating scopes[0] instead of the hoisted top-scope snapshot,
+so every later function saw earlier functions' parameters, and with
+module expansion a MODULE function's parameter names could capture
+references to the requiring chunk's globals (found by the ty-driver
+golden: `local xs` misresolved to a module fn's `xs` param slot).
+Fixed by cloning Cx::top_scope, as the comment always intended.
+
+Traps met this slice (all resolved, tests pin them):
+- The .ir module-merge global namespace: `local T = require("./ty")`
+  in analyze.ir collided with lexer.ir's token module `T` in the
+  merged module chunk (both become globals) — the ty module is
+  aliased `TY` in analyze.ir. Same rule as driver variable names.
+- `and`/`or` are bool-only in .ir — no `cond and "" or "s"` ternary
+  idiom; `plural_s`/`was_were` helpers (arity messages).
+- An `if` condition must fit one source line (the grammar).
+- Rust's find_param_use_span walk does NOT recurse into the trailing
+  return and skips `is` — ported literally.
+- The METHOD_CALL's own TY row is set by check_expr's final
+  set_ty_node (the std-sugar path early-returns its own row first;
+  the user-namespace path flows through — both end with the same row).
+- The undefined-callee path re-enters check_expr on the Var (not
+  check_var) so the callee's own TY row lands (the big file caught
+  it: 84 missing `unknown` rows).
+- Secondary labels carry their own FILE (module functions' spans live
+  in other files) — the diag store grew dsecfile/dsec2file columns.
+
+## Stage 4b performance numbers (this container)
+
+`crates/ir-hir/src/analyze.rs` as input (106 KB, 25,500 tokens, 2,904
+AST nodes, 1,711 diagnostics, 557 resolution rows, 1,014 type rows):
+
+| tier | time | steps |
+|---|---|---|
+| `ir check --emit=types-stable` (Rust oracle) | 0.020 s | - |
+| .ir full pipeline (lex+parse+4b analysis+both dumps+render), native | 2.98 s (best of 5) | - |
+| same, tree interpreter | 12.7 s | ~28.2M |
+| same, MIR interpreter | 3.8 s | ~27.2M |
+
+(The 4a split: lex+parse alone was 1.14 s native — the 4b typing
+passes add ~1.8 s, the five full-tree walks plus propagation. Depth
+needed: ~730 call frames on the interpreters — past the 512 default,
+so big-file runs pass `--max-depth`/`IRR_MAX_DEPTH` explicitly, as at
+Stage 3. The interpreters CAN now run the big file byte-identically
+with those budgets; the harness keeps them native-only for runtime.)
+
+Mid-sized (compiler/lexer.ir, 1,275 lines) through the whole 4b
+check-driver: tree 5.0 s / ~6.8M steps; MIR 1.2 s / ~8.1M steps;
+native fast. The self-check input (compiler/analyze.ir, 3,713 lines,
+8-module graph): 4.9 s native.
+
+Line counts vs the plan's estimate: the plan said ~2,400 .ir lines
+for 4b (ty.ir ~400 + analyze.ir growth); measured 2,519 new .ir lines
+(ty.ir 547 + analyze.ir +1,930 + stdfn.ir +42) — 5% over, well
+inside the 50% stop-and-report threshold.
