@@ -16,6 +16,15 @@ use std::sync::atomic::{AtomicU32, Ordering};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FileId(pub u32);
 
+/// Identity of a syntax node: `(file, lo, hi)`. The analyzer and the
+/// tiers key per-node tables (resolutions, inferred types, call
+/// sites) by this. The file id is part of the key: two nodes in
+/// different files can share `(lo, hi)` — before modules this could
+/// not happen within one compilation unit, but a chunk with inlined
+/// modules merges nodes from many files, and same-range spans from
+/// different files cross-wired those tables.
+pub type SpanKey = (u32, usize, usize);
+
 static NEXT_FILE: AtomicU32 = AtomicU32::new(0);
 
 impl FileId {
@@ -49,6 +58,12 @@ impl Span {
 
     pub fn is_dummy(&self) -> bool {
         self.file.0 == u32::MAX
+    }
+
+    /// This node's [`SpanKey`] — its identity in the analyzer's and
+    /// the tiers' per-node tables.
+    pub fn key(&self) -> SpanKey {
+        (self.file.0, self.lo, self.hi)
     }
 
     /// Smallest span covering both `self` and `other`.

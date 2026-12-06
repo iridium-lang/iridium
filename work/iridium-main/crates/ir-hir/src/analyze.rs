@@ -142,7 +142,7 @@ struct Cx {
     /// `local function` declarations by decl-span key (idempotency
     /// across analysis rounds: each FnInfo is pushed exactly once,
     /// so function ids stay stable).
-    local_fn_decls: BTreeMap<(usize, usize), FuncId>,
+    local_fn_decls: BTreeMap<ir_span::SpanKey, FuncId>,
     /// Flow narrowing (SPEC §2.5): inside `if x ~= nil then`, `x`'s
     /// type is `T` instead of `T?`. One frame per narrowed scope;
     /// pushed by check_stmt's If/While/Repeat arms, popped after.
@@ -210,8 +210,8 @@ impl Cx {
             .remove(name);
     }
 
-    fn key(&self, span: Span) -> (usize, usize) {
-        (span.lo, span.hi)
+    fn key(&self, span: Span) -> ir_span::SpanKey {
+        span.key()
     }
 
     fn set_res(&mut self, span: Span, res: Res) {
@@ -443,7 +443,7 @@ fn collect_ret_ty(cx: &Cx, fid: FuncId, body: &a::Block) -> Option<Ty> {
         }
         if let Some(r) = &b.ret {
             for e in &r.values {
-                if let Some(t) = cx.types.get(&(e.span().lo, e.span().hi)).cloned() {
+                if let Some(t) = cx.types.get(&e.span().key()).cloned() {
                     *acc = Some(match acc.take() {
                         None => t,
                         Some(prev) => Ty::unify(&prev, &t).unwrap_or(prev),
@@ -621,7 +621,7 @@ fn walk_calls_expr(cx: &mut Cx, e: &a::Expr) {
 
 /// Best-effort arg type: from the type table (populated in round 1).
 fn arg_type_via_tables(cx: &Cx, arg: &a::Expr) -> Option<Ty> {
-    cx.types.get(&(arg.span().lo, arg.span().hi)).cloned()
+    cx.types.get(&arg.span().key()).cloned()
 }
 
 // ---------- pass C helpers: statement checking ----------

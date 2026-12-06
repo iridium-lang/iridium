@@ -248,8 +248,8 @@ impl<'a, 'p> Vm<'a, 'p> {
         }
     }
 
-    fn span_key(sp: Span) -> (usize, usize) {
-        (sp.lo, sp.hi)
+    fn span_key(sp: Span) -> ir_span::SpanKey {
+        sp.key()
     }
 
     /// Creation site of the object a value holds, if tracked.
@@ -894,7 +894,7 @@ impl<'a, 'p> Vm<'a, 'p> {
                         &self
                             .an
                             .types
-                            .get(&(recv.span().lo, recv.span().hi))
+                            .get(&recv.span().key())
                             .cloned()
                             .unwrap_or(Ty::Unknown),
                         &method.name,

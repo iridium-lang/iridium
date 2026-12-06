@@ -71,11 +71,11 @@ pub fn lower_program(an: &Analysis) -> MirProgram {
 /// Map from an AST span key to the resolution — same keying the
 /// interpreter uses.
 fn res_of(an: &Analysis, span: Span) -> Option<Res> {
-    an.resolutions.get(&(span.lo, span.hi)).cloned()
+    an.resolutions.get(&span.key()).cloned()
 }
 
 fn ty_of(an: &Analysis, span: Span) -> Ty {
-    an.types.get(&(span.lo, span.hi)).cloned().unwrap_or(Ty::Unknown)
+    an.types.get(&span.key()).cloned().unwrap_or(Ty::Unknown)
 }
 
 /// A local-slot allocator: source locals get stable ids, temps get
@@ -90,7 +90,7 @@ struct Slots {
     /// interpreter ignores it.
     tys: Vec<ir_hir::Ty>,
     /// span-key -> local id, for named bindings
-    by_decl: BTreeMap<(usize, usize), usize>,
+    by_decl: BTreeMap<ir_span::SpanKey, usize>,
     next_temp: usize,
 }
 
@@ -109,7 +109,7 @@ impl Slots {
     /// Declare a source-named slot (params and locals). Re-declaring
     /// the same span reuses the slot (analysis rounds may re-record).
     fn named(&mut self, name: &str, span: Span, owning: bool, ty: ir_hir::Ty) -> usize {
-        let key = (span.lo, span.hi);
+        let key = span.key();
         if let Some(&i) = self.by_decl.get(&key) {
             return i;
         }
@@ -397,7 +397,7 @@ impl<'a> Builder<'a> {
         // Slot ids are allocated to mirror the HIR tables exactly
         // (function locals in HIR order; chunk globals in table
         // order), so a resolution index IS a slot id.
-        let res = self.an.resolutions.get(&(span.lo, span.hi))?;
+        let res = self.an.resolutions.get(&span.key())?;
         match res {
             Res::Local(_, idx) => Some(Place::Local(*idx)),
             Res::Global(idx) if self.is_main => Some(Place::Local(*idx)),

@@ -228,10 +228,14 @@ impl<'a> Loader<'a> {
 
     /// Load a module and produce the record literal of its exports.
     fn require_expr(&mut self, path_str: &str, at: Span) -> ModResult<Expr> {
+        // A require inside a module resolves relative to that module's
+        // *directory* (the stack holds the module's file path — e.g.
+        // `compiler/diag.ir` requiring `./span` means
+        // `compiler/span.ir`, not `compiler/diag.ir/span.ir`).
         let base = self
             .stack
             .last()
-            .cloned()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
             .unwrap_or_else(|| self.root.to_path_buf());
         let mut path = PathBuf::from(path_str);
         if !path.is_absolute() {

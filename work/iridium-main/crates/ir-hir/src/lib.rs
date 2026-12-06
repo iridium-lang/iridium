@@ -221,11 +221,13 @@ pub enum Res {
 }
 
 /// Resolution table: spans of Var expressions to their meaning.
-/// Keyed by (byte lo, byte hi) of the name span — cheap and stable.
-pub type ResTable = BTreeMap<(usize, usize), Res>;
+/// Keyed by [`ir_span::SpanKey`] (file + byte lo/hi of the name span)
+/// — cheap, stable, and unique across the files a modular chunk
+/// merges (same-range spans in different files are different nodes).
+pub type ResTable = BTreeMap<ir_span::SpanKey, Res>;
 
 /// Type table: same keying, expression span -> inferred type.
-pub type TypeTable = BTreeMap<(usize, usize), Ty>;
+pub type TypeTable = BTreeMap<ir_span::SpanKey, Ty>;
 
 /// The full analysis output for one program.
 #[derive(Debug, Clone)]
