@@ -1,0 +1,84 @@
+-- check-driver.ir — Stage 4 differential driver for compiler/analyze.ir
+-- (slice 4a: name resolution and scopes).
+--
+--   usage: check-driver FILE
+--
+-- Mirrors `ir check FILE --emit=resolve-stable` (the Rust oracle; see
+-- docs/USAGE.md for the dump format): reads FILE, lexes and parses it
+-- with compiler/parser.ir (Stage 3), runs the 4a name-resolution
+-- analysis, prints the stable resolution dump to stdout, renders
+-- lexical, parse and analysis diagnostics to stderr (lexical first,
+-- then parse, then analysis — the CLI's order), and exits 1 when any
+-- of them is an error, 0 otherwise. os.exit avoids the exit-time leak
+-- report on the native tier.
+--
+-- Module expansion (slice 4a's compiler/modules.ir) is not wired in
+-- yet — it lands with the modules commit, between parse and analyze,
+-- exactly where the Rust CLI runs it.
+--
+-- The Rust test (crates/ir-driver/tests/stage4.rs) runs the oracle
+-- and this driver over the same files and requires the 4a-surface
+-- outputs to match byte for byte (dump on stdout modulo the
+-- type-dependent method-sugar rows, diagnostics on stderr modulo the
+-- not-yet-ported codes, exit code modulo non-4a errors), on the tree
+-- interpreter, the MIR interpreter and a native build.
+--
+-- Divergence from the Rust CLI (never reached through the harness,
+-- which only feeds readable files): an unreadable file prints
+-- "error: cannot read <path>" without the OS error detail, and exits
+-- 2 — the parse-driver convention.
+
+local P = require("./compiler/parser")
+local AN = require("./compiler/analyze")
+local span = require("./compiler/span")
+local diag = require("./compiler/diag")
+
+local args = os.args()
+local path = args[1]
+if path == nil then
+    io.stderr("usage: check-driver FILE\n")
+    os.exit(2)
+end
+local src = io.read_file(path)
+if src == nil then
+    io.stderr("error: cannot read " .. path .. "\n")
+    os.exit(2)
+end
+
+local sm = span.smap_new()
+local id = span.smap_load(sm, path, src)
+local p = P.parse(id, src)
+
+local an = AN.new_analyzer(p)
+AN.analyze(an, p)
+
+-- the dump goes to stdout even when the analysis found errors
+AN.resolve_lines(an, p)
+local i = 1
+local n = AN.line_count(an)
+while i <= n do
+    print(AN.line_at(an, i))
+    i += 1
+end
+
+-- diagnostics: lex, then parse (the parser's make_diags), then the
+-- analysis diagnostics, in the CLI's order. Every diagnostic the
+-- parser and the 4a analyzer build is error-level (no warning-level
+-- diagnostic exists on this surface — IRW01xx are never emitted), so
+-- "any diagnostic" is "any error": exit 1, exactly like ir check.
+local diags = P.make_diags(p)
+local adiags = AN.make_diags(an)
+local j = 1
+local an_n = #adiags
+while j <= an_n do
+    local d = adiags[j]
+    if d ~= nil then
+        table.insert(diags, d)
+    end
+    j += 1
+end
+if #diags > 0 then
+    io.stderr(diag.render_all(diags, sm))
+    os.exit(1)
+end
+os.exit(0)

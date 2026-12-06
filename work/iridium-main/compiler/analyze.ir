@@ -1,0 +1,1783 @@
+-- compiler/analyze.ir — Stage 4 self-hosted port of the HIR analysis
+-- (crates/ir-hir/src/analyze.rs), slice 4a: NAME RESOLUTION AND
+-- SCOPES.
+--
+-- What this slice ports, exactly (the plan's slice 4a):
+--   * hoisting — top-level functions (as encoded namespace-function
+--     references), type declarations, top-level `local` names and
+--     assignment targets (Lua-shape globals),
+--   * scope frames and the resolution table (ResTable),
+--   * the checking walk that resolves every Var use, declares locals,
+--     loop variables and `local function` bindings, and emits the
+--     slice's diagnostics: IR0101 (undefined name / unknown type /
+--     drop of undefined), IR0008 (`break` outside a loop), IR0009
+--     (`continue` outside a loop),
+--   * closest/edit-distance suggestions for IR0101,
+--   * the resolution dump (`ir check --emit=resolve-stable`,
+--     crates/ir-hir/src/dump.rs) — byte-identical,
+--   * the analysis round structure: functions in id order (check only;
+--     the move/mode/ret passes are later slices), then the main chunk.
+--
+-- Deliberately NOT here (later slices, and the differential harness
+-- filters those codes from the oracle side until they land):
+--   * every type-dependent behavior — types, narrowing, stdlib
+--     arity/param validation, IR03xx/IR04xx/IR06xx-static codes
+--     (slices 4b-4d),
+--   * method-call sugar resolving to a std function (`s.upper()`):
+--     that resolution depends on the receiver's INFERRED TYPE, so
+--     those RES rows (keyed by the METHOD_CALL node's own span) are
+--     the one part of the dump 4a cannot produce; the harness drops
+--     them from both sides until 4b,
+--   * the move checker and modes (4f), MIR analyses (4e).
+--
+-- Fidelity notes (quirks of the Rust analyzer this port preserves):
+--   * ONE analysis round. The Rust analyzer runs round 1 + C0 for
+--     type propagation and discards their diagnostics; the final
+--     rounds re-run the same walk with the same scope structure, so
+--     every resolution row and local/global index is identical to a
+--     single-round walk. The re-visit path for `local function`
+--     (local_fn_decls) is therefore unreachable here — every decl
+--     span is visited exactly once.
+--   * Local functions start from an EMPTY scope (Rust's
+--     analyze_local_fn_with_self: `vec![Scope::default()]`): their
+--     bodies cannot see globals. Top-level `function`s do (their
+--     scope stack starts from a copy of the top scope).
+--   * Top-level `local x` names are HOISTED as globals before
+--     checking, so a use before the `local` line still resolves.
+--   * A method's implicit `self` parameter carries the BASE name's
+--     span (FuncName target.base.span), not the method name's.
+--   * `x.y(1)` with `x` undefined reports IR0101 for `x` TWICE (the
+--     Field callee path checks the base, then falls into the generic
+--     Field path which checks it again).
+--   * `math.pi` / `math.e` short-circuit before the base is checked:
+--     no resolution row and no diagnostic for `math` at all.
+--   * A top-level function reference resolves to an "empty-namespace
+--     NsFunc" whose name string is the decimal function id; the dump
+--     prints those rows as `fn F`.
+--
+-- Phase 1 discipline (lexer.ir / parser.ir style): every array read
+-- is funneled through a typed helper (P.id_at / sd_at); all state
+-- lives in the analyzer record `an` (and the parser record `p` for
+-- the tree), and every function takes them as its first parameters;
+-- `#an.field` and field extraction never happen in a function that
+-- later uses the record whole (count funnels instead).
+
+local P = require("./parser")
+local A = require("./ast")
+local diag = require("./diag")
+local S = require("./stdfn")
+
+-- ---------------------------------------------------------------------------
+-- Vocabulary: resolution kinds and builtin ids
+-- ---------------------------------------------------------------------------
+
+-- Res variants (crates/ir-hir lib.rs). The pin test in
+-- crates/ir-driver/tests/stage4.rs matches these numbers against the
+-- Rust enum exhaustively.
+RK_GLOBAL = 1   -- a = global row (1-based)
+RK_LOCAL = 2    -- a = fn row (1-based), b = local row (1-based, shared store)
+RK_BUILTIN = 3  -- a = builtin id 1..6
+RK_NSFN = 4     -- s = "ns.method", or s = "" with a = fn row (top-level fn ref)
+RK_STD = 5      -- a = stdfn row (1-based = discriminant + 1)
+RK_ERROR = 6
+
+-- Builtin functions (crates/ir-hir lib.rs, Builtin enum order).
+B_PRINT = 1
+B_TOSTRING = 2
+B_TONUMBER = 3
+B_COPY = 4
+B_TYPEOF = 5
+B_ITER = 6
+
+BUILTIN_NAMES = {
+    "print", "tostring", "tonumber", "copy", "type_of", "ipairs",
+}
+
+-- Builtin::from_name. Returns the builtin id or 0.
+function builtin_from_name(n: string): int
+    if n == "print" then
+        return B_PRINT
+    end
+    if n == "ipairs" or n == "pairs" then
+        return B_ITER
+    end
+    if n == "tostring" then
+        return B_TOSTRING
+    end
+    if n == "tonumber" then
+        return B_TONUMBER
+    end
+    if n == "copy" then
+        return B_COPY
+    end
+    if n == "type_of" then
+        return B_TYPEOF
+    end
+    return 0
+end
+
+-- Builtin::name (Builtin::Iter prints "ipairs").
+function builtin_name(id: int): string
+    local n = BUILTIN_NAMES[id]
+    if n ~= nil then
+        return n
+    end
+    return "?"
+end
+
+-- ---------------------------------------------------------------------------
+-- The analyzer record
+-- ---------------------------------------------------------------------------
+
+function sd_at(xs: string[], i: int): string
+    local v = xs[i]
+    if v ~= nil then
+        return v
+    end
+    return ""
+end
+
+-- A resolution value (the Res payload) as a small record: k (kind),
+-- a, b, s. Built fresh in lookup and the res_* constructors, passed
+-- whole (records through parameters are borrows).
+function res_global(g: int)
+    return { k = RK_GLOBAL, a = g, b = 0, s = "" }
+end
+
+function res_local(fid: int, loc: int)
+    return { k = RK_LOCAL, a = fid, b = loc, s = "" }
+end
+
+function res_builtin(b: int)
+    return { k = RK_BUILTIN, a = b, b = 0, s = "" }
+end
+
+-- A top-level function reference (Rust: NsFunc("", "<decimal fid>")).
+function res_fn(fid: int)
+    return { k = RK_NSFN, a = fid, b = 0, s = "" }
+end
+
+-- A namespace method value (Rust: NsFunc(ns, method)).
+function res_ns(nsmethod: string)
+    return { k = RK_NSFN, a = 0, b = 0, s = nsmethod }
+end
+
+function res_std(sid: int)
+    return { k = RK_STD, a = sid, b = 0, s = "" }
+end
+
+function res_error()
+    return { k = RK_ERROR, a = 0, b = 0, s = "" }
+end
+
+function new_analyzer(p)
+    return {
+        file = p.file,
+        cur_fn = 0,          -- 0 = main chunk, else the fn row (1-based)
+        loop_depth = 0,
+
+        -- the resolution table: rows keyed (file, lo, hi), bucketed by
+        -- lo (chains hold same-offset rows across files through rt_next)
+        rt_file = { },
+        rt_lo = { },
+        rt_hi = { },
+        rt_k = { },
+        rt_a = { },
+        rt_b = { },
+        rt_s = { },
+        rt_next = { },
+        bucket_head = { },
+
+        -- scopes: name-sorted rows + the frame-boundary stack. fr[i]
+        -- is frame i's exclusive start; frame i ends at fr[i+1] and
+        -- the innermost frame runs to sc_nrows. The top scope frame
+        -- (rows 1..top_rows) is shared: every function's stack starts
+        -- from it, never copied.
+        sc_name = { },
+        sc_k = { },
+        sc_a = { },
+        sc_b = { },
+        sc_s = { },
+        sc_nrows = 0,
+        fr = { },
+        top_rows = 0,
+
+        -- functions (fn row = Rust fid + 1); locals in one shared
+        -- store, each row carrying its OWNER fn and its Rust per-fn
+        -- index — nested `local function` params interleave with the
+        -- enclosing function's locals by time, exactly like Rust's
+        -- per-function Vec<LocalInfo> assigns indices, so ranges
+        -- would not work (the battery caught that)
+        fn_name = { },
+        fn_lo = { },
+        fn_hi = { },
+        fn_body = { },
+        fn_nparams = { },
+        fn_nlocals = { },
+        loc_name = { },
+        loc_lo = { },
+        loc_hi = { },
+        loc_param = { },
+        loc_owner = { },
+        loc_idx = { },
+
+        -- main-chunk globals (glob row = Rust idx + 1)
+        glob_name = { },
+        glob_lo = { },
+        glob_hi = { },
+        hoisted_globals = 0,
+
+        -- namespaces: collect rows, finalized (sorted) after hoisting
+        ns_c_ns = { },
+        ns_c_method = { },
+        ns_c_fid = { },
+        ns_name = { },
+        ns_m_start = { },
+        ns_m_end = { },
+        nsm_name = { },
+        nsm_fid = { },
+
+        -- enum types: collect rows, finalized after hoisting
+        enum_c_name = { },
+        enum_c_var = { },
+        enum_c_group = { },   -- row -> group index (1-based collect order)
+        enum_name = { },
+        enum_v_start = { },
+        enum_v_end = { },
+        enum_var = { },
+
+        -- diagnostics (like the parser's stores; dfile because
+        -- module spans live in other files — slice 4a keeps dfile =
+        -- the main file, the modules pass reuses the shape)
+        dcodes = { },
+        dmsgs = { },
+        dfile = { },
+        dlos = { },
+        dhis = { },
+        dlabels = { },
+        dhelps = { },
+        dseclos = { },
+        dsechi = { },
+        dsectext = { },
+
+        -- the stable dump lines (filled by resolve_lines)
+        lines = { },
+    }
+end
+
+-- ---------------------------------------------------------------------------
+-- The resolution table
+-- ---------------------------------------------------------------------------
+
+-- Insert or overwrite one row (Rust's BTreeMap<SpanKey, Res>::insert).
+function rt_set(an, file: int, lo: int, hi: int, res)
+    -- lazy bucket growth: head is indexed by lo + 1
+    while #an.bucket_head < lo + 1 do
+        table.insert(an.bucket_head, 0)
+    end
+    local row = P.id_at(an.bucket_head, lo + 1)
+    while row ~= 0 do
+        if P.id_at(an.rt_file, row) == file and P.id_at(an.rt_hi, row) == hi then
+            an.rt_k[row] = res.k
+            an.rt_a[row] = res.a
+            an.rt_b[row] = res.b
+            an.rt_s[row] = res.s
+            return
+        end
+        row = P.id_at(an.rt_next, row)
+    end
+    table.insert(an.rt_file, file)
+    table.insert(an.rt_lo, lo)
+    table.insert(an.rt_hi, hi)
+    table.insert(an.rt_k, res.k)
+    table.insert(an.rt_a, res.a)
+    table.insert(an.rt_b, res.b)
+    table.insert(an.rt_s, res.s)
+    table.insert(an.rt_next, P.id_at(an.bucket_head, lo + 1))
+    an.bucket_head[lo + 1] = #an.rt_file
+end
+
+-- Count funnel (`#an.rt_file` never appears where an is used whole).
+function rt_count(an): int
+    return #an.rt_file
+end
+
+-- Set the resolution for a NAME-bearing node (its own file and span).
+function set_res_node(an, p, id: int, res)
+    rt_set(an, P.file_of(p, id), P.lo_of(p, id), P.hi_of(p, id), res)
+end
+
+-- ---------------------------------------------------------------------------
+-- Scopes
+-- ---------------------------------------------------------------------------
+
+-- Count funnel for the frame stack.
+function fr_count(an): int
+    return #an.fr
+end
+
+-- Remove scope rows above row n (the arrays shrink with the counter).
+function sc_truncate_to(an, n: int)
+    while an.sc_nrows > n do
+        table.remove(an.sc_name, an.sc_nrows)
+        table.remove(an.sc_k, an.sc_nrows)
+        table.remove(an.sc_a, an.sc_nrows)
+        table.remove(an.sc_b, an.sc_nrows)
+        table.remove(an.sc_s, an.sc_nrows)
+        an.sc_nrows -= 1
+    end
+end
+
+-- Push a frame: rows above fr[#fr] become the new frame.
+function sc_push(an)
+    table.insert(an.fr, an.sc_nrows)
+end
+
+-- Pop the innermost frame (truncate its rows away).
+function sc_pop(an)
+    local keep = P.id_at(an.fr, #an.fr)
+    table.remove(an.fr, #an.fr)
+    sc_truncate_to(an, keep)
+end
+
+-- Declare into the current (innermost) frame, name-sorted, with
+-- same-frame overwrite (BTreeMap insert semantics). Rows of outer
+-- frames are never touched: the current frame is the tail region.
+function declare(an, name: string, res)
+    local flo = 1
+    local nfr = #an.fr
+    if nfr > 0 then
+        flo = P.id_at(an.fr, nfr) + 1
+    end
+    local pos = an.sc_nrows + 1
+    local i = flo
+    while i <= an.sc_nrows do
+        if sd_at(an.sc_name, i) == name then
+            an.sc_k[i] = res.k
+            an.sc_a[i] = res.a
+            an.sc_b[i] = res.b
+            an.sc_s[i] = res.s
+            return
+        end
+        if sd_at(an.sc_name, i) > name then
+            pos = i
+            break
+        end
+        i += 1
+    end
+    -- append, then shift the tail right down to pos
+    table.insert(an.sc_name, name)
+    table.insert(an.sc_k, res.k)
+    table.insert(an.sc_a, res.a)
+    table.insert(an.sc_b, res.b)
+    table.insert(an.sc_s, res.s)
+    an.sc_nrows += 1
+    local j = an.sc_nrows
+    while j > pos do
+        an.sc_name[j] = sd_at(an.sc_name, j - 1)
+        an.sc_k[j] = P.id_at(an.sc_k, j - 1)
+        an.sc_a[j] = P.id_at(an.sc_a, j - 1)
+        an.sc_b[j] = P.id_at(an.sc_b, j - 1)
+        an.sc_s[j] = sd_at(an.sc_s, j - 1)
+        j -= 1
+    end
+    an.sc_name[pos] = name
+    an.sc_k[pos] = res.k
+    an.sc_a[pos] = res.a
+    an.sc_b[pos] = res.b
+    an.sc_s[pos] = res.s
+end
+
+-- Lookup walking frames innermost-first, sorted rows with early exit.
+-- Returns the res record or nil.
+function lookup(an, name: string)
+    local f = #an.fr
+    while f >= 1 do
+        local flo = P.id_at(an.fr, f) + 1
+        local fhi = an.sc_nrows
+        if f < #an.fr then
+            fhi = P.id_at(an.fr, f + 1)
+        end
+        local i = flo
+        while i <= fhi do
+            if sd_at(an.sc_name, i) == name then
+                return {
+                    k = P.id_at(an.sc_k, i),
+                    a = P.id_at(an.sc_a, i),
+                    b = P.id_at(an.sc_b, i),
+                    s = sd_at(an.sc_s, i),
+                }
+            end
+            if sd_at(an.sc_name, i) > name then
+                break
+            end
+            i += 1
+        end
+        f -= 1
+    end
+    return nil
+end
+
+-- Lookup in the TOP scope frame only (Rust's lookup_global:
+-- scopes.first()). Only meaningful in main-chunk contexts (during a
+-- `local function` body the cur_fn is set and this is never called).
+-- The record return comes before the nil return: a nil-typed first
+-- return would poison the function's type (the smap_get rule).
+function lookup_global(an, name: string)
+    local fhi = an.top_rows
+    if #an.fr >= 2 then
+        fhi = P.id_at(an.fr, 2)
+    end
+    local i = 1
+    while i <= fhi do
+        if sd_at(an.sc_name, i) == name then
+            return {
+                k = P.id_at(an.sc_k, i),
+                a = P.id_at(an.sc_a, i),
+                b = P.id_at(an.sc_b, i),
+                s = sd_at(an.sc_s, i),
+            }
+        end
+        if sd_at(an.sc_name, i) > name then
+            break
+        end
+        i += 1
+    end
+    return nil
+end
+
+-- Reset the frame stack for a hoisted function's analysis. Rust sets
+-- `scopes = vec![top_scope.clone()]` and declares the params INTO that
+-- clone — one merged, sorted map — so all_names (the IR0101
+-- suggestion order) lists top-scope names and params INTERLEAVED in
+-- sort order, not top-then-params. The shared top rows are copied to
+-- a fresh frame above them (rows top+1..), params merge into the
+-- copy, and the body's blocks stack above. The copy costs top_rows
+-- pushes per function; rows 1..top_rows stay pristine for the next
+-- one.
+function begin_function(an)
+    sc_truncate_to(an, an.top_rows)
+    while #an.fr > 0 do
+        table.remove(an.fr, #an.fr)
+    end
+    table.insert(an.fr, an.top_rows)
+    local i = 1
+    local t = an.top_rows
+    while i <= t do
+        table.insert(an.sc_name, sd_at(an.sc_name, i))
+        table.insert(an.sc_k, P.id_at(an.sc_k, i))
+        table.insert(an.sc_a, P.id_at(an.sc_a, i))
+        table.insert(an.sc_b, P.id_at(an.sc_b, i))
+        table.insert(an.sc_s, sd_at(an.sc_s, i))
+        an.sc_nrows += 1
+        i += 1
+    end
+end
+
+-- Reset for the main chunk: the top scope frame is the base.
+function begin_main(an)
+    sc_truncate_to(an, an.top_rows)
+    while #an.fr > 0 do
+        table.remove(an.fr, #an.fr)
+    end
+    table.insert(an.fr, 0)
+end
+
+-- Reset for a `local function` body: an EMPTY base frame (Rust's
+-- vec![Scope::default()] — locals of enclosing scopes invisible).
+-- entry_nrows must be the row count on entry; the caller restores.
+function begin_local_fn(an, entry_nrows: int)
+    while #an.fr > 0 do
+        table.remove(an.fr, #an.fr)
+    end
+    table.insert(an.fr, entry_nrows)
+end
+
+-- ---------------------------------------------------------------------------
+-- Functions, locals, globals
+-- ---------------------------------------------------------------------------
+
+function fn_count(an): int
+    return #an.fn_name
+end
+
+-- Append one function row (name, span, body block node). Returns the
+-- 1-based fn row. Its local count starts at zero; loc_push assigns
+-- each local its own Rust index in the owner fn.
+function fn_push(an, name: string, lo: int, hi: int, body: int): int
+    table.insert(an.fn_name, name)
+    table.insert(an.fn_lo, lo)
+    table.insert(an.fn_hi, hi)
+    table.insert(an.fn_body, body)
+    table.insert(an.fn_nparams, 0)
+    table.insert(an.fn_nlocals, 0)
+    return #an.fn_name
+end
+
+-- Append one local row owned by function fid. Returns the 1-based
+-- row; the row records its Rust per-fn index (loc_idx) so resolution
+-- rows print Rust's LocalIdx no matter how rows interleave.
+function loc_push(an, fid: int, name: string, lo: int, hi: int, is_param: int): int
+    table.insert(an.loc_name, name)
+    table.insert(an.loc_lo, lo)
+    table.insert(an.loc_hi, hi)
+    table.insert(an.loc_param, is_param)
+    table.insert(an.loc_owner, fid)
+    table.insert(an.loc_idx, P.id_at(an.fn_nlocals, fid))
+    an.fn_nlocals[fid] = P.id_at(an.fn_nlocals, fid) + 1
+    if is_param == 1 then
+        an.fn_nparams[fid] = P.id_at(an.fn_nparams, fid) + 1
+    end
+    return #an.loc_name
+end
+
+-- The param rows of function fid, in declaration order (a fresh
+-- array of absolute row ids). Params are exactly the owner's rows
+-- flagged loc_param.
+function fn_params_of(an, fid: int): int[]
+    local out: int[] = { }
+    local i = 1
+    local n = #an.loc_owner
+    while i <= n do
+        if P.id_at(an.loc_owner, i) == fid and P.id_at(an.loc_param, i) == 1 then
+            table.insert(out, i)
+        end
+        i += 1
+    end
+    return out
+end
+
+function glob_count(an): int
+    return #an.glob_name
+end
+
+-- Append one global row. Returns the 1-based row.
+function glob_push(an, name: string, lo: int, hi: int): int
+    table.insert(an.glob_name, name)
+    table.insert(an.glob_lo, lo)
+    table.insert(an.glob_hi, hi)
+    return #an.glob_name
+end
+
+-- ---------------------------------------------------------------------------
+-- Hoisting collect rows (top scope, namespaces, enums)
+-- ---------------------------------------------------------------------------
+
+-- Collect-phase declare into the top scope: UNSORTED rows with
+-- BTreeMap overwrite semantics (a later hoist of the same name
+-- replaces the resolution). Sorted once, after hoisting.
+function top_collect(an, name: string, res)
+    local i = 1
+    while i <= an.sc_nrows do
+        if sd_at(an.sc_name, i) == name then
+            an.sc_k[i] = res.k
+            an.sc_a[i] = res.a
+            an.sc_b[i] = res.b
+            an.sc_s[i] = res.s
+            return
+        end
+        i += 1
+    end
+    table.insert(an.sc_name, name)
+    table.insert(an.sc_k, res.k)
+    table.insert(an.sc_a, res.a)
+    table.insert(an.sc_b, res.b)
+    table.insert(an.sc_s, res.s)
+    an.sc_nrows += 1
+end
+
+-- Collect-phase lookup in the top rows (what has been hoisted so far).
+function top_has(an, name: string): bool
+    local i = 1
+    while i <= an.sc_nrows do
+        if sd_at(an.sc_name, i) == name then
+            return true
+        end
+        i += 1
+    end
+    return false
+end
+
+-- Namespace registration: (ns, method) -> fid, LAST registration
+-- wins (BTreeMap insert overwrites).
+function ns_collect(an, ns: string, method: string, fid: int)
+    local i = 1
+    local n = #an.ns_c_ns
+    while i <= n do
+        if sd_at(an.ns_c_ns, i) == ns and sd_at(an.ns_c_method, i) == method then
+            an.ns_c_fid[i] = fid
+            return
+        end
+        i += 1
+    end
+    table.insert(an.ns_c_ns, ns)
+    table.insert(an.ns_c_method, method)
+    table.insert(an.ns_c_fid, fid)
+end
+
+-- Enum registration: a re-declared type name replaces the variant
+-- list (BTreeMap insert overwrites).
+function enum_collect(an, name: string, variants: string[])
+    local i = 1
+    local n = #an.enum_c_name
+    while i <= n do
+        if sd_at(an.enum_c_name, i) == name then
+            -- drop the old group's variant rows
+            local g = P.id_at(an.enum_c_group, i)
+            local w = #an.enum_c_var
+            while w >= 1 do
+                if P.id_at(an.enum_c_group, w) == g then
+                    table.remove(an.enum_c_var, w)
+                    table.remove(an.enum_c_group, w)
+                end
+                w -= 1
+            end
+            local j = 1
+            local vn = #variants
+            while j <= vn do
+                table.insert(an.enum_c_var, sd_at(variants, j))
+                table.insert(an.enum_c_group, i)
+                j += 1
+            end
+            return
+        end
+        i += 1
+    end
+    local gnew = #an.enum_c_name + 1
+    table.insert(an.enum_c_name, name)
+    local j = 1
+    local vn = #variants
+    while j <= vn do
+        table.insert(an.enum_c_var, sd_at(variants, j))
+        table.insert(an.enum_c_group, gnew)
+        j += 1
+    end
+end
+
+-- ---------------------------------------------------------------------------
+-- Pass A: hoisting
+-- ---------------------------------------------------------------------------
+
+-- Register the params of a freshly pushed fn row (a PARAM node chain
+-- under the FN_BODY / FUNCTION node).
+function hoist_params(an, p, fid: int, params_head: int)
+    local id = params_head
+    while id ~= 0 do
+        local nm = P.child_a(p, id)
+        loc_push(an, fid, P.name_text(p, nm), P.lo_of(p, nm), P.hi_of(p, nm), 1)
+        id = P.next_of(p, id)
+    end
+end
+
+-- The chain length of a sibling list.
+function count_chain(p, head: int): int
+    local n = 0
+    local id = head
+    while id ~= 0 do
+        n += 1
+        id = P.next_of(p, id)
+    end
+    return n
+end
+
+function hoist_toplevel(an, p, block: int)
+    local stmt = P.child_a(p, block)
+    while stmt ~= 0 do
+        local k = P.kind_of(p, stmt)
+        if k == A.FUNC_DECL then
+            local target = P.child_a(p, stmt)
+            local body = P.child_b(p, stmt)
+            local base = P.child_a(p, target)
+            local path = P.child_b(p, target)
+            local method = P.child_c(p, target)
+            local base_name = P.name_text(p, base)
+            if count_chain(p, path) > 0 or method ~= 0 then
+                -- function A.b() / function A:b(): a namespace method
+                local method_name = ""
+                if method ~= 0 then
+                    method_name = P.name_text(p, method)
+                else
+                    local last = path
+                    local nxt = P.next_of(p, last)
+                    while nxt ~= 0 do
+                        last = nxt
+                        nxt = P.next_of(p, last)
+                    end
+                    method_name = P.name_text(p, last)
+                end
+                local fid = fn_push(an, base_name .. "." .. method_name, P.lo_of(p, stmt), P.hi_of(p, stmt), P.child_c(p, body))
+                if method ~= 0 then
+                    -- the implicit self parameter carries the BASE
+                    -- name's span (Rust: target.base.span)
+                    loc_push(an, fid, "self", P.lo_of(p, base), P.hi_of(p, base), 1)
+                end
+                hoist_params(an, p, fid, P.child_a(p, body))
+                ns_collect(an, base_name, method_name, fid)
+            else
+                local fid = fn_push(an, base_name, P.lo_of(p, stmt), P.hi_of(p, stmt), P.child_c(p, body))
+                hoist_params(an, p, fid, P.child_a(p, body))
+                top_collect(an, base_name, res_fn(fid))
+            end
+        elseif k == A.TYPE_DECL then
+            local nm = P.child_a(p, stmt)
+            local vars: string[] = { }
+            local v = P.child_b(p, stmt)
+            while v ~= 0 do
+                table.insert(vars, P.name_text(p, P.child_a(p, v)))
+                v = P.next_of(p, v)
+            end
+            enum_collect(an, P.name_text(p, nm), vars)
+        elseif k == A.ASSIGN then
+            local t = P.child_a(p, stmt)
+            while t ~= 0 do
+                if P.kind_of(p, t) == A.VAR then
+                    local nm = P.child_a(p, t)
+                    local name = P.name_text(p, nm)
+                    if not top_has(an, name) then
+                        local g = glob_push(an, name, P.lo_of(p, nm), P.hi_of(p, nm))
+                        top_collect(an, name, res_global(g))
+                    end
+                end
+                t = P.next_of(p, t)
+            end
+        elseif k == A.LOCAL then
+            local nt = P.child_a(p, stmt)
+            while nt ~= 0 do
+                local nm = P.child_a(p, nt)
+                local name = P.name_text(p, nm)
+                if not top_has(an, name) then
+                    local g = glob_push(an, name, P.lo_of(p, nm), P.hi_of(p, nm))
+                    top_collect(an, name, res_global(g))
+                end
+                nt = P.next_of(p, nt)
+            end
+        end
+        stmt = P.next_of(p, stmt)
+    end
+end
+
+-- Sort the hoisted top rows by name (insertion sort; the row set is
+-- the hoisted name count), then pin the shared top frame boundary.
+function hoist_finalize(an)
+    local n = an.sc_nrows
+    local i = 2
+    while i <= n do
+        local nm = sd_at(an.sc_name, i)
+        local k = P.id_at(an.sc_k, i)
+        local a = P.id_at(an.sc_a, i)
+        local b = P.id_at(an.sc_b, i)
+        local s = sd_at(an.sc_s, i)
+        local j = i - 1
+        while j >= 1 and sd_at(an.sc_name, j) > nm do
+            an.sc_name[j + 1] = sd_at(an.sc_name, j)
+            an.sc_k[j + 1] = P.id_at(an.sc_k, j)
+            an.sc_a[j + 1] = P.id_at(an.sc_a, j)
+            an.sc_b[j + 1] = P.id_at(an.sc_b, j)
+            an.sc_s[j + 1] = sd_at(an.sc_s, j)
+            j -= 1
+        end
+        an.sc_name[j + 1] = nm
+        an.sc_k[j + 1] = k
+        an.sc_a[j + 1] = a
+        an.sc_b[j + 1] = b
+        an.sc_s[j + 1] = s
+        i += 1
+    end
+    an.top_rows = n
+    while #an.fr > 0 do
+        table.remove(an.fr, #an.fr)
+    end
+    table.insert(an.fr, 0)
+    an.hoisted_globals = #an.glob_name
+    ns_finalize(an)
+    enum_finalize(an)
+end
+
+-- Sort the collected namespace rows by (ns, method) — BTreeMap
+-- iteration order — and build the ns/method range tables.
+function ns_finalize(an)
+    local n = #an.ns_c_ns
+    local i = 2
+    while i <= n do
+        local ns = sd_at(an.ns_c_ns, i)
+        local m = sd_at(an.ns_c_method, i)
+        local f = P.id_at(an.ns_c_fid, i)
+        local j = i - 1
+        while j >= 1 do
+            local jns = sd_at(an.ns_c_ns, j)
+            local jm = sd_at(an.ns_c_method, j)
+            if jns > ns or (jns == ns and jm > m) then
+                an.ns_c_ns[j + 1] = sd_at(an.ns_c_ns, j)
+                an.ns_c_method[j + 1] = sd_at(an.ns_c_method, j)
+                an.ns_c_fid[j + 1] = P.id_at(an.ns_c_fid, j)
+                j -= 1
+            else
+                break
+            end
+        end
+        an.ns_c_ns[j + 1] = ns
+        an.ns_c_method[j + 1] = m
+        an.ns_c_fid[j + 1] = f
+        i += 1
+    end
+    local r = 1
+    while r <= n do
+        local cur = sd_at(an.ns_c_ns, r)
+        local start = #an.nsm_name + 1
+        local e = r
+        while e <= n and sd_at(an.ns_c_ns, e) == cur do
+            table.insert(an.nsm_name, sd_at(an.ns_c_method, e))
+            table.insert(an.nsm_fid, P.id_at(an.ns_c_fid, e))
+            e += 1
+        end
+        table.insert(an.ns_name, cur)
+        table.insert(an.ns_m_start, start)
+        table.insert(an.ns_m_end, #an.nsm_name + 1)
+        r = e
+    end
+end
+
+-- Sort the collected enum groups by type name and build the range
+-- tables (variants keep declaration order within a group).
+function enum_finalize(an)
+    local groups = #an.enum_c_name
+    local order: int[] = { }
+    local i = 1
+    while i <= groups do
+        table.insert(order, i)
+        i += 1
+    end
+    i = 2
+    while i <= groups do
+        local g = P.id_at(order, i)
+        local nm = sd_at(an.enum_c_name, g)
+        local j = i - 1
+        while j >= 1 and sd_at(an.enum_c_name, P.id_at(order, j)) > nm do
+            order[j + 1] = P.id_at(order, j)
+            j -= 1
+        end
+        order[j + 1] = g
+        i += 1
+    end
+    i = 1
+    while i <= groups do
+        local g = P.id_at(order, i)
+        table.insert(an.enum_name, sd_at(an.enum_c_name, g))
+        local start = #an.enum_var + 1
+        local w = 1
+        local vn = #an.enum_c_var
+        while w <= vn do
+            if P.id_at(an.enum_c_group, w) == g then
+                table.insert(an.enum_var, sd_at(an.enum_c_var, w))
+            end
+            w += 1
+        end
+        table.insert(an.enum_v_start, start)
+        table.insert(an.enum_v_end, #an.enum_var + 1)
+        i += 1
+    end
+end
+
+-- Find a namespace method (find_ns_func): the method row's fid, or 0.
+function find_ns_func(an, ns: string, method: string): int
+    local i = 1
+    local n = #an.ns_name
+    while i <= n do
+        if sd_at(an.ns_name, i) == ns then
+            local s = P.id_at(an.ns_m_start, i)
+            local e = P.id_at(an.ns_m_end, i)
+            local j = s
+            while j < e do
+                if sd_at(an.nsm_name, j) == method then
+                    return P.id_at(an.nsm_fid, j)
+                end
+                j += 1
+            end
+            return 0
+        end
+        i += 1
+    end
+    return 0
+end
+
+-- Does any namespace define this method? (user_has)
+function any_ns_has_method(an, method: string): bool
+    local i = 1
+    local n = #an.nsm_name
+    while i <= n do
+        if sd_at(an.nsm_name, i) == method then
+            return true
+        end
+        i += 1
+    end
+    return false
+end
+
+-- The first namespace (sorted order) defining this method: its name
+-- and the method, or "" when none. Rust: iterate &namespaces (sorted),
+-- first hit wins.
+function ns_with_method(an, method: string): string
+    local i = 1
+    local n = #an.ns_name
+    while i <= n do
+        local s = P.id_at(an.ns_m_start, i)
+        local e = P.id_at(an.ns_m_end, i)
+        local j = s
+        while j < e do
+            if sd_at(an.nsm_name, j) == method then
+                return sd_at(an.ns_name, i) .. "." .. method
+            end
+            j += 1
+        end
+        i += 1
+    end
+    return ""
+end
+
+-- Does the enum type exist?
+function enum_known(an, name: string): bool
+    local i = 1
+    local n = #an.enum_name
+    while i <= n do
+        if sd_at(an.enum_name, i) == name then
+            return true
+        end
+        i += 1
+    end
+    return false
+end
+
+-- ---------------------------------------------------------------------------
+-- Suggestions (closest / edit_distance)
+-- ---------------------------------------------------------------------------
+
+-- Rust's edit_distance over code points (Levenshtein, one row).
+function edit_distance(a: string, b: string): int
+    local ca = string.codepoints(a)
+    local cb = string.codepoints(b)
+    local la = #ca
+    local lb = #cb
+    local dp: int[] = { }
+    local j = 0
+    while j <= lb do
+        table.insert(dp, j)
+        j += 1
+    end
+    local i = 1
+    while i <= la do
+        local prev = P.id_at(dp, 1)
+        dp[1] = i
+        j = 1
+        while j <= lb do
+            local tmp = P.id_at(dp, j + 1)
+            local cost = 1
+            local ai = P.id_at(ca, i)
+            local bj = P.id_at(cb, j)
+            if ai == bj then
+                cost = 0
+            end
+            local v = tmp + 1
+            local w = P.id_at(dp, j) + 1
+            if w < v then
+                v = w
+            end
+            local u = prev + cost
+            if u < v then
+                v = u
+            end
+            dp[j + 1] = v
+            prev = tmp
+            j += 1
+        end
+        i += 1
+    end
+    return P.id_at(dp, lb + 1)
+end
+
+-- Rust's closest: first candidate at distance <= 3 wins; later
+-- candidates only win on a STRICTLY smaller distance.
+function closest(name: string, candidates: string[]): string
+    local best_d = 4
+    local best_s = ""
+    local i = 1
+    local n = #candidates
+    while i <= n do
+        local c = sd_at(candidates, i)
+        local d = edit_distance(name, c)
+        if d <= 3 and d < best_d then
+            best_d = d
+            best_s = c
+        end
+        i += 1
+    end
+    return best_s
+end
+
+-- Rust's all_names: every scope's names outermost-to-innermost
+-- (sorted within each frame — the rows are), skipping empty and
+-- all-ASCII-digit names, then the globals table in index order.
+function all_names(an): string[]
+    local out: string[] = { }
+    local f = 1
+    local nfr = #an.fr
+    while f <= nfr do
+        local flo = P.id_at(an.fr, f) + 1
+        local fhi = an.sc_nrows
+        if f < nfr then
+            fhi = P.id_at(an.fr, f + 1)
+        end
+        local i = flo
+        while i <= fhi do
+            local nm = sd_at(an.sc_name, i)
+            if nm ~= "" and not all_digits(nm) then
+                table.insert(out, nm)
+            end
+            i += 1
+        end
+        f += 1
+    end
+    local g = 1
+    local gn = #an.glob_name
+    while g <= gn do
+        table.insert(out, sd_at(an.glob_name, g))
+        g += 1
+    end
+    return out
+end
+
+function all_digits(s: string): bool
+    local cps = string.codepoints(s)
+    local i = 1
+    local n = #cps
+    if n == 0 then
+        return false
+    end
+    while i <= n do
+        local c = P.id_at(cps, i)
+        if c < 48 or c > 57 then
+            return false
+        end
+        i += 1
+    end
+    return true
+end
+
+-- ---------------------------------------------------------------------------
+-- Diagnostics
+-- ---------------------------------------------------------------------------
+
+function push_diag(an, code: string, msg: string, file: int, lo: int, hi: int, label: string, help: string, seclo: int, sechi: int, sectext: string)
+    table.insert(an.dcodes, code)
+    table.insert(an.dmsgs, msg)
+    table.insert(an.dfile, file)
+    table.insert(an.dlos, lo)
+    table.insert(an.dhis, hi)
+    table.insert(an.dlabels, label)
+    table.insert(an.dhelps, help)
+    table.insert(an.dseclos, seclo)
+    table.insert(an.dsechi, sechi)
+    table.insert(an.dsectext, sectext)
+end
+
+-- Count funnel.
+function diag_count(an): int
+    return #an.dcodes
+end
+
+-- Convert to diag.ir records (the parser's make_diags shape, with
+-- per-diag file ids).
+function make_diags(an)
+    local out = { diag.error("", "", 0, 0, 0) }
+    table.remove(out, 1)
+    local i = 1
+    local n = #an.dcodes
+    while i <= n do
+        local c = sd_at(an.dcodes, i)
+        local m = sd_at(an.dmsgs, i)
+        local f = P.id_at(an.dfile, i)
+        local lo = P.id_at(an.dlos, i)
+        local hi = P.id_at(an.dhis, i)
+        local lab = sd_at(an.dlabels, i)
+        local h = sd_at(an.dhelps, i)
+        local slo = P.id_at(an.dseclos, i)
+        local shi = P.id_at(an.dsechi, i)
+        local st = sd_at(an.dsectext, i)
+        local d = diag.error(c, m, f, lo, hi)
+        if lab ~= "" then
+            diag.label(d, lab)
+        end
+        if slo ~= 0 then
+            diag.secondary(d, f, slo, shi, st)
+        end
+        if h ~= "" then
+            diag.help(d, h)
+        end
+        table.insert(out, d)
+        i += 1
+    end
+    return out
+end
+
+-- ---------------------------------------------------------------------------
+-- The checking walk
+-- ---------------------------------------------------------------------------
+
+-- check_block: one frame per block; statements, then the trailing
+-- return's values.
+function check_block(an, p, block: int)
+    sc_push(an)
+    local stmt = P.child_a(p, block)
+    while stmt ~= 0 do
+        check_stmt(an, p, stmt)
+        stmt = P.next_of(p, stmt)
+    end
+    local ret = P.child_b(p, block)
+    if ret ~= 0 then
+        local v = P.child_a(p, ret)
+        while v ~= 0 do
+            check_expr(an, p, v)
+            v = P.next_of(p, v)
+        end
+    end
+    sc_pop(an)
+end
+
+function check_stmt(an, p, stmt: int)
+    local k = P.kind_of(p, stmt)
+    if k == A.LOCAL then
+        check_local(an, p, stmt)
+    elseif k == A.ASSIGN then
+        local v = P.child_b(p, stmt)
+        while v ~= 0 do
+            check_expr(an, p, v)
+            v = P.next_of(p, v)
+        end
+        local t = P.child_a(p, stmt)
+        while t ~= 0 do
+            check_expr(an, p, t)
+            t = P.next_of(p, t)
+        end
+    elseif k == A.COMPOUND then
+        check_expr(an, p, P.child_a(p, stmt))
+        check_expr(an, p, P.child_b(p, stmt))
+    elseif k == A.EXPR_STMT then
+        check_expr(an, p, P.child_a(p, stmt))
+    elseif k == A.IF then
+        local arm = P.child_a(p, stmt)
+        while arm ~= 0 do
+            check_expr(an, p, P.child_a(p, arm))
+            check_block(an, p, P.child_b(p, arm))
+            arm = P.next_of(p, arm)
+        end
+        local els = P.child_b(p, stmt)
+        if els ~= 0 then
+            check_block(an, p, els)
+        end
+    elseif k == A.WHILE then
+        check_expr(an, p, P.child_a(p, stmt))
+        an.loop_depth += 1
+        check_block(an, p, P.child_b(p, stmt))
+        an.loop_depth -= 1
+    elseif k == A.REPEAT then
+        an.loop_depth += 1
+        check_block(an, p, P.child_a(p, stmt))
+        an.loop_depth -= 1
+        check_expr(an, p, P.child_b(p, stmt))
+    elseif k == A.NUM_FOR then
+        local var = P.child_a(p, stmt)
+        check_expr(an, p, P.child_b(p, stmt))
+        check_expr(an, p, P.child_c(p, stmt))
+        local step = P.child_d(p, stmt)
+        if step ~= 0 then
+            check_expr(an, p, step)
+        end
+        declare_name_local_or_global(an, p, var)
+        an.loop_depth += 1
+        check_block(an, p, P.child_e(p, stmt))
+        an.loop_depth -= 1
+    elseif k == A.ITER_FOR then
+        check_iterfor(an, p, stmt)
+    elseif k == A.RETURN then
+        local rs = P.child_a(p, stmt)
+        local v = P.child_a(p, rs)
+        while v ~= 0 do
+            check_expr(an, p, v)
+            v = P.next_of(p, v)
+        end
+    elseif k == A.BREAK then
+        if an.loop_depth == 0 then
+            push_diag(an, "IR0008", "`break` is not inside a loop", P.file_of(p, stmt), P.lo_of(p, stmt), P.hi_of(p, stmt), "nothing to break out of here", "move it inside a `for` or `while` block, or use `return` to leave the function", 0, 0, "")
+        end
+    elseif k == A.CONTINUE then
+        if an.loop_depth == 0 then
+            push_diag(an, "IR0009", "`continue` is not inside a loop", P.file_of(p, stmt), P.lo_of(p, stmt), P.hi_of(p, stmt), "nothing to skip to here", "move it inside a `for` or `while` block", 0, 0, "")
+        end
+    elseif k == A.DROP then
+        local nm = P.child_a(p, stmt)
+        local name = P.name_text(p, nm)
+        local res = lookup(an, name)
+        if res ~= nil then
+            set_res_node(an, p, nm, res)
+        end
+        if lookup(an, name) == nil then
+            push_diag(an, "IR0101", "`" .. name .. "` is not defined", P.file_of(p, stmt), P.lo_of(p, stmt), P.hi_of(p, stmt), "nothing with this name is in scope", "", 0, 0, "")
+        end
+    end
+    -- FUNC_DECL / TYPE_DECL: already hoisted, nothing to do
+end
+
+-- Declare a loop/iter variable (NumFor var, IterFor names): a local
+-- when inside a function, a global in the main chunk. The res row and
+-- the scope declaration land on the NAME node.
+function declare_name_local_or_global(an, p, nm: int)
+    local name = P.name_text(p, nm)
+    if an.cur_fn ~= 0 then
+        local row = loc_push(an, an.cur_fn, name, P.lo_of(p, nm), P.hi_of(p, nm), 0)
+        set_res_node(an, p, nm, res_local(an.cur_fn, row))
+        declare(an, name, res_local(an.cur_fn, row))
+    else
+        local g = glob_push(an, name, P.lo_of(p, nm), P.hi_of(p, nm))
+        set_res_node(an, p, nm, res_global(g))
+        declare(an, name, res_global(g))
+    end
+end
+
+-- The binding res for a declared name inside a function: always a
+-- fresh local row (Rust pushes into funcs[cur_fn].locals).
+function bind_local_res(an, p, nm: int)
+    local row = loc_push(an, an.cur_fn, P.name_text(p, nm), P.lo_of(p, nm), P.hi_of(p, nm), 0)
+    return res_local(an.cur_fn, row)
+end
+
+-- The binding res for a declared name in the main chunk: REUSE the
+-- hoisted global slot when the top scope holds a plain global for
+-- the name (Rust's `if let Some(Res::Global(idx)) = lookup_global`),
+-- else a fresh global row.
+function bind_global_res(an, p, nm: int)
+    local name = P.name_text(p, nm)
+    local g = lookup_global(an, name)
+    if g ~= nil then
+        if g.k == RK_GLOBAL then
+            return res_global(g.a)
+        end
+    end
+    local row = glob_push(an, name, P.lo_of(p, nm), P.hi_of(p, nm))
+    return res_global(row)
+end
+
+-- `local` declarations, including the `local function name(...) end`
+-- sugar (a named function VALUE bound before its body is analyzed, so
+-- the body can call itself; the body sees its own name and params and
+-- NOTHING else — Rust's analyze_local_fn_with_self starts from an
+-- empty scope).
+function check_local(an, p, stmt: int)
+    local names_head = P.child_a(p, stmt)
+    local init_head = P.child_b(p, stmt)
+    if count_chain(p, names_head) == 1 and count_chain(p, init_head) == 1 then
+        local init = init_head
+        if P.kind_of(p, init) == A.FUNCTION then
+            local nt = names_head
+            local nm = P.child_a(p, nt)
+            local name = P.name_text(p, nm)
+            -- one analysis round: this decl span is visited exactly
+            -- once, so no local_fn_decls table is needed (the Rust
+            -- analyzer needs it across rounds; 4b reintroduces it)
+            local fid = fn_push(an, name, P.lo_of(p, init), P.hi_of(p, init), P.child_c(p, init))
+            hoist_params(an, p, fid, P.child_a(p, init))
+            -- the binding (a local row inside a function; in the main
+            -- chunk the hoisted global slot is reused when the top
+            -- scope holds one for the name). Rust pushes the binding
+            -- into the ENCLOSING function's locals after the FnInfo;
+            -- the per-fn index makes the row order irrelevant.
+            local res
+            if an.cur_fn ~= 0 then
+                res = bind_local_res(an, p, nm)
+            else
+                res = bind_global_res(an, p, nm)
+            end
+            set_res_node(an, p, nm, res)
+            declare(an, name, res)
+            -- analyze the body inline: empty base frame, its own name
+            -- (self-recursion) and params visible, everything else not
+            local saved_fn = an.cur_fn
+            local saved_fr: int[] = { }
+            local fi = 1
+            local fn_n = #an.fr
+            while fi <= fn_n do
+                table.insert(saved_fr, P.id_at(an.fr, fi))
+                fi += 1
+            end
+            local entry = an.sc_nrows
+            an.cur_fn = fid
+            begin_local_fn(an, entry)
+            declare(an, name, res)
+            local pids = fn_params_of(an, fid)
+            local pi = 1
+            local pn = #pids
+            while pi <= pn do
+                local prow = P.id_at(pids, pi)
+                declare(an, sd_at(an.loc_name, prow), res_local(fid, prow))
+                pi += 1
+            end
+            check_block(an, p, P.child_c(p, init))
+            sc_truncate_to(an, entry)
+            while #an.fr > 0 do
+                table.remove(an.fr, #an.fr)
+            end
+            local ri = 1
+            local rn = #saved_fr
+            while ri <= rn do
+                table.insert(an.fr, P.id_at(saved_fr, ri))
+                ri += 1
+            end
+            an.cur_fn = saved_fn
+            return
+        end
+    end
+    -- plain locals: init exprs first, then declarations
+    local e = init_head
+    while e ~= 0 do
+        check_expr(an, p, e)
+        e = P.next_of(p, e)
+    end
+    local nt = names_head
+    while nt ~= 0 do
+        local nm = P.child_a(p, nt)
+        local name = P.name_text(p, nm)
+        local res
+        if an.cur_fn ~= 0 then
+            res = bind_local_res(an, p, nm)
+        else
+            res = bind_global_res(an, p, nm)
+        end
+        set_res_node(an, p, nm, res)
+        declare(an, name, res)
+        nt = P.next_of(p, nt)
+    end
+end
+
+-- `for k, v in ipairs(xs)` / `pairs(xs)`: only the argument is
+-- checked, and the iterator name resolves to the Iter builtin. Any
+-- other iterator expression is checked as an expression.
+function check_iterfor(an, p, stmt: int)
+    local names_head = P.child_a(p, stmt)
+    local iter = P.child_b(p, stmt)
+    local body = P.child_c(p, stmt)
+    local matched = false
+    if P.kind_of(p, iter) == A.CALL then
+        local func = P.child_a(p, iter)
+        if P.kind_of(p, func) == A.VAR then
+            local nm = P.child_a(p, func)
+            local fname = P.name_text(p, nm)
+            if fname == "ipairs" or fname == "pairs" then
+                matched = true
+                local arg = P.child_b(p, iter)
+                while arg ~= 0 do
+                    check_expr(an, p, arg)
+                    arg = P.next_of(p, arg)
+                end
+                set_res_node(an, p, func, res_builtin(B_ITER))
+                check_iterfor_body(an, p, names_head, body)
+            end
+        end
+    end
+    if not matched then
+        check_expr(an, p, iter)
+        check_iterfor_body(an, p, names_head, body)
+    end
+end
+
+function check_iterfor_body(an, p, names_head: int, body: int)
+    local nm = names_head
+    while nm ~= 0 do
+        declare_name_local_or_global(an, p, nm)
+        nm = P.next_of(p, nm)
+    end
+    an.loop_depth += 1
+    check_block(an, p, body)
+    an.loop_depth -= 1
+end
+
+-- check_expr: the resolution-relevant traversal of one expression,
+-- in the Rust analyzer's exact visit order.
+function check_expr(an, p, e: int)
+    local k = P.kind_of(p, e)
+    if k == A.VAR then
+        check_var(an, p, e)
+    elseif k == A.FIELD then
+        -- `math.pi` / `math.e`: namespace constants short-circuit
+        -- BEFORE the base is checked — no row, no diagnostic (the
+        -- float type itself is slice 4b)
+        local base = P.child_a(p, e)
+        if P.kind_of(p, base) == A.VAR then
+            local bn = P.child_a(p, base)
+            local bname = P.name_text(p, bn)
+            if lookup(an, bname) == nil and bname == "math" then
+                local fld = P.child_b(p, e)
+                local fname = P.name_text(p, fld)
+                if fname == "pi" or fname == "e" then
+                    return
+                end
+            end
+        end
+        check_expr(an, p, base)
+    elseif k == A.INDEX then
+        check_expr(an, p, P.child_a(p, e))
+        check_expr(an, p, P.child_b(p, e))
+    elseif k == A.CALL then
+        check_call(an, p, e)
+    elseif k == A.METHOD_CALL then
+        check_expr(an, p, P.child_a(p, e))
+        local arg = P.child_c(p, e)
+        while arg ~= 0 do
+            check_expr(an, p, arg)
+            arg = P.next_of(p, arg)
+        end
+        -- std method sugar (s.upper(), xs.insert(v)) is TYPE-dependent
+        -- (the receiver's inferred type picks the namespace) — slice
+        -- 4b emits those `std` rows; 4a resolves only user namespaces
+        local mnode = P.child_b(p, e)
+        local mname = P.name_text(p, mnode)
+        if not any_ns_has_method(an, mname) then
+            -- (std sugar would go here in 4b; no row in 4a)
+        end
+        local nsm = ns_with_method(an, mname)
+        if nsm ~= "" then
+            set_res_node(an, p, e, res_ns(nsm))
+        end
+        -- no namespace method and no std function: IR0440 is 4b's;
+        -- nothing else to do here
+    elseif k == A.BIN then
+        check_expr(an, p, P.child_a(p, e))
+        check_expr(an, p, P.child_b(p, e))
+    elseif k == A.UN then
+        check_expr(an, p, P.child_a(p, e))
+    elseif k == A.TABLE then
+        local f = P.child_a(p, e)
+        while f ~= 0 do
+            local fk = P.kind_of(p, f)
+            if fk == A.TABLE_NAMED then
+                check_expr(an, p, P.child_b(p, f))
+            elseif fk == A.TABLE_INDEXED then
+                check_expr(an, p, P.child_a(p, f))
+                check_expr(an, p, P.child_b(p, f))
+            elseif fk == A.TABLE_POS then
+                check_expr(an, p, P.child_a(p, f))
+            end
+            f = P.next_of(p, f)
+        end
+    elseif k == A.IS then
+        check_expr(an, p, P.child_a(p, e))
+        local tyn = P.child_b(p, e)
+        local tyname = P.name_text(p, tyn)
+        if not enum_known(an, tyname) then
+            push_diag(an, "IR0101", "`" .. tyname .. "` is not a known type", P.file_of(p, tyn), P.lo_of(p, tyn), P.hi_of(p, tyn), "", "declare it with `type {} = ...`", 0, 0, "")
+        end
+    end
+    -- NIL/BOOL/INT/FLOAT/STR: nothing. FUNCTION: the closure
+    -- diagnostic (IR0001) is slice 4b's; nothing here.
+end
+
+-- A Var use: resolve, record, and diagnose when undefined.
+function check_var(an, p, e: int)
+    local nm = P.child_a(p, e)
+    local name = P.name_text(p, nm)
+    local res = lookup(an, name)
+    if res ~= nil then
+        set_res_node(an, p, nm, res)
+        return
+    end
+    local b = builtin_from_name(name)
+    if b ~= 0 then
+        set_res_node(an, p, nm, res_builtin(b))
+        return
+    end
+    local cands = all_names(an)
+    local sugg = closest(name, cands)
+    if sugg ~= "" then
+        push_diag(an, "IR0101", "`" .. name .. "` is not defined", P.file_of(p, nm), P.lo_of(p, nm), P.hi_of(p, nm), "not defined before this line", "did you mean `" .. sugg .. "`?", 0, 0, "")
+    else
+        push_diag(an, "IR0101", "`" .. name .. "` is not defined", P.file_of(p, nm), P.lo_of(p, nm), P.hi_of(p, nm), "not defined before this line", "define it first with `local`", 0, 0, "")
+    end
+    set_res_node(an, p, nm, res_error())
+end
+
+-- A call: the arguments are checked FIRST, then the callee resolves.
+function check_call(an, p, e: int)
+    local func = P.child_a(p, e)
+    local arg = P.child_b(p, e)
+    while arg ~= 0 do
+        check_expr(an, p, arg)
+        arg = P.next_of(p, arg)
+    end
+    local k = P.kind_of(p, func)
+    if k == A.VAR then
+        local nm = P.child_a(p, func)
+        local name = P.name_text(p, nm)
+        local res = lookup(an, name)
+        if res ~= nil then
+            set_res_node(an, p, nm, res)
+            return
+        end
+        local b = builtin_from_name(name)
+        if b ~= 0 then
+            set_res_node(an, p, nm, res_builtin(b))
+            return
+        end
+        -- undefined callee: the Var path (IR0101 + error row)
+        check_var(an, p, func)
+        return
+    end
+    if k == A.FIELD then
+        local base = P.child_a(p, func)
+        local fld = P.child_b(p, func)
+        if P.kind_of(p, base) == A.VAR then
+            local bn = P.child_a(p, base)
+            local bname = P.name_text(p, bn)
+            if lookup(an, bname) == nil then
+                local sid = S.std_id(bname, P.name_text(p, fld))
+                if sid ~= 0 then
+                    set_res_node(an, p, func, res_std(sid))
+                    return
+                end
+            end
+        end
+        -- user namespace: Account.new(...)
+        check_expr(an, p, base)
+        if P.kind_of(p, base) == A.VAR then
+            local bn = P.child_a(p, base)
+            local bname = P.name_text(p, bn)
+            local fldn = P.child_b(p, func)
+            local fid = find_ns_func(an, bname, P.name_text(p, fldn))
+            if fid ~= 0 then
+                set_res_node(an, p, func, res_ns(bname .. "." .. P.name_text(p, fldn)))
+                return
+            end
+        end
+        -- fall through to the generic Field path: the WHOLE callee
+        -- expression is checked (visiting the base a second time —
+        -- the Rust analyzer does the same, double IR0101 and all)
+        check_expr(an, p, func)
+        return
+    end
+    -- any other callee shape: just check it
+    check_expr(an, p, func)
+end
+
+-- ---------------------------------------------------------------------------
+-- The analysis rounds
+-- ---------------------------------------------------------------------------
+
+-- One hoisted function: params declared in a frame above the shared
+-- top scope, body checked once (the move/mode/ret passes are later
+-- slices), scope rows truncated back to the top frame afterwards.
+function analyze_fn_body(an, p, fid: int)
+    an.cur_fn = fid
+    begin_function(an)
+    local pids = fn_params_of(an, fid)
+    local pi = 1
+    local pn = #pids
+    while pi <= pn do
+        local prow = P.id_at(pids, pi)
+        declare(an, sd_at(an.loc_name, prow), res_local(fid, prow))
+        pi += 1
+    end
+    check_block(an, p, P.id_at(an.fn_body, fid))
+    sc_truncate_to(an, an.top_rows)
+    an.cur_fn = 0
+end
+
+-- The whole 4a analysis: hoist, functions in id order, then the main
+-- chunk. This mirrors the Rust analyzer's FINAL rounds exactly (the
+-- earlier propagation rounds only matter for types, and their
+-- diagnostics are discarded).
+function analyze(an, p)
+    hoist_toplevel(an, p, P.child_a(p, p.chunk))
+    hoist_finalize(an)
+    local n_hoisted = fn_count(an)
+    local fid = 1
+    while fid <= n_hoisted do
+        analyze_fn_body(an, p, fid)
+        fid += 1
+    end
+    an.cur_fn = 0
+    begin_main(an)
+    check_block(an, p, P.child_a(p, p.chunk))
+    sc_truncate_to(an, an.top_rows)
+end
+
+-- ---------------------------------------------------------------------------
+-- The stable resolution dump
+-- ---------------------------------------------------------------------------
+
+function line_count(an): int
+    return #an.lines
+end
+
+function line_at(an, i: int): string
+    local v = an.lines[i]
+    if v ~= nil then
+        return v
+    end
+    return ""
+end
+
+-- The shape string of a res payload. Ids print 0-based (Rust's
+-- FuncId / LocalIdx / global index); local indices are per-function.
+function res_shape(an, k: int, a: int, b: int, s: string): string
+    if k == RK_GLOBAL then
+        return "global " .. tostring(a - 1)
+    end
+    if k == RK_LOCAL then
+        return "local " .. tostring(a - 1) .. " " .. tostring(P.id_at(an.loc_idx, b))
+    end
+    if k == RK_BUILTIN then
+        return "builtin " .. builtin_name(a)
+    end
+    if k == RK_NSFN then
+        if s == "" then
+            return "fn " .. tostring(a - 1)
+        end
+        return "ns " .. s
+    end
+    if k == RK_STD then
+        return "std " .. S.std_full(a)
+    end
+    return "error"
+end
+
+-- Bottom-up merge sort of the resolution rows by (file, lo, hi).
+-- Returns the row ids in key order.
+function res_sorted(an): int[]
+    local n = rt_count(an)
+    local idx: int[] = { }
+    local i = 1
+    while i <= n do
+        table.insert(idx, i)
+        i += 1
+    end
+    local aux: int[] = { }
+    local width = 1
+    while width < n do
+        local lo = 1
+        while lo <= n do
+            local mid = lo + width
+            local hi = lo + width * 2 - 1
+            if mid > n + 1 then
+                mid = n + 1
+            end
+            if hi > n then
+                hi = n
+            end
+            local a = lo
+            local b = mid
+            local w = lo
+            while a < mid or b <= hi do
+                if a >= mid then
+                    aux[w] = P.id_at(idx, b)
+                    b += 1
+                elseif b > hi then
+                    aux[w] = P.id_at(idx, a)
+                    a += 1
+                elseif res_key_less(an, P.id_at(idx, b), P.id_at(idx, a)) then
+                    aux[w] = P.id_at(idx, b)
+                    b += 1
+                else
+                    aux[w] = P.id_at(idx, a)
+                    a += 1
+                end
+                w += 1
+            end
+            local j = lo
+            while j <= hi do
+                idx[j] = P.id_at(aux, j)
+                j += 1
+            end
+            lo += width * 2
+        end
+        width *= 2
+    end
+    return idx
+end
+
+-- Is row x's key (file, lo, hi) strictly before row y's?
+function res_key_less(an, x: int, y: int): bool
+    local fx = P.id_at(an.rt_file, x)
+    local fy = P.id_at(an.rt_file, y)
+    if fx ~= fy then
+        return fx < fy
+    end
+    local lx = P.id_at(an.rt_lo, x)
+    local ly = P.id_at(an.rt_lo, y)
+    if lx ~= ly then
+        return lx < ly
+    end
+    return P.id_at(an.rt_hi, x) < P.id_at(an.rt_hi, y)
+end
+
+-- Build the whole stable dump into an.lines (the format is
+-- crates/ir-hir/src/dump.rs's, specified in docs/USAGE.md).
+function resolve_lines(an, p)
+    an.lines = { }
+    local n = rt_count(an)
+    table.insert(an.lines, "resolutions " .. tostring(n))
+    local idx = res_sorted(an)
+    local i = 1
+    while i <= n do
+        local r = P.id_at(idx, i)
+        local shape = res_shape(an, P.id_at(an.rt_k, r), P.id_at(an.rt_a, r), P.id_at(an.rt_b, r), sd_at(an.rt_s, r))
+        table.insert(an.lines, "RES " .. tostring(P.id_at(an.rt_file, r)) .. " " .. tostring(P.id_at(an.rt_lo, r)) .. " " .. tostring(P.id_at(an.rt_hi, r)) .. " " .. shape)
+        i += 1
+    end
+    local nf = fn_count(an)
+    table.insert(an.lines, "funcs " .. tostring(nf))
+    local nloc = #an.loc_owner
+    local fid = 1
+    while fid <= nf do
+        local np = P.id_at(an.fn_nparams, fid)
+        table.insert(an.lines, "FUNC " .. tostring(fid - 1) .. " " .. tostring(P.id_at(an.fn_lo, fid)) .. " " .. tostring(P.id_at(an.fn_hi, fid)) .. " " .. sd_at(an.fn_name, fid) .. " " .. tostring(np))
+        local r = 1
+        while r <= nloc do
+            if P.id_at(an.loc_owner, r) == fid then
+                table.insert(an.lines, "  LOC " .. tostring(P.id_at(an.loc_idx, r)) .. " " .. tostring(P.id_at(an.loc_lo, r)) .. " " .. tostring(P.id_at(an.loc_hi, r)) .. " " .. tostring(P.id_at(an.loc_param, r)) .. " " .. sd_at(an.loc_name, r))
+            end
+            r += 1
+        end
+        fid += 1
+    end
+    local ng = glob_count(an)
+    table.insert(an.lines, "globals " .. tostring(ng))
+    local g = 1
+    while g <= ng do
+        table.insert(an.lines, "GLOBAL " .. tostring(g - 1) .. " " .. tostring(P.id_at(an.glob_lo, g)) .. " " .. tostring(P.id_at(an.glob_hi, g)) .. " " .. sd_at(an.glob_name, g))
+        g += 1
+    end
+    local nns = #an.ns_name
+    table.insert(an.lines, "namespaces " .. tostring(nns))
+    local ns = 1
+    while ns <= nns do
+        local s = P.id_at(an.ns_m_start, ns)
+        local e = P.id_at(an.ns_m_end, ns)
+        table.insert(an.lines, "NS " .. sd_at(an.ns_name, ns) .. " " .. tostring(e - s))
+        local j = s
+        while j < e do
+            table.insert(an.lines, "  NSM " .. sd_at(an.nsm_name, j) .. " " .. tostring(P.id_at(an.nsm_fid, j) - 1))
+            j += 1
+        end
+        ns += 1
+    end
+    local ne = #an.enum_name
+    table.insert(an.lines, "enums " .. tostring(ne))
+    local en = 1
+    while en <= ne do
+        local s = P.id_at(an.enum_v_start, en)
+        local e = P.id_at(an.enum_v_end, en)
+        table.insert(an.lines, "ENUM " .. sd_at(an.enum_name, en) .. " " .. tostring(e - s))
+        local j = s
+        while j < e do
+            table.insert(an.lines, "  VAR " .. sd_at(an.enum_var, j))
+            j += 1
+        end
+        en += 1
+    end
+end

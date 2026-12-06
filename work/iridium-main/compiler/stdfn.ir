@@ -1,0 +1,94 @@
+-- compiler/stdfn.ir — Stage 4 self-hosted port of the standard
+-- library's NAME TABLE (crates/ir-hir/src/stdfn.rs).
+--
+-- Slice 4a needs exactly one thing from the stdlib: resolving a
+-- dotted callee `string.upper(...)` / `math.sqrt(...)` to a
+-- standard-library function, and printing its full name in the
+-- resolution dump (`std string.upper`). That is StdFn::from_parts +
+-- full_name here. The rest of stdfn.rs — arities, parameter shapes,
+-- return types, method-call sugar — is slice 4d's business and grows
+-- in this same module then.
+--
+-- The ids are the StdFn DISCRIMINANT order (stdfn.rs's ALL table,
+-- shared with the native runtime): row i of these arrays is ALL[i-1].
+-- The pin test (crates/ir-driver/tests/stage4.rs) prints the whole
+-- table and matches it against Rust's StdFn::ALL exhaustively, so the
+-- two sides cannot drift.
+
+STD_NS = {
+    -- 14 string
+    "string", "string", "string", "string", "string", "string",
+    "string", "string", "string", "string", "string", "string",
+    "string", "string",
+    -- 18 math
+    "math", "math", "math", "math", "math", "math",
+    "math", "math", "math", "math", "math", "math",
+    "math", "math", "math", "math", "math", "math",
+    -- 8 table
+    "table", "table", "table", "table",
+    "table", "table", "table", "table",
+    -- 3 io
+    "io", "io", "io",
+    -- 2 os
+    "os", "os",
+}
+
+STD_NAME = {
+    "len",
+    "sub", "upper", "lower", "rep", "find", "format", "byte", "char",
+    "starts", "ends", "trim", "split", "codepoints",
+    "abs", "floor", "ceil", "sqrt", "min", "max", "pow",
+    "wrapping_add", "wrapping_sub", "wrapping_mul",
+    "checked_add", "checked_sub", "checked_mul",
+    "sin", "cos", "tan",
+    "random", "random_seed",
+    "insert", "remove", "sort", "concat", "map", "filter",
+    "contains", "reverse",
+    "read_file", "write_file", "stderr",
+    "args", "exit",
+}
+
+-- The std namespace list (StdFn::NAMESPACES; the analysis only needs
+-- it for documentation — resolution goes through std_id).
+STD_NAMESPACES = { "string", "math", "table", "io", "os" }
+
+function count(): int
+    return #STD_NAME
+end
+
+-- Resolve `ns.name` (StdFn::from_parts). Returns the id (1-based
+-- row = discriminant + 1), or 0 when no such std function exists.
+function std_id(ns: string, name: string): int
+    local i = 1
+    local n = #STD_NAME
+    while i <= n do
+        local nsrow = STD_NS[i]
+        local nmrow = STD_NAME[i]
+        if nsrow ~= nil and nmrow ~= nil then
+            if nsrow == ns and nmrow == name then
+                return i
+            end
+        end
+        i += 1
+    end
+    return 0
+end
+
+-- The full dotted name of a std function (StdFn::full_name):
+-- `string.upper`. The resolution dump prints this for `std` rows.
+function std_full(id: int): string
+    if id < 1 or id > #STD_NAME then
+        return "?"
+    end
+    local ns = STD_NS[id]
+    local nm = STD_NAME[id]
+    if ns ~= nil and nm ~= nil then
+        return ns .. "." .. nm
+    end
+    return "?"
+end
+
+-- The discriminant (Rust's 0-based id) of a 1-based row.
+function std_disc(id: int): int
+    return id - 1
+end
