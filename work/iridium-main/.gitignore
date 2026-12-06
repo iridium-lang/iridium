@@ -6,3 +6,6 @@ __pycache__/
 *.pyc
 /dist/
 editors/zed/grammars/*.wasm
+
+# bootstrap-smoke.ir writes this into its cwd when run from the repo root
+smoke-tmp.txt
