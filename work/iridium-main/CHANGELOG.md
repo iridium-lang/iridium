@@ -1,3 +1,83 @@
+## [Unreleased] — Stage 4, slice 4a: the self-hosted name resolution
+
+Stage 4 ports the HIR analysis to Iridium itself, slice by slice (the
+plan and its risk notes are docs/STAGE4_PLAN.md; each slice stops for
+approval). Slice 4a is the name resolution: compiler/analyze.ir (the
+analyzer's data layer and the checking walk that produces IR0101,
+IR0008, IR0009 and the resolution table), compiler/modules.ir (require
+expansion: IR0102, renaming, memoization, cycles, grafting), and
+compiler/stdfn.ir (the std name table), with `ir check
+--emit=resolve-stable` — the stable resolution dump — as the oracle
+and a three-tier differential harness holding the port byte-for-byte
+against it. The Rust analyzer remains the default everywhere; the .ir
+analysis runs only behind the harness and the self-host drivers.
+
+### Added (Stage 4a)
+- **`ir check FILE --emit=resolve-stable`** — the stable resolution
+  dump (crates/ir-hir/src/dump.rs, specified in docs/USAGE.md): one
+  `RES FILE LO HI SHAPE` row per resolution, sorted by span key, with
+  shapes `global N` / `local F N` / `builtin NAME` / `fn F` /
+  `ns NS.METHOD` / `std FULL` / `error`; then the function table with
+  whole local tables (index, span, param flag, name), globals,
+  namespaces (sorted), and enums. Printed even when the analysis
+  found errors. Five unit goldens pin the format, including the
+  top-level-function `fn F` encoding and the method `self` parameter's
+  BASE-name span.
+- **`compiler/analyze.ir`** — the 4a analyzer: hoisting (top-level
+  functions as encoded fn references, type declarations, top-level
+  local and assignment-target globals — Lua-shape), scope frames, the
+  span-keyed bucket resolution table, the checking walk, and
+  closest()/edit-distance suggestions. ONE analysis round — Rust's
+  propagation rounds only matter for types, and every resolution row
+  and local index is identical to a single final-round walk.
+- **`compiler/modules.ir`** — the require-expansion port: per-module
+  parse records, nested expansion, export collection and sorting, the
+  `mod<n>_` rename pass, arena grafting into the root record (file
+  ids carried in the parser arena's new nfiles array), in-place
+  require-call-to-table rewriting with synthesized past-end spans,
+  memoization by canonical path, cycle detection, and Rust's
+  partial-expansion-on-error behavior.
+- **`compiler/stdfn.ir`** — the 45-row std function name table
+  (StdFn::ALL discriminant order), pinned by an exhaustive match.
+- **Parser arena extension** — `nfiles` (node id -> file id), set by
+  new_node, so one arena can hold spans from several files once
+  modules graft; plus `set_kind`/`set_file` accessors and
+  span.smap_nbytes. No dump changes; the Stage 3 differential still
+  passes byte-identical.
+- **`tests/selfhost/check-driver.ir`** — the .ir check driver:
+  lex, parse, module expansion (clean front ends only), 4a analysis,
+  the resolve dump on stdout, diagnostics (lex, parse, module,
+  analysis — the CLI's order) on stderr, exit codes like `ir check`.
+- **`crates/ir-driver/tests/stage4.rs`** — the differential: pattern
+  probes (bucket table, sorted frames) on three tiers; the Res/
+  Builtin/StdFn table pins; the whole UI corpus (modules included,
+  with their data trees), the examples (modules included), a 36-case
+  4a battery, a 13-case modules battery, 120 fuzz cases, the repo's
+  biggest source file natively with explicit budgets, and mutation
+  checks proving a single diverging row, suggestion, summary count or
+  dropped diagnostic fails the diff. The 4a comparison surface is
+  precise: the dump modulo method-sugar `std` rows (the only
+  type-dependent resolution — slice 4b's), stderr modulo non-4a codes
+  with a recomputed summary line, exit code modulo non-4a errors.
+
+### Fixed (Stage 4a)
+- None in the Rust compiler this slice — the differential and the
+  batteries found only .ir-side issues (a hand-count error in the
+  stdfn table, the local-index interleaving, the params-into-top-scope
+  order, the cycle propagation), each caught before commit.
+
+### Notable
+- The check-driver on `compiler/analyze.ir` — the .ir analyzer
+  analyzing its own source, module graph included — is byte-identical
+  to the Rust oracle.
+- Native full pipeline on the repo's biggest source file: 1.13 s
+  (Rust oracle 0.021 s). .ir-sized inputs on the interpreters need
+  explicit step budgets (~8M+ steps even mid-sized; ~40-60M for the
+  analyzer's own source).
+- Documented divergence: a module that fails to LOAD hardcodes the
+  ENOENT message (io.read_file returns only nil, no errno); other
+  load failures would render the same string.
+
 ## [Unreleased] — Stage 3: the self-hosted parser
 
 Stage 3 ports crates/ir-parser to Iridium itself: `compiler/ast.ir`
