@@ -28,9 +28,11 @@ and the `.ir` side must run on **all three tiers**:
 | 1.5 | hardening: module memoization, value-field copies, nil-narrowing after early exit, record-shape reassign is an error | done |
 | 2 | `compiler/lexer.ir` (port of crates/ir-lexer) + `ir lex` stable dump + three-tier differential (`tests/stage2.rs`) | done |
 | 3 | `compiler/ast.ir` + `compiler/parser.ir` (port of crates/ir-parser lib.rs + ast.rs) + `ir parse` stable AST dump + differential (`tests/stage3.rs`) | done (6 commits + 2 prep) |
-| 4+ | HIR/analyze, MIR lower, codegen — not planned yet | — |
+| 4 | HIR + semantic analysis (`compiler/ty.ir`, `compiler/analyze.ir`, `compiler/modules.ir`, `compiler/stdfn.ir`, `compiler/mir.ir`), `ir check --emit=resolve-stable/types-stable` dumps, differential (`tests/stage4.rs`) | scoping report written (docs/STAGE4_PLAN.md); **no .ir code yet — implementation starts only after plan approval**. Slices 4a names+modules, 4b types, 4c narrowing, 4d stdlib, 4e MIR lowering+analyses, 4f modes+moveck; one stop per slice |
 
-Approvals so far: Stage 1.5 approved Stage 2; Stage 2 approved Stage 3.
+Approvals so far: Stage 1.5 approved Stage 2; Stage 2 approved Stage 3;
+Stage 3 approved Stage 4 scoping (Part A). Part B (implementation)
+starts only when the plan in docs/STAGE4_PLAN.md is approved.
 **Rule carried between stages: no new language features without
 approval; plain compiler bugs may be fixed directly with a regression
 test.** One commit per logical unit, `cargo test --workspace` green
@@ -61,7 +63,10 @@ compare stdout/stderr/exit code byte-for-byte (CRLF and `\` normalized,
 Oracles: `ir lex FILE` (token dump, Stage 2), `ir parse FILE`
 (AST dump, Stage 3). Both are specified in `docs/USAGE.md`; token
 format in `crates/ir-lexer/src/dump.rs`, AST format in
-`crates/ir-parser/src/dump.rs`.
+`crates/ir-parser/src/dump.rs`. Stage 4 adds `ir check
+--emit=resolve-stable` / `--emit=types-stable` (see
+STAGE4_PLAN.md slice 4a/4b — formats to be documented in USAGE.md
+when implemented) and reuses `--emit=mir` and `--show-modes`.
 
 ## Working .ir patterns and language limitations (hard-won)
 
