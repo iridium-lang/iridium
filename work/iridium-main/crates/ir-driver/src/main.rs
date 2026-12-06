@@ -4,6 +4,7 @@
 //!                [--color=auto|always|never]
 //!   ir check FILE.ir [--show-modes] ...
 //!   ir lex FILE.ir                stable token dump (see docs/USAGE.md)
+//!   ir parse FILE.ir              stable AST dump (see docs/USAGE.md)
 //!   ir explain CODE
 //!   ir version | --version
 //!
@@ -38,6 +39,7 @@ USAGE:
     ir build FILE.ir [OPTIONS]      compile to a native executable
     ir check FILE.ir [OPTIONS]      type-check only
     ir lex FILE.ir                  print the token stream in the stable dump format
+    ir parse FILE.ir                print the AST in the stable dump format
     ir fmt FILE.ir                  format in place (IRR_FMT_CHECK=1 to check only)
     ir repl [-- ARGS]               interactive REPL
     ir explain CODE                 long-form explanation of a diagnostic code
@@ -82,6 +84,9 @@ enum Command {
     /// Stage 2: the stable token dump (`ir lex`, see ir-lexer's
     /// `dump` module for the format).
     Lex { file: String },
+    /// Stage 3: the stable AST dump (`ir parse`, see ir-parser's
+    /// `dump` module for the format).
+    Parse { file: String },
     /// Phase 8: format a source file in place.
     Fmt { file: String },
     /// Phase 8: interactive read-eval-print loop.
@@ -182,6 +187,13 @@ impl Cli {
                         .clone();
                     cmd = Some(Command::Lex { file: f });
                 }
+                "parse" => {
+                    let f = it
+                        .next()
+                        .ok_or_else(|| "`ir parse` needs a file".to_string())?
+                        .clone();
+                    cmd = Some(Command::Parse { file: f });
+                }
                 "help" | "--help" | "-h" => cmd = Some(Command::Help),
                 "version" | "--version" | "-V" => cmd = Some(Command::Version),
                 "--show-modes" => show_modes = true,
@@ -277,6 +289,9 @@ impl Cli {
             Command::Explain { code } => self.explain(code),
             Command::Lex { file } => {
                 return self.cmd_lex(&file);
+            }
+            Command::Parse { file } => {
+                return self.cmd_parse(&file);
             }
             Command::Check { file } => self.compile_and(FilePurpose::Check, file),
             Command::Run { file } => self.compile_and(FilePurpose::Run, file),
@@ -532,6 +547,38 @@ impl Cli {
         for t in &toks {
             println!("{}", ir_lexer::stable_line(t));
         }
+        if !diags.is_empty() {
+            self.print_diags(&diags, &sm);
+        }
+        let has_errors = diags.iter().any(|d| d.level != ir_diag::Level::Warning);
+        if has_errors {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        }
+    }
+
+    /// `ir parse FILE` — Stage 3: print the AST in the stable dump
+    /// format (ir-parser's `dump` module) to stdout; lexical AND parse
+    /// diagnostics go to stderr through the standard renderer, like
+    /// `ir check`. Exit 1 when any diagnostic is an error. Lexing and
+    /// parsing only — no module expansion, no analysis: this is the
+    /// oracle the self-hosted parser (compiler/parser.ir) is held
+    /// against.
+    fn cmd_parse(&self, path: &str) -> ExitCode {
+        let src = match std::fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error: cannot read {path}: {e}");
+                return ExitCode::from(2);
+            }
+        };
+        let mut sm = ir_span::SourceMap::new();
+        let file = sm.load(path, &src);
+        let (toks, mut diags) = ir_lexer::tokenize(file, &src);
+        let (chunk, pdiags) = ir_parser::parse(toks);
+        diags.extend(pdiags);
+        print!("{}", ir_parser::dump::stable_dump(&chunk));
         if !diags.is_empty() {
             self.print_diags(&diags, &sm);
         }

@@ -147,6 +147,74 @@ Float 10 13 1.5
 Eof 14 14
 ```
 
+## AST dump (`ir parse`)
+
+`ir parse FILE` lexes and parses one file and prints the AST in the
+**stable dump format** — like `ir lex`, a format whose only purpose is
+to be identical across compiler versions and implementations (the
+self-hosted parser, `compiler/parser.ir`, must reproduce it byte for
+byte). It is not the `--emit=ast` listing: that one prints Rust
+`Debug` and is only a debugging aid. No module expansion and no
+analysis run.
+
+One line per node, LF endings, pre-order (parent first), indented two
+spaces per depth level:
+
+```
+KIND LO HI [FIELDS...]
+```
+
+* `KIND` — the node kind name (46 kinds): the Rust AST variant/struct
+  name, with the two collisions disambiguated (`Stmt::Expr` prints
+  `ExprStmt`; the trailing `RetStmt` struct is distinct from
+  `Stmt::Return`, which wraps one).
+* `LO`, `HI` — decimal byte offsets of the node's half-open span in
+  the file's UTF-8 bytes. Nodes with no span of their own (the tuple
+  and struct helpers) print a documented derivation: `NameTy` the
+  name's span, `IfArm` `cond.lo .. block.hi`, `FuncName`
+  `base.lo .. (method | last path | base).hi`, `FnBody`
+  `(first param name | ret | block).lo .. block.hi`, `Param`
+  `name.lo .. (type | name).hi`, `Variant`
+  `name.lo .. (last field type | name).hi`, `Chunk` the block's span.
+* `FIELDS` — payloads and list counts, space-separated:
+  * `Bool` — `true` / `false`; `Int` — decimal; `Float` — the
+    `tostring` form; `Str` — double-quoted, escaped like the token
+    dump; `Name` — the text, raw;
+  * `Bin` / `Un` / `Compound` — the operator's variant name (`Add`,
+    `Concat`, `And`, `Neg`, ...);
+  * one count per list, in child order: `Block N` (statements),
+    `Local N M` (names, init), `Assign N M` (targets, values), `If N`
+    (arms), `IterFor N` (names), `FuncName N` (path segments),
+    `FnBody N` / `Function N` (parameters), `RetStmt N` (values),
+    `Call N` / `MethodCall N` (arguments), `Table N` (fields),
+    `TypeDecl N` (variants), `Variant N` (fields).
+* Children follow on the next lines, one level deeper, in a fixed
+  order per kind. An absent OPTIONAL child prints a single `-`
+  placeholder line at the child's depth (a block's trailing `return`,
+  an `if`'s `else`, a numeric `for`'s step, a `function`'s return
+  type, a `FuncName`'s method, a `Param`/`NameTy`'s type). Empty
+  LISTS print nothing (their count is 0).
+
+Lexical and parse diagnostics go to stderr through the standard
+renderer, exactly like `ir check`, and the exit code is 1 when any of
+them is an error. Example:
+
+```
+$ printf 'local x = 1.5\n' > demo.ir
+$ ir parse demo.ir
+Chunk 0 13
+  Block 0 13 1
+    Local 0 13 1 1
+      NameTy 6 7
+        Name 6 7 x
+        -
+      Float 10 13 1.5
+    -
+```
+
+The `-` under `Name 6 7 x` is `NameTy`'s absent optional type; a typed
+local (`local x: int = 1`) prints a `TypeNamed` line there instead.
+
 ## Examples
 
 The `examples/` directory is the quickest tour:

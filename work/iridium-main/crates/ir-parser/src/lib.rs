@@ -9,6 +9,7 @@
 //! Never panics on any token stream; the fuzz target relies on it.
 
 pub mod ast;
+pub mod dump;
 
 pub use ast::*;
 
