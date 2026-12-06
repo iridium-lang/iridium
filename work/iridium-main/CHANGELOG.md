@@ -1,4 +1,92 @@
-## [Unreleased] — Stage 1: self-hosted foundation + Stage 1.5 hardening
+## [Unreleased] — Stage 2: the self-hosted lexer (+ Stage 1 / 1.5 below)
+
+Stage 2 ports crates/ir-lexer to Iridium itself: `compiler/lexer.ir`
+produces the same token stream, the same byte-offset spans, the same
+Newline collapsing and the same never-panic recovery as the Rust
+lexer, and a three-tier differential harness holds it byte-for-byte
+against `ir lex` — the new stable token dump — over the whole UI
+corpus, the examples, a boundary battery and the fuzz corpus.
+
+### Added (Stage 2)
+- **`ir lex FILE`** — the stable token dump: one line per token,
+  `KIND LO HI [VALUE]`, kinds as Rust `Tok` variant names, byte
+  offsets, payloads only on Int/Float/Str/Ident; lexical diagnostics
+  render to stderr through the standard renderer, exit 1 on errors.
+  The format is specified in ir-lexer's `dump` module and
+  docs/USAGE.md (`--emit=tokens` keeps printing Rust `Debug` for
+  interactive use).
+- **`compiler/lexer.ir`** — the self-hosted port. One
+  `string.codepoints` per file; byte offsets through a per-code-point
+  UTF-8 length table (span.cp_len), so every span matches the Rust
+  lexer and the renderer. Rust's byte-view recovery quirks are
+  reproduced exactly: a non-ASCII character in an unexpected position
+  is one diagnostic per UTF-8 byte; a non-ASCII escape character
+  reports its first UTF-8 byte as a Latin-1 code point with the
+  remaining bytes becoming U+FFFD in the value. Numbers parse with
+  from_str_radix's overflow rule (hand-rolled) and Rust's f64
+  FromStr (tonumber); the `0x` / `12.` / `1..2` / `1e` recovery paths
+  quirk for quirk.
+- **`tests/selfhost/lex-driver.ir`** — the .ir dump driver: reads the
+  path from `os.args`, prints the same dump, renders diagnostics
+  through `compiler/diag.ir`, `os.exit`s past the exit-time leak
+  report.
+- **`crates/ir-driver/tests/stage2.rs`** — the differential harness:
+  221 corpus cases (63 UI files, 11 examples, 26 boundary cases, 60
+  grammar-soup programs, 60 byte-mutations — the same generators
+  fuzz_smoke uses, moved to `tests/common`) plus the repo's biggest
+  source file, each run through `ir lex` and the .ir lexer on the
+  tree, MIR and native tiers; stdout, stderr and exit code
+  byte-identical. A mutation check proves the harness catches a
+  renamed kind, an off-by-one span, a changed payload, a dropped or
+  duplicated line, and a one-byte input change.
+
+### Fixed (Stage 2 prerequisites, found by the differential)
+- **The chunk-global store is one storage on every tier.** A function
+  writing a chunk global was invisible to the main chunk and to every
+  other function on the MIR and native tiers (they printed 0 where
+  the tree printed 3); moving a global inside a function poisoned
+  main's frame slot but not the store (MIR/native kept running where
+  the tree panicked IR0382), and the native `Move(Global)` path took
+  a borrowed ref without cloning, unbalancing refcounts. The main
+  chunk now executes (and the native backend compiles) from an
+  execution view whose global slots are rewritten to `Place::Global`
+  — the analyses keep the un-rewritten lowering, so no diagnostic
+  changes. `Place::Global` renders as `g0, g1, ...` in MIR dumps
+  (it used to borrow the current function's slot names, which was
+  actively misleading).
+- **Nested `and`/`or` chains miscompiled on MIR/native.** The Bin
+  lowering eagerly lowered both operands before dispatching to the
+  short-circuit lowering (which lowered them again), and
+  short_circuit re-sealed a stale block afterwards — nested chains
+  scrambled the CFG (statements lost, joins keeping self-loop
+  placeholder terminators). Every and/or in the corpus was flat,
+  which is why nothing caught it before.
+- **Rendering diagnostics for spans inside multi-byte characters
+  panicked.** `local café = 1` ICE'd `ir check`/`ir run`/`ir lex`
+  (exit 101): the lexer's per-byte recovery spans can point
+  mid-character, and ir-span's `line_col` sliced at the offset.
+  It now walks code points, counting the character containing the
+  byte — the behavior its own doc claimed, and the walk
+  `compiler/span.ir` always had.
+
+### Performance (Stage 2, measured on this container)
+On the repo's biggest source file (`crates/ir-hir/src/analyze.rs`,
+106 KB / 2,620 lines → 25,500 tokens, 697 diagnostics), best of 5:
+
+| tier | time | steps |
+|---|---|---|
+| `ir lex` (Rust oracle) | 0.03 s | — |
+| .ir lexer, tree interpreter | 28.56 s | ~4.66M (93% of the 5M default) |
+| .ir lexer, MIR interpreter | 28.53 s | ~4.98M (99.6% of the default) |
+| .ir lexer, native build | 1.35 s | — (no counter; build 3.36 s) |
+
+The 5M default step budget is NOT safe headroom at this file size —
+the MIR tier sits at 99.6% of it — so the big-file differential test
+passes `--max-steps` explicitly. Call depth is single-digit (the
+lexer's deepest recursion is four frames), far inside the 512
+default.
+
+## [Stage 1] — self-hosted foundation + Stage 1.5 hardening
 
 Stage 1 ports the compiler's leaf crates to Iridium itself, one
 commit per file: the language can now express its own source maps,
