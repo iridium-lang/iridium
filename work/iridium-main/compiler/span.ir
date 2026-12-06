@@ -1,0 +1,327 @@
+-- compiler/span.ir — Stage 1 self-hosted port of crates/ir-span.
+--
+-- The source map: file ids, byte spans, and line/column mapping.
+-- Every stage of the compiler names a location as a Span (a byte
+-- range in a FileId); rendering to line:column happens only in the
+-- diagnostics renderer (compiler/diag.ir), never before. This is the
+-- leaf module: it requires nothing.
+--
+-- Byte offsets are ints into the file's UTF-8 source. Spans are
+-- half-open [lo, hi). The dummy span marks nodes with no source
+-- (desugaring output, builtins).
+--
+-- Port notes (divergences from the Rust crate, none observable
+-- through this module's API):
+--   * FileId is an int (Rust: a u32 newtype allocated from a
+--     process-global atomic). Ids are allocated per SourceMap, as
+--     indexes into its files: smap_load returns 0 for the first
+--     file. Uniqueness only matters within one compilation.
+--   * line_col returns { line = int, col = int } (Rust returns a
+--     (usize, usize) tuple; Iridium has no multiple return values).
+--   * SourceFile carries the source's code points (int[]) plus a
+--     parallel per-line code-point index, because Iridium strings
+--     have no byte-indexed view — string.codepoints is the input
+--     surface (Stage 0). The byte-based API below is unchanged.
+--   * The dummy file id is 4294967295 (u32::MAX, like Rust).
+--
+-- Narrowing discipline (SPEC §2.5): array indexing yields T?, and
+-- this compiler version narrows only inside `if x ~= nil then` arms
+-- and the else arm of `if x == nil then`. Every indexed access below
+-- extracts to a local and narrows with one of those two shapes.
+
+-- The file id used by span_dummy (u32::MAX in Rust).
+DUMMY_FILE = 4294967295
+
+-- ---------------------------------------------------------------------------
+-- Span
+-- ---------------------------------------------------------------------------
+
+-- A half-open byte range [lo, hi) in file `file`.
+function span_new(file: int, lo: int, hi: int)
+    return { file = file, lo = lo, hi = hi }
+end
+
+-- A span for synthetic nodes (desugaring output, builtins).
+function span_dummy()
+    return { file = DUMMY_FILE, lo = 0, hi = 0 }
+end
+
+function span_is_dummy(sp): bool
+    return sp.file == DUMMY_FILE
+end
+
+-- Smallest span covering both `a` and `b` (must be the same file;
+-- like Rust's debug_assert, the join keeps `a`'s file).
+function span_to(a, b)
+    local lo = a.lo
+    if b.lo < lo then
+        lo = b.lo
+    end
+    local hi = a.hi
+    if b.hi > hi then
+        hi = b.hi
+    end
+    return { file = a.file, lo = lo, hi = hi }
+end
+
+-- ---------------------------------------------------------------------------
+-- SourceFile
+-- ---------------------------------------------------------------------------
+
+-- UTF-8 byte length of one code point (Rust's utf8_len table).
+function cp_len(cp: int): int
+    if cp < 128 then
+        return 1
+    end
+    if cp < 2048 then
+        return 2
+    end
+    if cp < 65536 then
+        return 3
+    end
+    return 4
+end
+
+-- One loaded source file:
+--   name         file name as diagnostics print it
+--   src          the source text
+--   cps          its code points (string.codepoints), the lexer view
+--   byte_starts  byte offset of the start of each line (line 1 = 0)
+--   cp_starts    code-point index of the start of each line (1-based)
+--   nbytes       byte length of src (#src is code points, not bytes)
+-- Built at load time so line/col lookups are a binary search plus a
+-- short walk, like Rust's line_starts index.
+function file_new(name: string, src: string)
+    local cps = string.codepoints(src)
+    local byte_starts = { 0 }
+    local cp_starts = { 1 }
+    local byte = 0
+    local n = #cps
+    local i = 1
+    while i <= n do
+        local cp = cps[i]
+        if cp ~= nil then
+            byte += cp_len(cp)
+            if cp == 10 then
+                -- the next line starts right after the newline
+                table.insert(byte_starts, byte)
+                table.insert(cp_starts, i + 1)
+            end
+        end
+        i += 1
+    end
+    return {
+        name = name,
+        src = src,
+        cps = cps,
+        byte_starts = byte_starts,
+        cp_starts = cp_starts,
+        nbytes = byte,
+    }
+end
+
+-- Number of line starts (a trailing newline opens one more line,
+-- exactly like Rust: "a\n" has two).
+function line_count(sf): int
+    return #sf.byte_starts
+end
+
+-- Greatest i with byte_starts[i] <= off (byte_starts[1] = 0, so the
+-- result is always a valid line). Binary search, like Rust.
+function find_line(byte_starts: int[], off: int): int
+    local lo = 1
+    local hi = #byte_starts
+    local found = 1
+    while lo <= hi do
+        local mid = (lo + hi) // 2
+        local v = byte_starts[mid]
+        if v ~= nil then
+            if v <= off then
+                found = mid
+                lo = mid + 1
+            else
+                hi = mid - 1
+            end
+        else
+            -- unreachable: mid is within [1, #byte_starts]; step
+            -- anyway so the loop always makes progress
+            hi = mid - 1
+        end
+    end
+    return found
+end
+
+-- 1-based line and column for a byte offset. Column counts code
+-- points, not bytes (what editors show for UTF-8 text). Offsets are
+-- clamped into [0, nbytes]; offsets past the end land on the last
+-- line. Offsets must fall on a code-point boundary — the lexer only
+-- ever produces those (mid-code-point offsets would count the
+-- character containing the byte, where Rust would panic).
+function line_col(sf, off: int)
+    if off < 0 then
+        off = 0
+    end
+    if off > sf.nbytes then
+        off = sf.nbytes
+    end
+    local line = find_line(sf.byte_starts, off)
+    local a = sf.cp_starts[line]
+    if a == nil then
+        return { line = line, col = 1 }
+    else
+        local b = sf.byte_starts[line]
+        local col = 1
+        local i = a
+        while b < off do
+            local cp = sf.cps[i]
+            if cp ~= nil then
+                b += cp_len(cp)
+            end
+            i += 1
+            col += 1
+        end
+        return { line = line, col = col }
+    end
+end
+
+-- The full text of a 1-based line, without the trailing newline
+-- (all trailing \n and \r are stripped, like Rust's
+-- trim_end_matches(['\n', '\r'])). Out-of-range lines are "".
+function line_text(sf, lin: int): string
+    if lin < 1 or lin > #sf.cp_starts then
+        return ""
+    end
+    local a = sf.cp_starts[lin]
+    if a == nil then
+        return ""
+    else
+        -- end: the next line's first code point, or one past the
+        -- last for the final line
+        local b = #sf.cps + 1
+        if lin < #sf.cp_starts then
+            local nxt = sf.cp_starts[lin + 1]
+            if nxt ~= nil then
+                b = nxt
+            end
+        end
+        local t = string.sub(sf.src, a, b - 1)
+        -- strip every trailing \n and \r
+        local keep = true
+        while keep do
+            local n = #t
+            if n > 0 then
+                local last = string.byte(t, n)
+                if last == 10 or last == 13 then
+                    t = string.sub(t, 1, n - 1)
+                else
+                    keep = false
+                end
+            else
+                keep = false
+            end
+        end
+        return t
+    end
+end
+
+-- ---------------------------------------------------------------------------
+-- SourceMap
+-- ---------------------------------------------------------------------------
+
+-- The files of one compilation, as parallel arrays keyed by file id
+-- (the first load returns 0). This compiler's inference does not
+-- propagate arrays *of records* across function boundaries
+-- (Phase 1: no record type annotations, and element types of
+-- record-holding arrays do not survive the analysis rounds), so the
+-- store is six primitive arrays instead of a SourceFile[].
+-- smap_get rebuilds a SourceFile record from them on each call —
+-- value semantics make that equivalent to Rust's borrowed
+-- `Option<&SourceFile>` for the read-only way files are used.
+function smap_new()
+    local names: string[] = { }
+    local srcs: string[] = { }
+    local cps_list: int[][] = { }
+    local byte_starts_list: int[][] = { }
+    local cp_starts_list: int[][] = { }
+    local nbytes_list: int[] = { }
+    return {
+        names = names,
+        srcs = srcs,
+        cps_list = cps_list,
+        byte_starts_list = byte_starts_list,
+        cp_starts_list = cp_starts_list,
+        nbytes_list = nbytes_list,
+    }
+end
+
+-- Load a file (deduplicating by name: a second load of the same
+-- name returns the original id and keeps the original content, like
+-- Rust's SourceMap::load).
+function smap_load(sm, name: string, src: string): int
+    local i = 1
+    local n = #sm.names
+    while i <= n do
+        local nm = sm.names[i]
+        if nm ~= nil then
+            if nm == name then
+                return i - 1
+            end
+        end
+        i += 1
+    end
+    local f = file_new(name, src)
+    table.insert(sm.names, f.name)
+    table.insert(sm.srcs, f.src)
+    table.insert(sm.cps_list, f.cps)
+    table.insert(sm.byte_starts_list, f.byte_starts)
+    table.insert(sm.cp_starts_list, f.cp_starts)
+    table.insert(sm.nbytes_list, f.nbytes)
+    return #sm.names - 1
+end
+
+-- The SourceFile for an id, or nil when the id was never loaded.
+-- (The record return comes before the nil return: this compiler
+-- infers a function's return type by unifying its returns in order,
+-- and a nil-typed first return would poison it.)
+function smap_get(sm, id: int)
+    if id >= 0 and id < #sm.names then
+        local n = sm.names[id + 1]
+        if n ~= nil then
+            local s = sm.srcs[id + 1]
+            if s ~= nil then
+                local c = sm.cps_list[id + 1]
+                if c ~= nil then
+                    local bs = sm.byte_starts_list[id + 1]
+                    if bs ~= nil then
+                        local cs = sm.cp_starts_list[id + 1]
+                        if cs ~= nil then
+                            local nb = sm.nbytes_list[id + 1]
+                            if nb ~= nil then
+                                return {
+                                    name = n,
+                                    src = s,
+                                    cps = c,
+                                    byte_starts = bs,
+                                    cp_starts = cs,
+                                    nbytes = nb,
+                                }
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return nil
+end
+
+-- The file's name, or "<unknown>" (Rust's fallback).
+function smap_name(sm, id: int): string
+    if id >= 0 and id < #sm.names then
+        local n = sm.names[id + 1]
+        if n ~= nil then
+            return n
+        end
+    end
+    return "<unknown>"
+end

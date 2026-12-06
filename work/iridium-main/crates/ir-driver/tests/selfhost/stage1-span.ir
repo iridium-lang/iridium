@@ -1,0 +1,73 @@
+-- stage1-span.ir — Stage 1 golden driver for compiler/span.ir.
+--
+-- Reads input.txt (written by the test harness), loads it into a
+-- SourceMap as "main.ir", and prints line/column at every
+-- code-point boundary, every line's text, and the SourceMap/span
+-- facts. The Rust test (crates/ir-driver/tests/stage1.rs) computes
+-- the identical output with crates/ir-span and compares byte for
+-- byte, on all three tiers (tree, MIR, native).
+--
+-- Phase 1 discipline this driver follows:
+--   * whole-record read-mode calls (line_col, line_text, ...) come
+--     first; field extractions (sf.nbytes) come last — a field read
+--     that crosses a call-arg or local-init boundary partially moves
+--     the record, and the record cannot be passed whole afterwards;
+--   * the past-the-end clamp uses a large literal so no field is
+--     extracted before the whole-record calls.
+
+local span = require("./compiler/span")
+
+local text = io.read_file("input.txt")
+if text ~= nil then
+    local sm = span.smap_new()
+    local id = span.smap_load(sm, "main.ir", text)
+    local sf = span.smap_get(sm, id)
+    if sf ~= nil then
+        print("count=" .. tostring(span.line_count(sf)))
+        -- line:col at offset 0, then at every code-point boundary
+        local lc0 = span.line_col(sf, 0)
+        print("off=0 " .. tostring(lc0.line) .. ":" .. tostring(lc0.col))
+        local cps = string.codepoints(text)
+        local byte = 0
+        for i, cp in ipairs(cps) do
+            byte += span.cp_len(cp)
+            local lc = span.line_col(sf, byte)
+            print("off=" .. tostring(byte) .. " " .. tostring(lc.line) .. ":" .. tostring(lc.col))
+        end
+        -- far past the end: clamps to the last line
+        local lcx = span.line_col(sf, 999999)
+        print("off=999999 " .. tostring(lcx.line) .. ":" .. tostring(lcx.col))
+        -- line texts, including out-of-range lines
+        local n = span.line_count(sf)
+        local l = 0
+        while l <= n + 1 do
+            print("line=" .. tostring(l) .. " [" .. span.line_text(sf, l) .. "]")
+            l += 1
+        end
+        -- SourceMap facts
+        print("name=" .. span.smap_name(sm, id))
+        local miss = span.smap_get(sm, 99)
+        print("missing=" .. tostring(miss == nil))
+        print("unknown-name=" .. span.smap_name(sm, 99))
+        local id2 = span.smap_load(sm, "main.ir", "reload with other content")
+        print("dedup=" .. tostring(id2 == id))
+        -- span algebra
+        local a = span.span_new(id, 2, 5)
+        local b = span.span_new(id, 10, 20)
+        local j1 = span.span_to(a, b)
+        print("join=" .. tostring(j1.lo) .. "-" .. tostring(j1.hi))
+        local j2 = span.span_to(b, a)
+        print("join=" .. tostring(j2.lo) .. "-" .. tostring(j2.hi))
+        local d = span.span_dummy()
+        print("dummy=" .. tostring(span.span_is_dummy(d)) .. " fresh=" .. tostring(span.span_is_dummy(a)))
+        -- field extractions last
+        print("bytes=" .. tostring(sf.nbytes))
+        os.exit(0)
+    else
+        io.stderr("stage1-span: smap_get returned nil\n")
+        os.exit(1)
+    end
+else
+    io.stderr("stage1-span: cannot read input.txt\n")
+    os.exit(1)
+end

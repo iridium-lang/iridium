@@ -190,3 +190,117 @@ fn span_keys_are_file_scoped_across_modules() {
     assert_eq!(tree.code, 0, "stderr: {}", tree.stderr);
     assert_eq!(tree.stdout, "42\n");
 }
+
+// ---------------------------------------------------------------------------
+// compiler/span.ir — golden line/column tests
+// ---------------------------------------------------------------------------
+//
+// The driver `tests/selfhost/stage1-span.ir` runs the self-hosted
+// span module over an input file and prints its facts. The expected
+// output is computed HERE, live, with crates/ir-span — the Rust
+// implementation is the oracle, so any divergence in line/column
+// computation, line text, source-map bookkeeping or span algebra
+// fails the test on every tier.
+
+/// Copy the self-hosted compiler modules (`compiler/*.ir` at the repo
+/// root) into a scratch dir, so driver programs can
+/// `require("./compiler/span")` from there.
+fn stage1_compiler_dir(dir: &Dir) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../compiler");
+    for entry in std::fs::read_dir(&root).expect("compiler/ dir exists") {
+        let p = entry.expect("dir entry").path();
+        if p.extension().and_then(|e| e.to_str()) == Some("ir") {
+            let name = p.file_name().unwrap().to_string_lossy().to_string();
+            dir.write(
+                &format!("compiler/{name}"),
+                &std::fs::read_to_string(&p).unwrap(),
+            );
+        }
+    }
+}
+
+/// Read a driver program from `tests/selfhost/` into the scratch dir.
+fn selfhost_driver(dir: &Dir, name: &str) {
+    let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/selfhost")
+        .join(name);
+    dir.write(name, &std::fs::read_to_string(&p).unwrap());
+}
+
+/// The oracle: the same output the .ir driver must produce, computed
+/// with the Rust span crate. Mirrors stage1-span.ir line for line.
+fn span_golden(text: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let mut sm = ir_span::SourceMap::new();
+    let id = sm.load("main.ir", text);
+    let f = sm.get(id).unwrap();
+    writeln!(out, "count={}", f.line_count()).unwrap();
+    let (l, c) = f.line_col(0);
+    writeln!(out, "off=0 {l}:{c}").unwrap();
+    let mut byte = 0usize;
+    for ch in text.chars() {
+        byte += ch.len_utf8();
+        let (l, c) = f.line_col(byte);
+        writeln!(out, "off={byte} {l}:{c}").unwrap();
+    }
+    let (l, c) = f.line_col(999_999);
+    writeln!(out, "off=999999 {l}:{c}").unwrap();
+    let n = f.line_count();
+    for l in 0..=(n + 1) {
+        writeln!(out, "line={l} [{}]", f.line_text(l)).unwrap();
+    }
+    writeln!(out, "name={}", sm.name(id)).unwrap();
+    let missing = sm.get(ir_span::FileId(99));
+    writeln!(out, "missing={}", missing.is_none()).unwrap();
+    writeln!(out, "unknown-name={}", sm.name(ir_span::FileId(99))).unwrap();
+    let id2 = sm.load("main.ir", "reload with other content");
+    writeln!(out, "dedup={}", id2 == id).unwrap();
+    let a = ir_span::Span::new(id, 2, 5);
+    let b = ir_span::Span::new(id, 10, 20);
+    let j1 = a.to(b);
+    writeln!(out, "join={}-{}", j1.lo, j1.hi).unwrap();
+    let j2 = b.to(a);
+    writeln!(out, "join={}-{}", j2.lo, j2.hi).unwrap();
+    let d = ir_span::Span::dummy();
+    writeln!(out, "dummy={} fresh={}", d.is_dummy(), a.is_dummy()).unwrap();
+    writeln!(out, "bytes={}", text.len()).unwrap();
+    out
+}
+
+/// Run stage1-span.ir over `text` on all three tiers and require the
+/// self-hosted output to equal the Rust oracle byte for byte.
+fn run_span_golden(tag: &str, text: &str) {
+    let dir = Dir::new(tag);
+    stage1_compiler_dir(&dir);
+    selfhost_driver(&dir, "stage1-span.ir");
+    dir.write("input.txt", text);
+    let (tree, _, _) = three_tiers(&dir, "stage1-span.ir");
+    assert_eq!(tree.code, 0, "stderr: {}", tree.stderr);
+    assert_eq!(
+        tree.stdout,
+        span_golden(text),
+        "self-hosted span output differs from the Rust implementation"
+    );
+}
+
+#[test]
+fn span_golden_stress_source() {
+    // ASCII, 2-byte (é ö), 3-byte (中) and 4-byte (😀) characters,
+    // a CRLF line ending, a tab, empty lines, and no trailing
+    // newline at EOF.
+    run_span_golden(
+        "span_stress",
+        "local a = { 1, 2, 3 }\nlocal s = \"héllo wörld\"\n-- comment 😀 and 中文 chars\n\nlocal \ttab = a\nprint(s)\r\nlast line, no newline",
+    );
+}
+
+#[test]
+fn span_golden_empty_source() {
+    run_span_golden("span_empty", "");
+}
+
+#[test]
+fn span_golden_newlines_only() {
+    run_span_golden("span_newlines", "\n\n\n");
+}
