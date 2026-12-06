@@ -58,6 +58,7 @@ output goes to stdout; diagnostics go to stderr.
 ir run FILE.ir [OPTIONS]       type-check, then run in the checked interpreter
 ir build FILE.ir [OPTIONS]     compile to a native executable
 ir check FILE.ir [OPTIONS]     type-check only
+ir lex FILE.ir                 print the token stream (stable dump format)
 ir fmt FILE.ir                 format in place (IRR_FMT_CHECK=1 = check only)
 ir repl                        interactive REPL
 ir explain CODE                long-form explanation of a diagnostic code
@@ -96,6 +97,55 @@ no extra Iridium libraries are needed at link time.
 | `1` | compile errors, denied warnings, or `IRR_FMT_CHECK=1 ir fmt` finding changes |
 | `2` | command-line misuse (bad command or option) |
 | `101` | runtime panic (overflow, out-of-bounds, divide by zero, …) |
+
+## Token dump (`ir lex`)
+
+`ir lex FILE` tokenizes one file and prints the stream in the **stable
+dump format** — a format whose only purpose is to be identical across
+compiler versions and across implementations (the self-hosted lexer,
+`compiler/lexer.ir`, must reproduce it byte for byte). It is not the
+`--emit=tokens` listing: that one prints Rust `Debug` values with
+line:column prefixes and is only a debugging aid.
+
+One line per token, LF endings, single-space fields:
+
+```
+KIND LO HI [VALUE]
+```
+
+* `KIND` — the token kind name, exactly the `Tok` variant name
+  (`Int`, `Float`, `Str`, `Ident`, keyword names like `Local`, operator
+  names like `DoubleSlash`, `Newline`, `Eof`).
+* `LO`, `HI` — decimal byte offsets of the half-open span `[LO, HI)`
+  in the file's UTF-8 bytes; the same offsets the diagnostics renderer
+  uses in `-->` lines.
+* `VALUE` — present only on the payload-bearing kinds:
+  * `Int` — the value in decimal (recovered malformed numbers dump as `0`);
+  * `Float` — the value in `tostring` form (integral finite floats keep
+    `.0`, everything else is the shortest round-trip decimal);
+  * `Str` — the decoded value, double-quoted, escaped with `\\`, `\"`,
+    `\'`, `\n`, `\t`, `\r`, `\0`, `\u{h…}` for other code points below
+    0x20 and for 0x7f (lowercase hex, no padding); every other code
+    point (including all non-ASCII) appears literally;
+  * `Ident` — the name, raw.
+
+Runs of `Newline` collapse to one line, and leading/trailing `Newline`
+lines are dropped — the same shape the parser consumes. The stream
+always ends with the `Eof` line (in an empty file: `Eof 0 0`).
+
+Lexical diagnostics are not part of the dump: they go to stderr
+through the standard renderer, exactly like `ir check`, and the exit
+code is 1 when any of them is an error. Example:
+
+```
+$ printf 'local x = 1.5\n' > demo.ir
+$ ir lex demo.ir
+Local 0 5
+Ident 6 7 x
+Assign 8 9
+Float 10 13 1.5
+Eof 14 14
+```
 
 ## Examples
 

@@ -3,6 +3,7 @@
 //!   ir run FILE.ir [--emit=tokens|ast] [--time] [--error-format=json]
 //!                [--color=auto|always|never]
 //!   ir check FILE.ir [--show-modes] ...
+//!   ir lex FILE.ir                stable token dump (see docs/USAGE.md)
 //!   ir explain CODE
 //!   ir version | --version
 //!
@@ -36,6 +37,7 @@ USAGE:
     ir run FILE.ir [OPTIONS] [-- ARGS]  type-check, then run in the checked interpreter
     ir build FILE.ir [OPTIONS]      compile to a native executable
     ir check FILE.ir [OPTIONS]      type-check only
+    ir lex FILE.ir                  print the token stream in the stable dump format
     ir fmt FILE.ir                  format in place (IRR_FMT_CHECK=1 to check only)
     ir repl [-- ARGS]               interactive REPL
     ir explain CODE                 long-form explanation of a diagnostic code
@@ -77,6 +79,9 @@ enum Command {
     /// Phase 5: compile to a native executable.
     Build { file: String },
     Explain { code: String },
+    /// Stage 2: the stable token dump (`ir lex`, see ir-lexer's
+    /// `dump` module for the format).
+    Lex { file: String },
     /// Phase 8: format a source file in place.
     Fmt { file: String },
     /// Phase 8: interactive read-eval-print loop.
@@ -169,6 +174,13 @@ impl Cli {
                         .ok_or_else(|| "`explain` needs a code like `ir explain IR0382`".to_string())?
                         .clone();
                     cmd = Some(Command::Explain { code });
+                }
+                "lex" => {
+                    let f = it
+                        .next()
+                        .ok_or_else(|| "`ir lex` needs a file".to_string())?
+                        .clone();
+                    cmd = Some(Command::Lex { file: f });
                 }
                 "help" | "--help" | "-h" => cmd = Some(Command::Help),
                 "version" | "--version" | "-V" => cmd = Some(Command::Version),
@@ -263,6 +275,9 @@ impl Cli {
                 ExitCode::SUCCESS
             }
             Command::Explain { code } => self.explain(code),
+            Command::Lex { file } => {
+                return self.cmd_lex(&file);
+            }
             Command::Check { file } => self.compile_and(FilePurpose::Check, file),
             Command::Run { file } => self.compile_and(FilePurpose::Run, file),
             Command::Build { file } => self.compile_and(FilePurpose::Build, file),
@@ -495,6 +510,37 @@ impl Cli {
             out.push_str(&ir_diag::render_all(diags, sm, self.color));
         }
         eprint!("{out}");
+    }
+
+    /// `ir lex FILE` — Stage 2: print the token stream in the stable
+    /// dump format (ir-lexer's `dump` module) to stdout; lexical
+    /// diagnostics go to stderr through the standard renderer, like
+    /// `ir check`. Exit 1 when any diagnostic is an error. No parsing,
+    /// no analysis: this is the oracle the self-hosted lexer
+    /// (compiler/lexer.ir) is held against.
+    fn cmd_lex(&self, path: &str) -> ExitCode {
+        let src = match std::fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error: cannot read {path}: {e}");
+                return ExitCode::from(2);
+            }
+        };
+        let mut sm = ir_span::SourceMap::new();
+        let file = sm.load(path, &src);
+        let (toks, diags) = ir_lexer::tokenize(file, &src);
+        for t in &toks {
+            println!("{}", ir_lexer::stable_line(t));
+        }
+        if !diags.is_empty() {
+            self.print_diags(&diags, &sm);
+        }
+        let has_errors = diags.iter().any(|d| d.level != ir_diag::Level::Warning);
+        if has_errors {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        }
     }
 
     /// `ir fmt FILE`: parse, pretty-print, write back. Prints a diff
