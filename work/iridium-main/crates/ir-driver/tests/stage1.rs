@@ -644,6 +644,11 @@ fn token_kind_table_matches_rust() {
         .unwrap();
     }
     writeln!(expected, "count={max}").unwrap();
+    // the pins line maps every kind constant through kind_name, so
+    // the constants cannot drift from the name tables; derived from
+    // the pin itself (variant names concatenated in order)
+    let pins: String = samples.iter().map(|t| pin_row(t).1).collect();
+    writeln!(expected, "pins={pins}").unwrap();
 
     let dir = Dir::new("token_kinds");
     stage1_compiler_dir(&dir);
