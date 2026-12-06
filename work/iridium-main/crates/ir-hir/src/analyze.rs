@@ -297,9 +297,19 @@ fn hoist_toplevel(cx: &mut Cx, block: &a::Block) {
                         });
                         cx.funcs[fid].params.push(0);
                         for p in &body.params {
+                            // declared annotations are REAL types, not
+                            // suggestions: honor them here (as local
+                            // functions already do), so a parameter never
+                            // depends on call-site propagation to be
+                            // non-Unknown — the propagation rounds run
+                            // before callee return types are known, and a
+                            // call whose argument is such a result used to
+                            // leave the param Unknown (IR0303 on
+                            // `arr[that_param] = v`).
+                            let pty = p.ty.as_ref().map(|t| resolve_type_ann(cx, t)).unwrap_or(Ty::Unknown);
                             cx.funcs[fid].locals.push(LocalInfo {
                                 name: p.name.name.clone(),
-                                ty: Ty::Unknown,
+                                ty: pty,
                                 span: p.name.span,
                                 mode: Mode::Read,
                                 is_param: true,
@@ -309,9 +319,10 @@ fn hoist_toplevel(cx: &mut Cx, block: &a::Block) {
                         }
                     } else {
                         for p in &body.params {
+                            let pty = p.ty.as_ref().map(|t| resolve_type_ann(cx, t)).unwrap_or(Ty::Unknown);
                             cx.funcs[fid].locals.push(LocalInfo {
                                 name: p.name.name.clone(),
-                                ty: Ty::Unknown,
+                                ty: pty,
                                 span: p.name.span,
                                 mode: Mode::Read,
                                 is_param: true,
@@ -334,9 +345,10 @@ fn hoist_toplevel(cx: &mut Cx, block: &a::Block) {
                     body: body.block.clone(),
                 });
                 for p in &body.params {
+                    let pty = p.ty.as_ref().map(|t| resolve_type_ann(cx, t)).unwrap_or(Ty::Unknown);
                     cx.funcs[fid].locals.push(LocalInfo {
                         name: p.name.name.clone(),
-                        ty: Ty::Unknown,
+                        ty: pty,
                         span: p.name.span,
                         mode: Mode::Read,
                         is_param: true,

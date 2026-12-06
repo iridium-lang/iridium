@@ -366,8 +366,15 @@ function render_snippet(sm, snippet, primary_snippet: bool): string
                                 body ..= pad_left("", width + 1) .. " ...\n"
                             end
                         end
-                        prev_line = e.line
-                        body ..= pad_left(tostring(e.line), width) .. " | " .. span.line_text(sf, e.line) .. "\n"
+                        -- the source line prints ONCE PER LINE: several
+                        -- labels on one line (e.g. a parameter's second
+                        -- use with its first use as a secondary) share
+                        -- it, each marker on its own line under it —
+                        -- Rust groups by line, and so does this
+                        if e.line ~= prev_line then
+                            prev_line = e.line
+                            body ..= pad_left(tostring(e.line), width) .. " | " .. span.line_text(sf, e.line) .. "\n"
+                        end
                         local ch = "^"
                         if e.is_primary == false then
                             ch = "-"

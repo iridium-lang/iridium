@@ -79,10 +79,9 @@ impl Drop for Dir {
     }
 }
 
-/// Copy `compiler/*.ir` from the repo and the named driver from
-/// `tests/selfhost/` into the scratch dir (drivers require
-/// `./compiler/X` relative to themselves, like every selfhost driver).
-fn install_driver(dir: &Dir, driver: &str) {
+/// Copy `compiler/*.ir` from the repo into the scratch dir (programs
+/// require `./compiler/X` relative to themselves).
+fn install_compiler(dir: &Dir) {
     let src = repo_root().join("compiler");
     let mut names: Vec<String> = std::fs::read_dir(&src)
         .expect("compiler/ dir")
@@ -101,6 +100,11 @@ fn install_driver(dir: &Dir, driver: &str) {
         let body = std::fs::read_to_string(src.join(n)).unwrap();
         dir.write(&format!("compiler/{n}"), &body);
     }
+}
+
+/// install_compiler plus the named driver from `tests/selfhost/`.
+fn install_driver(dir: &Dir, driver: &str) {
+    install_compiler(dir);
     let driver_path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/selfhost")
         .join(driver);
@@ -586,4 +590,167 @@ fn ast_kind_tables_match_rust() {
     );
     assert_eq!(m.stdout, expected, "MIR tier differs");
     assert_eq!(m.code, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Stage 3 (prep 1): declared parameter annotations are real types
+// ---------------------------------------------------------------------------
+
+/// Top-level `function` declarations used to register every parameter
+/// as Unknown, IGNORING the declared annotation (`function set_a(p,
+/// id: int, ...)`), while local functions already honored them. Param
+/// types therefore depended entirely on call-site propagation — which
+/// runs before callee return types are known — so passing a call
+/// result (here: the node id from `new_node(p)`, whose own return
+/// type was not yet in the tables) as an INDEX argument left the
+/// parameter Unknown and the indexed write `p.na[id] = v` failed with
+/// IR0303 ("an array is indexed by an int, not a unknown"). The exact
+/// shape the Stage 3 parser needs, on all three tiers.
+#[test]
+fn annotated_params_are_real_types_on_every_tier() {
+    let dir = Dir::new("annotated_params");
+    dir.write(
+        "prog.ir",
+        r#"function new_parser(file: int)
+    local na: int[] = { }
+    return { file = file, na = na }
+end
+function set_a(p, id: int, v: int)
+    p.na[id] = v
+end
+function new_node(p): int
+    table.insert(p.na, 0)
+    return #p.na
+end
+local p = new_parser(1)
+local b = new_node(p)
+set_a(p, b, 0)
+local v = p.na[b]
+if v ~= nil then
+    print("id=" .. tostring(b) .. " v=" .. tostring(v))
+end
+os.exit(0)
+"#,
+    );
+    let t = run_interp(dir.path(), "prog.ir", false);
+    let m = run_interp(dir.path(), "prog.ir", true);
+    let n = run_native(dir.path(), "prog.ir");
+    for (tier, out) in [("tree", &t), ("mir", &m), ("native", &n)] {
+        assert_eq!(out.code, 0, "{tier} stderr: {}", out.stderr);
+        assert_eq!(out.stdout, "id=1 v=0\n", "{tier} stdout differs");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stage 3 (prep 2): labels on the same source line share it
+// ---------------------------------------------------------------------------
+
+/// compiler/diag.ir's renderer printed the source line once PER LABEL
+/// — a diagnostic with a primary label and a secondary on the same
+/// line (the parser's IR0010 duplicate-parameter is the first real
+/// producer) rendered the line twice. Rust's renderer groups labels
+/// by line: the source line once, then one marker line per label in
+/// declaration order. This pins the .ir renderer to the Rust output,
+/// byte for byte, on all three tiers.
+#[test]
+fn secondary_labels_share_the_source_line() {
+    // the Rust oracle: the IR0010 shape the parser emits
+    let src = "function f(x, x) return x end\n";
+    let mut sm = ir_span::SourceMap::new();
+    let file = sm.load("case.ir", src);
+    let d = ir_diag::Diagnostic::error(
+        "IR0010",
+        "the parameter name `x` is used twice in this function".to_string(),
+        ir_span::Span { file, lo: 14, hi: 15 },
+    )
+    .label("second use".to_string())
+    .secondary(ir_span::Span { file, lo: 11, hi: 12 }, "first use".to_string())
+    .help("give each parameter its own name".to_string());
+    // render_all of the single diagnostic (plus the summary line)
+    let expected = ir_diag::render_all(&[d], &sm, ir_diag::ColorMode::Never);
+
+    // the .ir side: the same diagnostic through compiler/diag.ir
+    let dir = Dir::new("shared_line");
+    install_compiler(&dir);
+    dir.write(
+        "shared-line.ir",
+        r#"local span = require("./compiler/span")
+local diag = require("./compiler/diag")
+local sm = span.smap_new()
+local id = span.smap_load(sm, "case.ir", "function f(x, x) return x end\n")
+local d = diag.error("IR0010", "the parameter name `x` is used twice in this function", id, 14, 15)
+diag.label(d, "second use")
+diag.secondary(d, id, 11, 12, "first use")
+diag.help(d, "give each parameter its own name")
+io.stderr(diag.render_all({ d }, sm))
+os.exit(0)
+"#,
+    );
+    dir.write("case.ir", src);
+    let t = run_ir_shared(&dir);
+    assert_eq!(t.code, 0, "stderr: {}", t.stderr);
+    assert_eq!(
+        t.stderr, expected,
+        "the .ir renderer groups same-line labels differently"
+    );
+}
+
+
+/// `ir run` (tree or MIR backend), cwd pinned to the dir.
+fn run_interp(dir: &Path, src: &str, mir: bool) -> RunOut {
+    let mut args: Vec<&str> = vec!["run", src];
+    if mir {
+        args.push("--backend=mir");
+    }
+    let mut c = Command::new(ir_binary());
+    c.args(&args).current_dir(dir);
+    run(&mut c)
+}
+
+/// Build and run a native binary, cwd pinned to the dir.
+fn run_native(dir: &Path, src: &str) -> RunOut {
+    let out_name = "stage3_native";
+    let mut c = Command::new(ir_binary());
+    c.args(["build", src, &format!("--out={out_name}")]).current_dir(dir);
+    let build = run(&mut c);
+    assert_eq!(build.code, 0, "ir build failed: {}", build.stderr);
+    let mut c = Command::new(dir.join(out_name));
+    c.current_dir(dir);
+    let out = run(&mut c);
+    let _ = std::fs::remove_file(dir.join(out_name));
+    let _ = std::fs::remove_file(dir.join(format!("{out_name}.o")));
+    out
+}
+
+/// Run a selfhost .ir program in the scratch dir on all three tiers;
+/// stderr is the payload here (rendered diagnostics).
+fn run_ir_shared(dir: &Dir) -> RunOut {
+    let t = {
+        let mut c = Command::new(ir_binary());
+        c.args(["run", "shared-line.ir"]).current_dir(dir.path());
+        run(&mut c)
+    };
+    let m = {
+        let mut c = Command::new(ir_binary());
+        c.args(["run", "shared-line.ir", "--backend=mir"])
+            .current_dir(dir.path());
+        run(&mut c)
+    };
+    let build = {
+        let mut c = Command::new(ir_binary());
+        c.args(["build", "shared-line.ir", "--out=shared_native"])
+            .current_dir(dir.path());
+        run(&mut c)
+    };
+    assert_eq!(build.code, 0, "native build failed: {}", build.stderr);
+    let n = {
+        let mut c = Command::new(dir.path().join("shared_native"));
+        c.current_dir(dir.path());
+        run(&mut c)
+    };
+    for (tier, out) in [("mir", &m), ("native", &n)] {
+        assert_eq!(t.code, out.code, "tree/{tier} exit codes differ");
+        assert_eq!(t.stderr, out.stderr, "tree/{tier} stderr differs");
+    }
+    t
 }
