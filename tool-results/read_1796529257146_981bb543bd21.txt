@@ -1,0 +1,705 @@
+     1→//! Iridium lexer.
+     2→//!
+     3→//! Produces a token stream where every token carries its [`Span`].
+     4→//! Statement boundaries are explicit `Newline` tokens (runs collapse).
+     5→//! Comments are skipped. The lexer never panics: bad input produces a
+     6→//! diagnostic and a best-effort token, and tokenization continues, so
+     7→//! several independent errors can be reported in one run.
+     8→
+     9→use ir_diag::{code, Diagnostic};
+    10→use ir_span::{FileId, Span};
+    11→
+    12→#[derive(Debug, Clone, PartialEq)]
+    13→pub enum Tok {
+    14→    // literals
+    15→    Int(i64),
+    16→    Float(f64),
+    17→    Str(String),
+    18→    True,
+    19→    False,
+    20→    Nil,
+    21→    // names
+    22→    Ident(String),
+    23→    // keywords
+    24→    And, Break, Do, Else, Elseif, End, For, Function, If,
+    25→    In, Local, Not, Or, Repeat, Return, Then, Until, While,
+    26→    // operators and punctuation
+    27→    Plus, Minus, Star, Slash, Percent, Caret, DoubleSlash,
+    28→    EqEq, NotEq, Lt, Gt, Le, Ge, Assign,
+    29→    PlusEq, MinusEq, StarEq, SlashEq, PercentEq, ConcatEq,
+    30→    DotDot, Hash,
+    31→    LParen, RParen, LBrace, RBrace, LBracket, RBracket,
+    32→    Comma, Semicolon, Colon, Dot, Pipe, Question,
+    33→    // structure
+    34→    Newline,
+    35→    Eof,
+    36→}
+    37→
+    38→impl Tok {
+    39→    /// Human name for error messages ("`then`", "`end`", "a number").
+    40→    pub fn describe(&self) -> String {
+    41→        use Tok::*;
+    42→        match self {
+    43→            Int(_) => "a number".into(),
+    44→            Float(_) => "a number".into(),
+    45→            Str(_) => "a string".into(),
+    46→            Ident(n) => format!("`{n}`"),
+    47→            Newline => "end of line".into(),
+    48→            Eof => "end of file".into(),
+    49→            t => format!("`{}`", t.text()),
+    50→        }
+    51→    }
+    52→
+    53→    /// The source text of a punctuation/keyword token.
+    54→    pub fn text(&self) -> &'static str {
+    55→        use Tok::*;
+    56→        match self {
+    57→            And => "and", Break => "break", Do => "do", Else => "else",
+    58→            Elseif => "elseif", End => "end", For => "for",
+    59→            Function => "function", If => "if", In => "in", Local => "local",
+    60→            Not => "not", Or => "or", Repeat => "repeat", Return => "return",
+    61→            Then => "then", Until => "until", While => "while",
+    62→            True => "true", False => "false", Nil => "nil",
+    63→            Plus => "+", Minus => "-", Star => "*", Slash => "/",
+    64→            Percent => "%", Caret => "^", DoubleSlash => "//",
+    65→            EqEq => "==", NotEq => "~=", Lt => "<", Gt => ">", Le => "<=",
+    66→            Ge => ">=", Assign => "=", PlusEq => "+=", MinusEq => "-=",
+    67→            StarEq => "*=", SlashEq => "/=", PercentEq => "%=",
+    68→            ConcatEq => "..=", DotDot => "..", Hash => "#",
+    69→            LParen => "(", RParen => ")", LBrace => "{", RBrace => "}",
+    70→            LBracket => "[", RBracket => "]", Comma => ",",
+    71→            Semicolon => ";", Colon => ":", Dot => ".", Pipe => "|", Question => "?",
+    72→            _ => "",
+    73→        }
+    74→    }
+    75→}
+    76→
+    77→#[derive(Debug, Clone)]
+    78→pub struct Token {
+    79→    pub tok: Tok,
+    80→    pub span: Span,
+    81→}
+    82→
+    83→impl Token {
+    84→    pub fn is_ident(&self, name: &str) -> bool {
+    85→        matches!(&self.tok, Tok::Ident(n) if n == name)
+    86→    }
+    87→}
+    88→
+    89→/// Tokenize `src`; returns tokens (ending with Eof) and diagnostics.
+    90→/// Never panics on any input.
+    91→pub fn tokenize(file: FileId, src: &str) -> (Vec<Token>, Vec<Diagnostic>) {
+    92→    let mut lx = Lexer::new(file, src);
+    93→    let toks = lx.run();
+    94→    (toks, lx.diags)
+    95→}
+    96→
+    97→struct Lexer<'s> {
+    98→    file: FileId,
+    99→    src: &'s [u8],
+   100→    pos: usize,
+   101→    diags: Vec<Diagnostic>,
+   102→}
+   103→
+   104→impl<'s> Lexer<'s> {
+   105→    fn new(file: FileId, src: &'s str) -> Lexer<'s> {
+   106→        Lexer { file, src: src.as_bytes(), pos: 0, diags: Vec::new() }
+   107→    }
+   108→
+   109→    fn span(&self, lo: usize, hi: usize) -> Span {
+   110→        Span::new(self.file, lo, hi)
+   111→    }
+   112→
+   113→    fn peek(&self) -> Option<u8> {
+   114→        self.src.get(self.pos).copied()
+   115→    }
+   116→
+   117→    fn peek2(&self) -> Option<u8> {
+   118→        self.src.get(self.pos + 1).copied()
+   119→    }
+   120→
+   121→    fn err(&mut self, code_: &'static str, msg: String, span: Span, label: String, help: Option<String>) {
+   122→        let mut d = Diagnostic::error(code_, msg, span).label(label);
+   123→        if let Some(h) = help {
+   124→            d = d.help(h);
+   125→        }
+   126→        self.diags.push(d);
+   127→    }
+   128→
+   129→    fn run(&mut self) -> Vec<Token> {
+   130→        let mut out: Vec<Token> = Vec::new();
+   131→        loop {
+   132→            let tok = self.next_token();
+   133→            if matches!(tok.tok, Tok::Newline) {
+   134→                if !matches!(out.last().map(|t| &t.tok), Some(Tok::Newline)) && !out.is_empty() {
+   135→                    out.push(tok);
+   136→                }
+   137→                continue;
+   138→            }
+   139→            let eof = matches!(tok.tok, Tok::Eof);
+   140→            if eof {
+   141→                // Drop newlines directly before Eof: they carry no meaning.
+   142→                while matches!(out.first().map(|t| &t.tok), Some(Tok::Newline)) {
+   143→                    out.remove(0);
+   144→                }
+   145→                while matches!(out.last().map(|t| &t.tok), Some(Tok::Newline)) {
+   146→                    out.pop();
+   147→                }
+   148→                out.push(tok);
+   149→                break;
+   150→            }
+   151→            out.push(tok);
+   152→        }
+   153→        out
+   154→    }
+   155→
+   156→    fn next_token(&mut self) -> Token {
+   157→        loop {
+   158→            match self.peek() {
+   159→                Some(b' ') | Some(b'\t') | Some(b'\r') => {
+   160→                    self.pos += 1;
+   161→                }
+   162→                Some(b'\n') => {
+   163→                    self.pos += 1;
+   164→                    return Token { tok: Tok::Newline, span: self.span(self.pos - 1, self.pos) };
+   165→                }
+   166→                Some(b'-') if self.peek2() == Some(b'-') => {
+   167→                    self.skip_comment();
+   168→                }
+   169→                _ => break,
+   170→            }
+   171→        }
+   172→
+   173→        let start = self.pos;
+   174→        let Some(b) = self.peek() else {
+   175→            return Token { tok: Tok::Eof, span: self.span(start, start) };
+   176→        };
+   177→
+   178→        if b.is_ascii_digit() {
+   179→            return self.lex_number();
+   180→        }
+   181→        if b == b'_' || b.is_ascii_alphabetic() {
+   182→            return self.lex_ident();
+   183→        }
+   184→        if b == b'"' || b == b'\'' {
+   185→            return self.lex_string(b);
+   186→        }
+   187→        if b == b'[' && matches!(self.peek2(), Some(b'[') | Some(b'=')) {
+   188→            if let Some(tok) = self.try_long_bracket() {
+   189→                return tok;
+   190→            }
+   191→        }
+   192→
+   193→        match (b, self.peek2()) {
+   194→            (b'+', Some(b'=')) => self.two(Tok::PlusEq),
+   195→            (b'-', Some(b'=')) => self.two(Tok::MinusEq),
+   196→            (b'*', Some(b'=')) => self.two(Tok::StarEq),
+   197→            (b'/', Some(b'/')) => self.two(Tok::DoubleSlash),
+   198→            (b'/', Some(b'=')) => self.two(Tok::SlashEq),
+   199→            (b'%', Some(b'=')) => self.two(Tok::PercentEq),
+   200→            (b'=', Some(b'=')) => self.two(Tok::EqEq),
+   201→            (b'~', Some(b'=')) => self.two(Tok::NotEq),
+   202→            (b'<', Some(b'=')) => self.two(Tok::Le),
+   203→            (b'>', Some(b'=')) => self.two(Tok::Ge),
+   204→            (b'.', Some(b'.')) => {
+   205→                self.pos += 2;
+   206→                if self.peek() == Some(b'=') {
+   207→                    self.pos += 1;
+   208→                    self.mk(Tok::ConcatEq, start)
+   209→                } else {
+   210→                    self.mk(Tok::DotDot, start)
+   211→                }
+   212→            }
+   213→            (b'+', _) => self.one(Tok::Plus),
+   214→            (b'-', _) => self.one(Tok::Minus),
+   215→            (b'*', _) => self.one(Tok::Star),
+   216→            (b'/', _) => self.one(Tok::Slash),
+   217→            (b'%', _) => self.one(Tok::Percent),
+   218→            (b'^', _) => self.one(Tok::Caret),
+   219→            (b'#', _) => self.one(Tok::Hash),
+   220→            (b'=', _) => self.one(Tok::Assign),
+   221→            (b'<', _) => self.one(Tok::Lt),
+   222→            (b'>', _) => self.one(Tok::Gt),
+   223→            (b'(', _) => self.one(Tok::LParen),
+   224→            (b')', _) => self.one(Tok::RParen),
+   225→            (b'{', _) => self.one(Tok::LBrace),
+   226→            (b'}', _) => self.one(Tok::RBrace),
+   227→            (b'[', _) => self.one(Tok::LBracket),
+   228→            (b']', _) => self.one(Tok::RBracket),
+   229→            (b',', _) => self.one(Tok::Comma),
+   230→            (b';', _) => self.one(Tok::Semicolon),
+   231→            (b':', _) => self.one(Tok::Colon),
+   232→            (b'.', _) => self.one(Tok::Dot),
+   233→            (b'|', _) => self.one(Tok::Pipe),
+   234→            (b'?', _) => self.one(Tok::Question),
+   235→            (b'~', _) => {
+   236→                self.pos += 1;
+   237→                let sp = self.span(start, self.pos);
+   238→                self.err(
+   239→                    code::UNEXPECTED_CHARACTER,
+   240→                    "unexpected character `~`".into(),
+   241→                    sp,
+   242→                    "`~` alone is not an operator".into(),
+   243→                    Some("not-equal is written `~=`".into()),
+   244→                );
+   245→                self.mk(Tok::NotEq, start)
+   246→            }
+   247→            (_, _) => {
+   248→                self.pos += 1;
+   249→                let sp = self.span(start, self.pos);
+   250→                let ch = String::from_utf8_lossy(&self.src[start..self.pos]).into_owned();
+   251→                self.err(
+   252→                    code::UNEXPECTED_CHARACTER,
+   253→                    format!("unexpected character `{ch}`"),
+   254→                    sp,
+   255→                    "Iridium does not use this character".into(),
+   256→                    None,
+   257→                );
+   258→                self.next_token()
+   259→            }
+   260→        }
+   261→    }
+   262→
+   263→    fn mk(&self, tok: Tok, start: usize) -> Token {
+   264→        Token { tok, span: self.span(start, self.pos) }
+   265→    }
+   266→
+   267→    fn one(&mut self, tok: Tok) -> Token {
+   268→        let start = self.pos;
+   269→        self.pos += 1;
+   270→        self.mk(tok, start)
+   271→    }
+   272→
+   273→    fn two(&mut self, tok: Tok) -> Token {
+   274→        let start = self.pos;
+   275→        self.pos += 2;
+   276→        self.mk(tok, start)
+   277→    }
+   278→
+   279→    fn skip_comment(&mut self) {
+   280→        let start = self.pos;
+   281→        self.pos += 2; // `--`
+   282→        if self.peek() == Some(b'[') {
+   283→            let save = self.pos;
+   284→            if let Some(level) = self.long_bracket_level() {
+   285→                if self.consume_long_body(level, true, start) {
+   286→                    return;
+   287→                }
+   288→            }
+   289→            self.pos = save;
+   290→        }
+   291→        while let Some(b) = self.peek() {
+   292→            if b == b'\n' { break; }
+   293→            self.pos += 1;
+   294→        }
+   295→    }
+   296→
+   297→    /// At `[`: if this is `[[` or `[=*[`, consume it and return the level.
+   298→    fn long_bracket_level(&mut self) -> Option<usize> {
+   299→        if self.peek() != Some(b'[') { return None; }
+   300→        let mut p = self.pos + 1;
+   301→        let mut level = 0;
+   302→        while self.src.get(p) == Some(&b'=') {
+   303→            level += 1;
+   304→            p += 1;
+   305→        }
+   306→        if self.src.get(p) == Some(&b'[') {
+   307→            self.pos = p + 1;
+   308→            Some(level)
+   309→        } else {
+   310→            None
+   311→        }
+   312→    }
+   313→
+   314→    /// Consume up to `]<level equals>]`. `comment` picks the error code.
+   315→    fn consume_long_body(&mut self, level: usize, comment: bool, start: usize) -> bool {
+   316→        let close = format!("]{}]", "=".repeat(level));
+   317→        let closeb = close.as_bytes();
+   318→        let mut i = self.pos;
+   319→        loop {
+   320→            if i + closeb.len() > self.src.len() {
+   321→                let sp = self.span(start, (start + 2).min(self.src.len()));
+   322→                if comment {
+   323→                    self.err(
+   324→                        code::UNTERMINATED_LONG_COMMENT,
+   325→                        "this long comment is never closed".into(),
+   326→                        sp,
+   327→                        format!("the comment opens with `--[{}` here", "=".repeat(level)),
+   328→                        Some(format!("close it with `{close}` on the same level")),
+   329→                    );
+   330→                } else {
+   331→                    self.err(
+   332→                        code::UNTERMINATED_STRING,
+   333→                        "this long string is never closed".into(),
+   334→                        sp,
+   335→                        "the string opens here".into(),
+   336→                        Some(format!("close it with `{close}`")),
+   337→                    );
+   338→                }
+   339→                self.pos = self.src.len();
+   340→                return false;
+   341→            }
+   342→            if &self.src[i..i + closeb.len()] == closeb {
+   343→                self.pos = i + closeb.len();
+   344→                return true;
+   345→            }
+   346→            i += 1;
+   347→        }
+   348→    }
+   349→
+   350→    /// `[[ ... ]]` long string, at a position starting `[`.
+   351→    fn try_long_bracket(&mut self) -> Option<Token> {
+   352→        let start = self.pos;
+   353→        if let Some(level) = self.long_bracket_level() {
+   354→            let body_start = self.pos;
+   355→            if self.consume_long_body(level, false, start) {
+   356→                let text = String::from_utf8_lossy(&self.src[body_start..self.pos - (2 + level)]).into_owned();
+   357→                return Some(Token { tok: Tok::Str(text), span: self.span(start, self.pos) });
+   358→            }
+   359→            let text = String::from_utf8_lossy(&self.src[body_start..self.src.len()]).into_owned();
+   360→            return Some(Token { tok: Tok::Str(text), span: self.span(start, self.pos) });
+   361→        }
+   362→        None
+   363→    }
+   364→
+   365→    fn lex_number(&mut self) -> Token {
+   366→        let start = self.pos;
+   367→        if self.peek() == Some(b'0') && matches!(self.peek2(), Some(b'x') | Some(b'X')) {
+   368→            self.pos += 2;
+   369→            let ds = self.pos;
+   370→            while matches!(self.peek(), Some(b) if b.is_ascii_hexdigit() || b == b'_') {
+   371→                self.pos += 1;
+   372→            }
+   373→            let text: String = String::from_utf8_lossy(&self.src[ds..self.pos]).replace('_', "");
+   374→            if text.is_empty() {
+   375→                let sp = self.span(start, self.pos);
+   376→                self.err(
+   377→                    code::MALFORMED_NUMBER,
+   378→                    "`0x` with no hex digits is not a number".into(),
+   379→                    sp,
+   380→                    "add digits after `0x`".into(),
+   381→                    None,
+   382→                );
+   383→                return self.mk(Tok::Int(0), start);
+   384→            }
+   385→            return match i64::from_str_radix(&text, 16) {
+   386→                Ok(v) => self.mk(Tok::Int(v), start),
+   387→                Err(_) => {
+   388→                    let sp = self.span(start, self.pos);
+   389→                    self.err(
+   390→                        code::MALFORMED_NUMBER,
+   391→                        "this hex number does not fit in an int".into(),
+   392→                        sp,
+   393→                        "too many digits".into(),
+   394→                        None,
+   395→                    );
+   396→                    self.mk(Tok::Int(0), start)
+   397→                }
+   398→            };
+   399→        }
+   400→        let mut is_float = false;
+   401→        while matches!(self.peek(), Some(b) if b.is_ascii_digit() || b == b'_') {
+   402→            self.pos += 1;
+   403→        }
+   404→        if self.peek() == Some(b'.') && matches!(self.peek2(), Some(b) if b.is_ascii_digit()) {
+   405→            is_float = true;
+   406→            self.pos += 1;
+   407→            while matches!(self.peek(), Some(b) if b.is_ascii_digit() || b == b'_') {
+   408→                self.pos += 1;
+   409→            }
+   410→        } else if self.peek() == Some(b'.') && self.peek2() == Some(b'.') {
+   411→            // `1..2`: the dots are the concat operator; stop here.
+   412→        } else if self.peek() == Some(b'.') {
+   413→            // `12.` — malformed float; consume the dot, recover.
+   414→            self.pos += 1;
+   415→            let sp = self.span(start, self.pos);
+   416→            self.err(
+   417→                code::MALFORMED_NUMBER,
+   418→                "this number ends with a dot and no digits".into(),
+   419→                sp,
+   420→                "a dot must be followed by digits".into(),
+   421→                Some("write `12.0` (a float) or `12` (an int)".into()),
+   422→            );
+   423→            let raw: String = String::from_utf8_lossy(&self.src[start..self.pos - 1]).replace('_', "");
+   424→            let v = raw.parse::<i64>().unwrap_or(0);
+   425→            return self.mk(Tok::Float(v as f64), start);
+   426→        }
+   427→        if matches!(self.peek(), Some(b'e') | Some(b'E')) {
+   428→            let save = self.pos;
+   429→            self.pos += 1;
+   430→            if matches!(self.peek(), Some(b'+') | Some(b'-')) {
+   431→                self.pos += 1;
+   432→            }
+   433→            if matches!(self.peek(), Some(b) if b.is_ascii_digit()) {
+   434→                is_float = true;
+   435→                while matches!(self.peek(), Some(b) if b.is_ascii_digit()) {
+   436→                    self.pos += 1;
+   437→                }
+   438→            } else {
+   439→                self.pos = save;
+   440→            }
+   441→        }
+   442→        let raw: String = String::from_utf8_lossy(&self.src[start..self.pos]).replace('_', "");
+   443→        if is_float {
+   444→            match raw.parse::<f64>() {
+   445→                Ok(v) => self.mk(Tok::Float(v), start),
+   446→                Err(_) => {
+   447→                    let sp = self.span(start, self.pos);
+   448→                    self.err(code::MALFORMED_NUMBER, "this float is not valid".into(), sp, "malformed".into(), None);
+   449→                    self.mk(Tok::Float(0.0), start)
+   450→                }
+   451→            }
+   452→        } else {
+   453→            match raw.parse::<i64>() {
+   454→                Ok(v) => self.mk(Tok::Int(v), start),
+   455→                Err(_) => {
+   456→                    let sp = self.span(start, self.pos);
+   457→                    self.err(
+   458→                        code::MALFORMED_NUMBER,
+   459→                        format!("`{raw}` does not fit in an int (64-bit)"),
+   460→                        sp,
+   461→                        "out of range".into(),
+   462→                        Some("make it a float: add `.0`".into()),
+   463→                    );
+   464→                    self.mk(Tok::Int(0), start)
+   465→                }
+   466→            }
+   467→        }
+   468→    }
+   469→
+   470→    fn lex_ident(&mut self) -> Token {
+   471→        let start = self.pos;
+   472→        while matches!(self.peek(), Some(b) if b == b'_' || b.is_ascii_alphanumeric()) {
+   473→            self.pos += 1;
+   474→        }
+   475→        let raw = String::from_utf8_lossy(&self.src[start..self.pos]).into_owned();
+   476→        use Tok::*;
+   477→        let tok = match raw.as_str() {
+   478→            "and" => And, "break" => Break, "do" => Do, "else" => Else,
+   479→            "elseif" => Elseif, "end" => End, "for" => For, "function" => Function,
+   480→            "if" => If, "in" => In, "local" => Local, "not" => Not, "or" => Or,
+   481→            "repeat" => Repeat, "return" => Return, "then" => Then,
+   482→            "until" => Until, "while" => While,
+   483→            "true" => True, "false" => False, "nil" => Nil,
+   484→            _ => Ident(raw),
+   485→        };
+   486→        self.mk(tok, start)
+   487→    }
+   488→
+   489→    fn lex_string(&mut self, quote: u8) -> Token {
+   490→        let start = self.pos;
+   491→        self.pos += 1;
+   492→        let mut val = String::new();
+   493→        loop {
+   494→            let Some(b) = self.peek() else {
+   495→                let sp = self.span(start, self.pos);
+   496→                self.err(
+   497→                    code::UNTERMINATED_STRING,
+   498→                    "this string is never closed".into(),
+   499→                    sp,
+   500→                    "the string opens here and never ends".into(),
+   501→                    Some("add the closing quote".into()),
+   502→                );
+   503→                return Token { tok: Tok::Str(val), span: self.span(start, self.pos) };
+   504→            };
+   505→            if b == b'\n' {
+   506→                let sp = self.span(start, self.pos);
+   507→                self.err(
+   508→                    code::UNTERMINATED_STRING,
+   509→                    "this string is never closed".into(),
+   510→                    sp,
+   511→                    "the string opens here and reaches the end of the line".into(),
+   512→                    Some("strings cannot span lines; close the quote or use a `[[ ]]` long string".into()),
+   513→                );
+   514→                return Token { tok: Tok::Str(val), span: self.span(start, self.pos) };
+   515→            }
+   516→            if b == quote {
+   517→                self.pos += 1;
+   518→                return Token { tok: Tok::Str(val), span: self.span(start, self.pos) };
+   519→            }
+   520→            if b == b'\\' {
+   521→                self.pos += 1;
+   522→                let Some(e) = self.peek() else { continue };
+   523→                self.pos += 1;
+   524→                match e {
+   525→                    b'n' => val.push('\n'),
+   526→                    b't' => val.push('\t'),
+   527→                    b'r' => val.push('\r'),
+   528→                    b'0' => val.push('\0'),
+   529→                    b'\\' => val.push('\\'),
+   530→                    b'"' => val.push('"'),
+   531→                    b'\'' => val.push('\''),
+   532→                    b'u' => {
+   533→                        if self.peek() == Some(b'{') {
+   534→                            self.pos += 1;
+   535→                            let ds = self.pos;
+   536→                            while matches!(self.peek(), Some(c) if c.is_ascii_hexdigit()) {
+   537→                                self.pos += 1;
+   538→                            }
+   539→                            let hex = String::from_utf8_lossy(&self.src[ds..self.pos]).into_owned();
+   540→                            if self.peek() == Some(b'}') {
+   541→                                self.pos += 1;
+   542→                            }
+   543→                            match u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+   544→                                Some(c) => val.push(c),
+   545→                                None => {
+   546→                                    let sp = self.span(ds.saturating_sub(2), self.pos);
+   547→                                    self.err(
+   548→                                        code::INVALID_ESCAPE,
+   549→                                        format!("`\\u{{{hex}}}` is not a valid code point"),
+   550→                                        sp,
+   551→                                        "not a valid Unicode code point".into(),
+   552→                                        None,
+   553→                                    );
+   554→                                }
+   555→                            }
+   556→                        } else {
+   557→                            let sp = self.span(self.pos - 2, self.pos);
+   558→                            self.err(
+   559→                                code::INVALID_ESCAPE,
+   560→                                "unknown escape `\\u` (expected `{`)".into(),
+   561→                                sp,
+   562→                                "write `\\u{XXXX}`".into(),
+   563→                                None,
+   564→                            );
+   565→                        }
+   566→                    }
+   567→                    other => {
+   568→                        let ch = other as char;
+   569→                        let sp = self.span(self.pos - 2, self.pos);
+   570→                        self.err(
+   571→                            code::INVALID_ESCAPE,
+   572→                            format!("unknown escape `\\{ch}` in this string"),
+   573→                            sp,
+   574→                            "not a valid escape sequence".into(),
+   575→                            Some("valid escapes are \\n \\t \\r \\\\ \\\" \\' \\0 \\u{...}".into()),
+   576→                        );
+   577→                    }
+   578→                }
+   579→                continue;
+   580→            }
+   581→            let ch_len = utf8_len(b);
+   582→            let end = (self.pos + ch_len).min(self.src.len());
+   583→            val.push_str(&String::from_utf8_lossy(&self.src[self.pos..end]));
+   584→            self.pos = end;
+   585→        }
+   586→    }
+   587→}
+   588→
+   589→fn utf8_len(first: u8) -> usize {
+   590→    match first {
+   591→        0x00..=0x7F => 1,
+   592→        0xC0..=0xDF => 2,
+   593→        0xE0..=0xEF => 3,
+   594→        0xF0..=0xF7 => 4,
+   595→        _ => 1,
+   596→    }
+   597→}
+   598→
+   599→#[cfg(test)]
+   600→mod tests {
+   601→    use super::*;
+   602→
+   603→    fn lex(src: &str) -> (Vec<Tok>, Vec<Diagnostic>) {
+   604→        let (toks, diags) = tokenize(FileId(0), src);
+   605→        (toks.into_iter().map(|t| t.tok).collect(), diags)
+   606→    }
+   607→
+   608→    fn kinds(src: &str) -> Vec<Tok> {
+   609→        lex(src).0
+   610→    }
+   611→
+   612→    use Tok::*;
+   613→
+   614→    #[test]
+   615→    fn keywords_and_idents() {
+   616→        let ks = kinds("local x = 1\nif x then return end");
+   617→        assert_eq!(
+   618→            ks,
+   619→            vec![
+   620→                Local, Ident("x".into()), Assign, Int(1), Newline,
+   621→                If, Ident("x".into()), Then, Return, End, Eof
+   622→            ]
+   623→        );
+   624→    }
+   625→
+   626→    #[test]
+   627→    fn numbers() {
+   628→        assert_eq!(kinds("5 5.0 0x1F 1_000 2e3"), vec![Int(5), Float(5.0), Int(31), Int(1000), Float(2000.0), Eof]);
+   629→    }
+   630→
+   631→    #[test]
+   632→    fn strings_and_escapes() {
+   633→        let (ks, d) = lex(r#""a\nb" 'c' [[long]]"#);
+   634→        assert_eq!(ks, vec![Str("a\nb".into()), Str("c".into()), Str("long".into()), Eof]);
+   635→        assert!(d.is_empty());
+   636→    }
+   637→
+   638→    #[test]
+   639→    fn comments_skipped() {
+   640→        let (ks, d) = lex("-- line\nx --[[ block ]] = 1 --[==[ level ]==] ");
+   641→        // leading/trailing newlines are dropped; comments vanish
+   642→        assert_eq!(ks, vec![Ident("x".into()), Assign, Int(1), Eof]);
+   643→        assert!(d.is_empty());
+   644→    }
+   645→
+   646→    #[test]
+   647→    fn operators() {
+   648→        assert_eq!(
+   649→            kinds(".. ..= ~= == <= >= // # +="),
+   650→            vec![DotDot, ConcatEq, NotEq, EqEq, Le, Ge, DoubleSlash, Hash, PlusEq, Eof]
+   651→        );
+   652→    }
+   653→
+   654→    #[test]
+   655→    fn errors_recover() {
+   656→        // unterminated string + bad escape + bad char: 3 diagnostics, still tokenizes
+   657→        let (ks, d) = lex("\"oops\n\\q" );  // string never closed on line 1... then ident? actually \q outside string is a char
+   658→        assert!(!d.is_empty());
+   659→        assert!(matches!(ks.last(), Some(Eof)));
+   660→    }
+   661→
+   662→    #[test]
+   663→    fn malformed_float() {
+   664→        let (ks, d) = lex("12.");
+   665→        assert_eq!(ks, vec![Float(12.0), Eof]);
+   666→        assert_eq!(d.len(), 1);
+   667→        assert!(d[0].message.contains("dot"));
+   668→    }
+   669→
+   670→    #[test]
+   671→    fn int_overflow_recovers() {
+   672→        let (ks, d) = lex("99999999999999999999");
+   673→        assert_eq!(ks, vec![Int(0), Eof]);
+   674→        assert_eq!(d.len(), 1);
+   675→    }
+   676→
+   677→    #[test]
+   678→    fn unterminated_long_comment() {
+   679→        let (_, d) = lex("--[[ never closed");
+   680→        assert_eq!(d.len(), 1);
+   681→        assert_eq!(d[0].code, "IR0003");
+   682→    }
+   683→
+   684→    #[test]
+   685→    fn lone_tilde() {
+   686→        let (_, d) = lex("x ~ 1");
+   687→        assert_eq!(d.len(), 1);
+   688→        assert!(d[0].helps.first().unwrap().contains("~="));
+   689→    }
+   690→
+   691→    #[test]
+   692→    fn newline_collapse_and_eof() {
+   693→        let ks = kinds("a\n\n\nb\n");
+   694→        assert_eq!(ks, vec![Ident("a".into()), Newline, Ident("b".into()), Eof]);
+   695→    }
+   696→
+   697→    #[test]
+   698→    fn fuzz_never_panics() {
+   699→        // a few nasty inputs
+   700→        for src in ["", "\n\n", "[[", "--[[", "\"", "\\u{", "0x", "1e", "....", "~~~~", "\u{e9}\u{1F600}"] {
+   701→            let _ = tokenize(FileId(0), src);
+   702→        }
+   703→    }
+   704→}
+   705→
