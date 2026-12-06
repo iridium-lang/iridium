@@ -15,6 +15,13 @@
 -- numbers, and the name tables the stable AST dump (`ir parse`,
 -- crates/ir-parser's dump module) prints.
 --
+-- Stage 4 addition: the arena carries one more parallel array,
+-- `nfiles` (node id -> file id), so a single arena can hold spans
+-- from several files once module expansion grafts module arenas into
+-- the using chunk's arena. Parsed nodes get the parser record's own
+-- file id; grafted and synthesized rows get theirs overridden. The
+-- stable dump does not print it (single-file by construction).
+--
 -- Kind numbering is the ABI: contiguous from 1, grouped as structure/
 -- statements, expressions, types, table fields, helpers. The golden
 -- test (crates/ir-driver/tests/stage3.rs) pins every kind to the Rust

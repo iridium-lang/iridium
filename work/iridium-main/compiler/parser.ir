@@ -102,6 +102,7 @@ function new_parser(file: int, src: string)
     local dsechi: int[] = { }
     local dsectext: string[] = { }
     local dlines: string[] = { }
+    local nfiles: int[] = { }
     return {
         file = file,
         ntok = ntok,
@@ -123,6 +124,7 @@ function new_parser(file: int, src: string)
         lex_dhelps = res.dhelps,
         -- the AST arena
         nkinds = nkinds,
+        nfiles = nfiles,
         nlos = nlos,
         nhis = nhis,
         na = na,
@@ -155,10 +157,16 @@ end
 
 -- Append one node with the given kind and span; all slots default
 -- (children 0, payloads zero/empty). Returns the node id (1-based).
+-- Every node also records its file id (nfiles) — one arena per file
+-- in Stage 3, but Stage 4's module expansion grafts module arenas
+-- into the using chunk's arena and synthesizes nodes with the
+-- module's file id, so spans need the file back. The stable AST dump
+-- does not print it (single-file by construction).
 function new_node(p, kind: int, lo: int, hi: int): int
     table.insert(p.nkinds, kind)
     table.insert(p.nlos, lo)
     table.insert(p.nhis, hi)
+    table.insert(p.nfiles, p.file)
     table.insert(p.na, 0)
     table.insert(p.nb, 0)
     table.insert(p.nc, 0)
@@ -303,6 +311,21 @@ function kind_of(p, id: int): int
         return v
     end
     return 0
+end
+
+-- The file id a node's span lives in (p.file for parsed nodes;
+-- module expansion overrides it for grafted and synthesized rows).
+function file_of(p, id: int): int
+    local v = p.nfiles[id]
+    if v ~= nil then
+        return v
+    end
+    return 0
+end
+
+-- Override a node's file id (module expansion only).
+function set_file(p, id: int, f: int)
+    p.nfiles[id] = f
 end
 
 -- id i of an int[] local, 0 on a hole (typed-index funnel).
