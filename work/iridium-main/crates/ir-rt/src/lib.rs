@@ -664,7 +664,7 @@ pub fn rt_recursion_panic(name: &str, site: u32) -> ! {
     let depth = DEPTH.with(|c| c.get());
     panic_diag(Diagnostic::error(
         code::RECURSION_TOO_DEEP,
-        format!("`{name}` called itself more than {} times without returning", MAX_CALL_DEPTH),
+        format!("`{name}` called itself more than {} times without returning", max_call_depth()),
         sites::span_of(site),
     )
     .help("look for a missing base case in the recursion")
@@ -707,9 +707,28 @@ pub fn rt_ipairs_call(site: u32) -> ! {
     ))
 }
 
-/// Call-depth budget (same number as the interpreter: differential
-/// parity for recursion-too-deep).
+/// Call-depth budget default (same number as the interpreter:
+/// differential parity for recursion-too-deep).
 pub const MAX_CALL_DEPTH: usize = 512;
+
+/// The native tier's effective call-depth budget: `MAX_CALL_DEPTH`,
+/// or `IRR_MAX_DEPTH` when the environment carries a positive number
+/// (read once per process). The interpreters take the same budget
+/// from `--max-depth`; native binaries have no CLI, so the knob lives
+/// in the environment — deep-recursion programs (the self-hosted
+/// parser on nested input) need it. The value still trades against
+/// the real thread stack: every level is a native frame.
+pub fn max_call_depth() -> usize {
+    use std::sync::OnceLock;
+    static BUDGET: OnceLock<usize> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        std::env::var("IRR_MAX_DEPTH")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|v| *v >= 1)
+            .unwrap_or(MAX_CALL_DEPTH)
+    })
+}
 
 thread_local! {
     static DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1527,7 +1546,7 @@ pub extern "C" fn irrt_gset(i: usize, v: *const Val) {
 #[no_mangle]
 pub extern "C" fn irrt_check_depth(name: *const u8, name_len: usize, site: u32) {
     let d = DEPTH.with(|c| c.get());
-    if d >= MAX_CALL_DEPTH {
+    if d >= max_call_depth() {
         let slice = unsafe { std::slice::from_raw_parts(name, name_len) };
         let n = String::from_utf8_lossy(slice).into_owned();
         rt_recursion_panic(&n, site); // includes the depth note

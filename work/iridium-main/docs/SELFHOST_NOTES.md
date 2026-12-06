@@ -200,3 +200,10 @@ the interpreters) and recorded here.
   parameter, primary + secondary on one line) is the first producer
   and rendered the line twice. Fixed to group by line like Rust's
   renderer; regression test `secondary_labels_share_the_source_line`.
+- **The native tier's call-depth budget is configurable.** Native
+  binaries enforced the interpreters' 512 default as a compiled-in
+  constant with no knob (ir-rt's MAX_CALL_DEPTH); the self-hosted
+  parser needs ~700 levels on the repo's biggest source file. The
+  runtime now reads `IRR_MAX_DEPTH` (default 512 — unchanged
+  behavior); interpreters keep `--max-depth`. Regression test
+  `native_depth_budget_reads_irr_max_depth`.

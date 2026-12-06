@@ -65,7 +65,8 @@ OPTIONS:
                                   native code has no step counter)
     --max-depth N                  (run) interpreter call-depth budget
                                   (default 512, max 100000; interpreters
-                                  only)
+                                  only — native binaries read the same
+                                  budget from IRR_MAX_DEPTH)
 
 EXIT CODES:
     0    success (program ran, or no errors found)

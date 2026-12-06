@@ -837,3 +837,43 @@ fn diff_smoke() {
         "if x do\n    print(x)\nend\nlocal y = 1\n",
     );
 }
+
+// ---------------------------------------------------------------------------
+// Stage 3 (prep 3): the native tier's call-depth budget is configurable
+// ---------------------------------------------------------------------------
+
+/// Native binaries enforced the interpreters' default 512 call depth
+/// as a COMPILED-IN constant with no knob, while `ir run` grew
+/// `--max-depth` in Stage 0 — so a legitimate deep-recursion program
+/// (the self-hosted parser on nested input needs ~700 levels for the
+/// repo's biggest source file) ran on the interpreters with a budget
+/// but IR0605'd natively no matter what. The runtime now reads
+/// IRR_MAX_DEPTH (default 512, unchanged behavior). Deep recursion on
+/// the native tier still trades against the real thread stack.
+#[test]
+fn native_depth_budget_reads_irr_max_depth() {
+    let dir = Dir::new("native_depth");
+    // mutual recursion, 3000 levels deep
+    let mut prog = String::from("function down(n: int): int\n    if n <= 0 then\n        return 0\n    end\n    return up(n - 1) + 1\nend\nfunction up(n: int): int\n    if n <= 0 then\n        return 0\n    end\n    return down(n - 1) + 1\nend\n");
+    prog.push_str("print(\"r=\" .. tostring(down(3000)))\nos.exit(0)\n");
+    dir.write("prog.ir", &prog);
+
+    // the default budget trips IR0605 (exit 101) — parity with the
+    // interpreters' default
+    let out = run_native(dir.path(), "prog.ir");
+    assert_eq!(out.code, 101, "default depth must stay 512: {}", out.stderr);
+    assert!(out.stderr.contains("IR0605"), "{}", out.stderr);
+
+    // a raised budget lets it run
+    let build_name = "depth_native";
+    let mut b = Command::new(ir_binary());
+    b.args(["build", "prog.ir", &format!("--out={build_name}")])
+        .current_dir(dir.path());
+    let build = run(&mut b);
+    assert_eq!(build.code, 0, "rebuild failed: {}", build.stderr);
+    let mut c = Command::new(dir.path().join(build_name));
+    c.current_dir(dir.path()).env("IRR_MAX_DEPTH", "20000");
+    let out = run(&mut c);
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    assert_eq!(out.stdout, "r=3000\n", "deep recursion result differs");
+}
