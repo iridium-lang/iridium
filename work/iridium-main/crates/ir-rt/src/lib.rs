@@ -80,7 +80,53 @@ pub struct RcHeader {
 pub struct IrStr {
     pub hdr: RcHeader,
     pub len: usize,
+    /// Lazily-built code-point index (null until the first indexed
+    /// op). .ir programs are single-threaded, so the lazy build
+    /// needs no synchronization. Shared refcounted strings share the
+    /// index; it is freed with the string.
+    pub cpidx: *mut IrCpIndex,
     pub bytes: [u8; 0],
+}
+
+/// The code-point index of one string: `n` code points and the byte
+/// offset of each code-point start, `offs[0..=n]` (`offs[n] ==
+/// len`). Built once per string on the first indexed operation —
+/// `#s`, `s[i]`, `string.sub`, `string.byte`, `string.codepoints` —
+/// which makes every one of them O(1) lookups instead of a full
+/// UTF-8 re-decode (the old behavior re-collected the whole string
+/// per call: quadratic on per-token slicing, e.g. the self-hosted
+/// lexer on its own source).
+pub struct IrCpIndex {
+    pub n: u32,
+    pub offs: Box<[u32]>,
+}
+
+/// Build `p`'s code-point index if it does not exist yet. Returns
+/// the shared index.
+pub fn ensure_cpidx(p: *mut IrStr) -> *const IrCpIndex {
+    unsafe {
+        if (*p).cpidx.is_null() {
+            let text = str_ref(p);
+            let mut offs = Vec::with_capacity(text.chars().count() + 1);
+            for (i, _) in text.char_indices() {
+                offs.push(i as u32);
+            }
+            offs.push(text.len() as u32);
+            let n = (offs.len() - 1) as u32;
+            (*p).cpidx = Box::into_raw(Box::new(IrCpIndex { n, offs: offs.into_boxed_slice() }));
+        }
+        (*p).cpidx
+    }
+}
+
+/// Free a string's index (ref_dec, when the last ref drops).
+fn cpidx_free(p: *mut IrStr) {
+    unsafe {
+        if !(*p).cpidx.is_null() {
+            drop(Box::from_raw((*p).cpidx));
+            (*p).cpidx = std::ptr::null_mut();
+        }
+    }
 }
 
 /// Arrays and records are Rust `Box`es with an RcHeader prefix; the
@@ -236,6 +282,7 @@ pub fn str_new(bytes: &str) -> *mut IrStr {
             IrStr {
                 hdr: RcHeader { refs: 1, site: leak_note_site(), len0: bytes.len() as u32 },
                 len: bytes.len(),
+                cpidx: std::ptr::null_mut(),
                 bytes: [],
             },
         );
@@ -306,6 +353,10 @@ pub fn ref_dec(p: *mut c_void, kind: u8) {
         if (*h).refs == 0 {
             leak_on_free(p);
             match kind {
+                TAG_STR => {
+                    // free the code-point index with its string
+                    cpidx_free(p as *mut IrStr);
+                }
                 TAG_ARRAY => {
                     let body = &mut (*(p as *mut IrArray)).body;
                     for v in body.vec.iter() {
@@ -1164,7 +1215,11 @@ pub extern "C" fn irrt_len(v: *const Val, site: u32) -> i64 {
     unsafe {
         let v = *v;
         match v.tag {
-            TAG_STR => str_ref(v.str_ptr()).chars().count() as i64,
+            TAG_STR => {
+                // O(1) through the code-point index (built once per
+                // string) instead of a full UTF-8 walk per call
+                (*ensure_cpidx(v.str_ptr())).n as i64
+            }
             TAG_ARRAY => array_len(v.arr_ptr()) as i64,
             _ => rt_len_on(&v, site),
         }
@@ -1213,11 +1268,17 @@ pub extern "C" fn irrt_index(base: *const Val, index: *const Val, out: *mut Val,
                 }
             }
             (TAG_STR, TAG_INT) => {
-                let s = str_ref(base.str_ptr());
-                let chars: Vec<char> = s.chars().collect();
+                // O(1) through the code-point index: the old path
+                // collected the whole string into a Vec<char> per
+                // character read
+                let p = base.str_ptr();
+                let idx = &*ensure_cpidx(p);
                 let i = index.as_int();
-                if i >= 1 && (i as usize) <= chars.len() {
-                    Val::from_str_ptr(str_new(&chars[(i - 1) as usize].to_string()))
+                if i >= 1 && (i as u32) <= idx.n {
+                    let lo = idx.offs[(i - 1) as usize] as usize;
+                    let hi = idx.offs[i as usize] as usize;
+                    let s = str_ref(p);
+                    Val::from_str_ptr(str_new(&s[lo..hi]))
                 } else {
                     Val::nil()
                 }

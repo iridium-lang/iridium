@@ -94,15 +94,20 @@ pub fn format_slots(fmt: &str, args: &[String]) -> Result<String, String> {
 }
 
 /// Checked 1-based inclusive slice over code points (string.sub
-/// semantics: clamping like Lua's, never a panic).
-fn cps_sub(s: &[char], from: i64, to: Option<i64>) -> String {
-    let n = s.len() as i64;
+/// semantics: clamping like Lua's, never a panic). Walks the
+/// iterator — no Vec<char> of the whole string per call (the
+/// self-hosted lexer slices every token out of its source).
+fn cps_sub(s: &str, from: i64, to: Option<i64>) -> String {
+    let n = s.chars().count() as i64;
     let from = from.clamp(1, n + 1);
     let to = to.unwrap_or(n).clamp(from - 1, n);
     if from > to {
         return String::new();
     }
-    s[(from - 1) as usize..to as usize].iter().collect()
+    s.chars()
+        .skip((from - 1) as usize)
+        .take((to - from + 1) as usize)
+        .collect()
 }
 
 /// Total-order comparison for `table.sort`: ints/floats numerically,
@@ -188,8 +193,7 @@ pub fn call_std<H: StdHost>(h: &H, f: StdFn, argv: &[H::Val]) -> Result<H::Val, 
                 }
                 None => None,
             };
-            let cs: Vec<char> = s.chars().collect();
-            Ok(h.mk_str(cps_sub(&cs, from, to)))
+            Ok(h.mk_str(cps_sub(&s, from, to)))
         }
         StringUpper => {
             let s = want_str(0)?;
@@ -216,9 +220,10 @@ pub fn call_std<H: StdHost>(h: &H, f: StdFn, argv: &[H::Val]) -> Result<H::Val, 
             if pat.is_empty() {
                 return Ok(h.mk_int(1));
             }
-            // code-point index of the first match
-            let hay: Vec<char> = s.chars().collect();
+            // code-point index of the first match (only the needle
+            // is collected; the haystack walks in place)
             let needle: Vec<char> = pat.chars().collect();
+            let hay: Vec<char> = s.chars().collect();
             if needle.len() > hay.len() {
                 return Ok(h.mk_int(0));
             }
@@ -237,14 +242,13 @@ pub fn call_std<H: StdHost>(h: &H, f: StdFn, argv: &[H::Val]) -> Result<H::Val, 
         StringByte => {
             let s = want_str(0)?;
             let i = want_int(1)?;
-            let cs: Vec<char> = s.chars().collect();
-            let n = cs.len() as i64;
+            let n = s.chars().count() as i64;
             if i < 1 || i > n {
                 return Err(format!(
                     "index {i} is out of range (this string has {n} character(s))"
                 ));
             }
-            let cp = cs[(i - 1) as usize] as u32;
+            let cp = s.chars().nth((i - 1) as usize).unwrap_or('\0') as u32;
             if cp > 0x10FFFF || (0xD800..=0xDFFF).contains(&cp) {
                 return Err("not a valid code point".to_string());
             }

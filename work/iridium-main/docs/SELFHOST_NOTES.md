@@ -840,3 +840,103 @@ slices ported, self-hosted, with the ownership half borrowed. It is
 not honest bootstrap (the Rust binary stays load-bearing for
 IR0382-onward), and `irc` is a wrapper around two processes, not a
 pure-.ir CLI (that needs os.exec — a new feature — or 4e+4f ported).
+
+## STEP 2: profiling and cleanup (the pre-4e unit)
+
+Profiled the self-hosted analyzer on its own source (24.23 s native,
+best of 3, this container) by black-box scaling probes + phase
+elimination (the native binary's .ir functions are anonymous irrf_N
+symbols, so sampling was not an option; the tree interpreter's step
+counter bisected by --max-steps told .ir-level from runtime-level
+quadratics). Four accidental quadratics found, all fixed with
+byte-identical output on every harness (stage2/3/4 + milestone:
+231 tests, 29 suites, green):
+
+1. **Runtime string ops re-decoded the whole string per call**
+   (every tier). `string.sub`/`byte`, `#s` and `s[i]` collected a
+   fresh `Vec<char>` of the ENTIRE string (and the native/`StdHost`
+   path cloned it first) — O(string) per operation. The lexer slices
+   every token out of its source: O(file²) per file. Fix: a
+   lazily-built code-point index per native `IrStr` (`offs[0..=n]`
+   byte offsets, built once on first indexed op, freed with the
+   string; single-threaded by construction), O(1) `#s`/`s[i]` and
+   O(len) `sub`; stdexec's slice/byte walk the iterator (no
+   collect), and the interpreters' `s[i]` uses `chars().nth`. The
+   native `irrt_std` pre-dispatches the four indexed ops through the
+   index and falls back to the generic path for every argument
+   shape it does not recognize (so all error messages stay the
+   generic path's — the tiers cannot diverge). The lexer is now
+   LINEAR: ~390–470 KB/s flat (was 206→30 KB/s degrading with size;
+   32x on the one-giant-line probe, 23x on the 361 KB concat).
+2. **`begin_function` copied the whole top scope per function** —
+   Rust's `top_scope.clone()` ported literally: top_rows pushes per
+   function per round, ×4 (2 analyze rounds + 2 propagate passes) —
+   quadratic over a program's functions (600 empty functions took
+   7.1 s). Fix: the clone is now VIRTUAL (merge_top): frame 1 is
+   the tail region and `lookup`/`all_names` merge the sorted top
+   run in on read (tail-first — the tail row is exactly the clone's
+   overwrite; `all_names` two-pointer merges, one entry per name).
+   emptyfn-600: 7.13 → 1.03 s.
+3. **Per-declare/per-lookup linear scans over the sorted scope
+   rows** (`declare`'s position scan, `lookup`, `lookup_global`) —
+   O(scope) per statement over a growing top frame; bare `local`
+   chains scaled x4.3 per doubling (2,000 locals: 14.2 s). Fix:
+   binary search (`sc_find`/`sc_lower_bound` — the rows are sorted
+   by the BTreeMap-port invariant). 2,000 bare locals: 14.2 →
+   7.1 s (the remainder is declare's tail shift, see residual).
+4. **Hoisting scanned the unsorted collected rows per name**
+   (`top_collect`/`top_has`) and `hoist_finalize` insertion-sorted
+   them — O(k²) over the top-level names (hoisting alone was 2.1 s
+   of the self-check). Fix: a sorted int index (`sc_index`) built
+   during collection (binary search + int-row shift), and finalize
+   permutes the real rows by it in one O(k) pass. mainA-1000:
+   0.92 → 0.51 s.
+
+Also: `diag.ir`'s `render_all` accumulated output with `out ..=`
+(whole-output copy per diagnostic — quadratic on diag-dense runs);
+now collects parts and `table.concat`s once.
+
+### Before/after (this container, best of 3, native unless noted)
+
+| measurement | before | after |
+|---|---|---|
+| self-check (analyze.ir + full graph, native) | 24.23 s | **13.98 s (1.73x)** |
+| full check on analyze.rs (the 106 KB probe input) | 3.03 s | **1.67 s (1.81x)** |
+| full check, compiler/parser.ir | 7.69 s | 4.41 s |
+| full check, compiler/modules.ir | 10.30 s | 6.10 s |
+| full check, compiler/lexer.ir | 1.51 s | 0.92 s |
+| lexer alone, analyze.ir (118 KB) | 3.79 s | 0.39 s |
+| lexer alone, 361 KB concat | 21.6 s | 0.93 s |
+| clean-dense-100 (100 fns, tree interp steps) | 11.84 M | 8.89 M (−25%) |
+| clean-dense-100 (MIR interp steps) | 13.52 M | 11.24 M (−17%) |
+| mainA-500 (500 top-level locals, tree steps) | 8.22 M | 3.21 M (−61%) |
+| mainA-500 (MIR steps) | 9.29 M | 3.22 M (−65%) |
+| stage4 suite wall time | ~253 s | 241 s |
+
+The stage4 suite's self-check and corpus runs are the byte-identity
+proof for fixes 2–4 (all three tiers); the stage2/3 suites and the
+fuzz corpus cover the runtime string ops on every tier.
+
+### Residual (measured, documented, NOT fixed)
+
+- **declare's tail shift**: inserting a new name into a frame still
+  shifts the frame's rows (flat parallel arrays; one int-array index
+  would remove it, at the cost of indirection on EVERY scope read).
+  Only bites programs with thousands of same-scope declarations
+  (mainA-2000: 4.5 s; real programs, including the whole compiler
+  graph, sit at tens-to-hundreds per scope).
+- **closest()/all_names per IR0101** (err-dense inputs): O(scope)
+  per diagnostic, O(len²) edit distance — the same shape as Rust's
+  own implementation (a behavior-preserving cache would change
+  all_names' amortized contract; not a clear win).
+- The err-dense probe still scales super-linearly (200 fns:
+  21.65 → 14.95 s) — entirely the two residuals above.
+- `--release` builds of the check-driver are SLOWER than debug
+  (48.9 vs 24.2 s pre-fix on the self-check) — Cranelift's
+  release-mode optimization pass appears to hurt this workload;
+  the harness builds debug, so this is recorded, not acted on.
+
+Profiling scripts live outside the repo (the sandbox's scripts/
+dir); the probes are reproducible from the descriptions above
+(concat-scaling for the lexer, emptyfn/clean-dense/mainA/main-dense
+generators, phase-elimination driver variants).

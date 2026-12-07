@@ -1,3 +1,39 @@
+## [Unreleased] — Stage 4, STEP 2: profiling and cleanup (1.73x self-check)
+
+Four accidental quadratics found by profiling the self-hosted
+analyzer on its own source (24.23 s native) and fixed with
+byte-identical output everywhere (all harnesses green on all three
+tiers; 231 tests): (1) the runtime string ops re-decoded the WHOLE
+string per call — string.sub/byte, #s and s[i] collected a fresh
+Vec<char> (and the native path cloned the string first), making the
+lexer's per-token slice O(file); strings now carry a lazily-built
+code-point index (native IrStr) with O(1) #s/s[i] and O(len) sub,
+stdexec walks iterators instead of collecting, and irrt_std
+pre-dispatches the four indexed ops through the index (falling back
+to the generic path for any unrecognized argument shape, so error
+messages cannot diverge between tiers) — the lexer is now linear
+(~390-470 KB/s flat, was degrading to 30 KB/s). (2) begin_function
+copied the entire top scope per function per round (the literal
+top_scope.clone() port, x4 passes — 600 empty functions cost 7.1 s);
+the clone is now virtual: frame 1 is the tail region and
+lookup/all_names merge the sorted top run in on read, tail-first
+(the tail row is exactly the clone's overwrite row). (3) declare's
+position scan, lookup and lookup_global scanned the sorted scope
+rows linearly — now binary search (sc_find/sc_lower_bound; bare
+`local` chains scaled x4.3 per doubling, now ~x2.2). (4) hoisting
+scanned the unsorted collected rows per name and insertion-sorted
+them at finalize — now a sorted int index during collection and an
+O(k) permutation at finalize. Also diag.ir's render_all
+accumulates parts + table.concat instead of whole-output string
+concat per diagnostic. Self-check: 24.23 -> 13.98 s native (1.73x);
+analyze.rs probe input 3.03 -> 1.67 s; interpreter steps on the
+probe shapes drop 17-65% (clean-dense-100 tree 11.84M -> 8.89M;
+mainA-500 tree 8.22M -> 3.21M). Residual, documented not fixed:
+declare's tail shift (flat-array insert; bites only
+thousands-strong single scopes), closest()/all_names per IR0101
+(Rust-parity shape), and --release Cranelift builds being slower
+than debug on this workload.
+
 ## [Unreleased] — Stage 4, the front-end milestone: `irc check`
 
 The decision gate (docs/STAGE4_GATE.md) resolved: the front-end

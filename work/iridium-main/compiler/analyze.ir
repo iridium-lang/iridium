@@ -284,16 +284,27 @@ function new_analyzer(p)
         -- scopes: name-sorted rows + the frame-boundary stack. fr[i]
         -- is frame i's exclusive start; frame i ends at fr[i+1] and
         -- the innermost frame runs to sc_nrows. The top scope frame
-        -- (rows 1..top_rows) is shared: every function's stack starts
-        -- from a copy of it, never mutated.
+        -- (rows 1..top_rows) is shared and read-only during function
+        -- analysis: a function's frame 1 is the MERGE of the top
+        -- rows (virtual, never copied) and its own tail rows
+        -- (merge_top = 1) — see begin_function.
         sc_name = { },
         sc_k = { },
         sc_a = { },
         sc_b = { },
         sc_s = { },
         sc_nrows = 0,
+        -- the hoisting-phase index: row ids sorted by name (the rows
+        -- themselves are in declaration order until hoist_finalize).
+        -- top_collect/top_has binary-search it and shift int rows;
+        -- finalize permutes the real rows by it in one O(k) pass
+        -- (the old linear scans and insertion sort were the
+        -- profiler's fourth quadratic: hoisting alone was 2.1 s of
+        -- the self-check)
+        sc_index = { },
         fr = { },
         top_rows = 0,
+        merge_top = 0,
 
         -- functions (fn row = Rust fid + 1); locals in one shared
         -- store, each row carrying its OWNER fn and its Rust per-fn
@@ -597,30 +608,66 @@ function sc_pop(an)
     sc_truncate_to(an, keep)
 end
 
+-- Binary search over the sorted rows [flo..fhi]: the row whose
+-- name equals `name`, or 0. The frames' rows are name-sorted (the
+-- BTreeMap-port invariant), so every scope scan — declare's
+-- position search, lookup per frame, lookup_global — is
+-- logarithmic. The linear scans that used to live here were the
+-- profiler's third quadratic (per-statement O(scope) over a
+-- growing top frame: bare `local` chains scaled x4.3 per doubling).
+function sc_find(an, name: string, flo: int, fhi: int): int
+    local lo = flo
+    local hi = fhi
+    while lo <= hi do
+        local mid = (lo + hi) // 2
+        local nm = sd_at(an.sc_name, mid)
+        if nm == name then
+            return mid
+        end
+        if nm < name then
+            lo = mid + 1
+        else
+            hi = mid - 1
+        end
+    end
+    return 0
+end
+
+-- Binary search: the first row in [flo..fhi] whose name is >=
+-- `name` (fhi+1 when every row sorts earlier) — declare's insert
+-- position.
+function sc_lower_bound(an, name: string, flo: int, fhi: int): int
+    local lo = flo
+    local hi = fhi + 1
+    while lo < hi do
+        local mid = (lo + hi) // 2
+        if sd_at(an.sc_name, mid) < name then
+            lo = mid + 1
+        else
+            hi = mid
+        end
+    end
+    return lo
+end
+
 -- Declare into the current (innermost) frame, name-sorted, with
 -- same-frame overwrite (BTreeMap insert semantics). Rows of outer
 -- frames are never touched: the current frame is the tail region.
+-- The insert position comes from a binary search (the rows are
+-- sorted); the tail shift is the only linear part.
 function declare(an, name: string, res)
     local flo = 1
     local nfr = #an.fr
     if nfr > 0 then
         flo = P.id_at(an.fr, nfr) + 1
     end
-    local pos = an.sc_nrows + 1
-    local i = flo
-    while i <= an.sc_nrows do
-        if sd_at(an.sc_name, i) == name then
-            an.sc_k[i] = res.k
-            an.sc_a[i] = res.a
-            an.sc_b[i] = res.b
-            an.sc_s[i] = res.s
-            return
-        end
-        if sd_at(an.sc_name, i) > name then
-            pos = i
-            break
-        end
-        i += 1
+    local pos = sc_lower_bound(an, name, flo, an.sc_nrows)
+    if pos <= an.sc_nrows and sd_at(an.sc_name, pos) == name then
+        an.sc_k[pos] = res.k
+        an.sc_a[pos] = res.a
+        an.sc_b[pos] = res.b
+        an.sc_s[pos] = res.s
+        return
     end
     -- append, then shift the tail right down to pos
     table.insert(an.sc_name, name)
@@ -645,8 +692,8 @@ function declare(an, name: string, res)
     an.sc_s[pos] = res.s
 end
 
--- Lookup walking frames innermost-first, sorted rows with early exit.
--- Returns the res record or nil.
+-- Lookup walking frames innermost-first, sorted rows with binary
+-- search. Returns the res record or nil.
 function lookup(an, name: string)
     local f = #an.fr
     while f >= 1 do
@@ -655,20 +702,29 @@ function lookup(an, name: string)
         if f < #an.fr then
             fhi = P.id_at(an.fr, f + 1)
         end
-        local i = flo
-        while i <= fhi do
-            if sd_at(an.sc_name, i) == name then
+        local r = sc_find(an, name, flo, fhi)
+        if r ~= 0 then
+            return {
+                k = P.id_at(an.sc_k, r),
+                a = P.id_at(an.sc_a, r),
+                b = P.id_at(an.sc_b, r),
+                s = sd_at(an.sc_s, r),
+            }
+        end
+        -- the merged frame 1 (see begin_function): the tail run
+        -- missed, so the virtual top run gets its turn — the tail
+        -- row would have been the clone's overwrite, so tail-first
+        -- order preserves the clone's shadowing exactly
+        if f == 1 and an.merge_top == 1 then
+            local r2 = sc_find(an, name, 1, an.top_rows)
+            if r2 ~= 0 then
                 return {
-                    k = P.id_at(an.sc_k, i),
-                    a = P.id_at(an.sc_a, i),
-                    b = P.id_at(an.sc_b, i),
-                    s = sd_at(an.sc_s, i),
+                    k = P.id_at(an.sc_k, r2),
+                    a = P.id_at(an.sc_a, r2),
+                    b = P.id_at(an.sc_b, r2),
+                    s = sd_at(an.sc_s, r2),
                 }
             end
-            if sd_at(an.sc_name, i) > name then
-                break
-            end
-            i += 1
         end
         f -= 1
     end
@@ -685,20 +741,14 @@ function lookup_global(an, name: string)
     if #an.fr >= 2 then
         fhi = P.id_at(an.fr, 2)
     end
-    local i = 1
-    while i <= fhi do
-        if sd_at(an.sc_name, i) == name then
-            return {
-                k = P.id_at(an.sc_k, i),
-                a = P.id_at(an.sc_a, i),
-                b = P.id_at(an.sc_b, i),
-                s = sd_at(an.sc_s, i),
-            }
-        end
-        if sd_at(an.sc_name, i) > name then
-            break
-        end
-        i += 1
+    local r = sc_find(an, name, 1, fhi)
+    if r ~= 0 then
+        return {
+            k = P.id_at(an.sc_k, r),
+            a = P.id_at(an.sc_a, r),
+            b = P.id_at(an.sc_b, r),
+            s = sd_at(an.sc_s, r),
+        }
     end
     return nil
 end
@@ -707,28 +757,22 @@ end
 -- `scopes = vec![top_scope.clone()]` and declares the params INTO that
 -- clone — one merged, sorted map — so all_names (the IR0101
 -- suggestion order) lists top-scope names and params INTERLEAVED in
--- sort order, not top-then-params. The shared top rows are copied to
--- a fresh frame above them (rows top+1..), params merge into the
--- copy, and the body's blocks stack above. The copy costs top_rows
--- pushes per function; rows 1..top_rows stay pristine for the next
--- one.
+-- sort order, not top-then-params. The copy that used to live here
+-- cost top_rows pushes per function per round — quadratic over a
+-- program's functions (the profiler's second finding) — so the
+-- merged view is now VIRTUAL: frame 1 is the tail region
+-- (top_rows+1..) and the top rows merge in on read (merge_top = 1):
+-- lookup scans the tail then the top (shadowing is identical — the
+-- tail row is the clone's overwrite), all_names two-pointer merges
+-- the sorted runs (a name in both emits once, exactly the clone's
+-- one-row-per-name). Rows 1..top_rows are never written here.
 function begin_function(an)
     sc_truncate_to(an, an.top_rows)
     while #an.fr > 0 do
         table.remove(an.fr, #an.fr)
     end
     table.insert(an.fr, an.top_rows)
-    local i = 1
-    local t = an.top_rows
-    while i <= t do
-        table.insert(an.sc_name, sd_at(an.sc_name, i))
-        table.insert(an.sc_k, P.id_at(an.sc_k, i))
-        table.insert(an.sc_a, P.id_at(an.sc_a, i))
-        table.insert(an.sc_b, P.id_at(an.sc_b, i))
-        table.insert(an.sc_s, sd_at(an.sc_s, i))
-        an.sc_nrows += 1
-        i += 1
-    end
+    an.merge_top = 1
 end
 
 -- Reset for the main chunk: the top scope frame is the base.
@@ -738,6 +782,7 @@ function begin_main(an)
         table.remove(an.fr, #an.fr)
     end
     table.insert(an.fr, 0)
+    an.merge_top = 0
 end
 
 -- Reset for a `local function` body: an EMPTY base frame (Rust's
@@ -748,6 +793,7 @@ function begin_local_fn(an, entry_nrows: int)
         table.remove(an.fr, #an.fr)
     end
     table.insert(an.fr, entry_nrows)
+    an.merge_top = 0
 end
 
 -- ---------------------------------------------------------------------------
@@ -902,17 +948,31 @@ end
 -- Collect-phase declare into the top scope: UNSORTED rows with
 -- BTreeMap overwrite semantics (a later hoist of the same name
 -- replaces the resolution). Sorted once, after hoisting.
-function top_collect(an, name: string, res)
-    local i = 1
-    while i <= an.sc_nrows do
-        if sd_at(an.sc_name, i) == name then
-            an.sc_k[i] = res.k
-            an.sc_a[i] = res.a
-            an.sc_b[i] = res.b
-            an.sc_s[i] = res.s
-            return
+-- First position in sc_index (1..#sc_index+1) whose row's name is
+-- >= `name` (binary search over the sorted index).
+function scidx_lower_bound(an, name: string): int
+    local lo = 1
+    local hi = #an.sc_index + 1
+    while lo < hi do
+        local mid = (lo + hi) // 2
+        if sd_at(an.sc_name, P.id_at(an.sc_index, mid)) < name then
+            lo = mid + 1
+        else
+            hi = mid
         end
-        i += 1
+    end
+    return lo
+end
+
+function top_collect(an, name: string, res)
+    local pos = scidx_lower_bound(an, name)
+    if pos <= #an.sc_index and sd_at(an.sc_name, P.id_at(an.sc_index, pos)) == name then
+        local row = P.id_at(an.sc_index, pos)
+        an.sc_k[row] = res.k
+        an.sc_a[row] = res.a
+        an.sc_b[row] = res.b
+        an.sc_s[row] = res.s
+        return
     end
     table.insert(an.sc_name, name)
     table.insert(an.sc_k, res.k)
@@ -920,16 +980,22 @@ function top_collect(an, name: string, res)
     table.insert(an.sc_b, res.b)
     table.insert(an.sc_s, res.s)
     an.sc_nrows += 1
+    local row = an.sc_nrows
+    -- insert the row id at pos: append then shift the int tail right
+    table.insert(an.sc_index, row)
+    local j = #an.sc_index
+    while j > pos do
+        an.sc_index[j] = P.id_at(an.sc_index, j - 1)
+        j -= 1
+    end
+    an.sc_index[pos] = row
 end
 
 -- Collect-phase lookup in the top rows (what has been hoisted so far).
 function top_has(an, name: string): bool
-    local i = 1
-    while i <= an.sc_nrows do
-        if sd_at(an.sc_name, i) == name then
-            return true
-        end
-        i += 1
+    local pos = scidx_lower_bound(an, name)
+    if pos <= #an.sc_index and sd_at(an.sc_name, P.id_at(an.sc_index, pos)) == name then
+        return true
     end
     return false
 end
@@ -1135,33 +1201,35 @@ function hoist_toplevel(an, p, block: int)
     end
 end
 
--- Sort the hoisted top rows by name (insertion sort; the row set is
--- the hoisted name count), then pin the shared top frame boundary.
+-- Order the hoisted top rows by name (one O(k) permutation through
+-- the hoisting-phase index — the old insertion sort was quadratic on
+-- the same data), then pin the shared top frame boundary.
 function hoist_finalize(an)
     local n = an.sc_nrows
-    local i = 2
-    while i <= n do
-        local nm = sd_at(an.sc_name, i)
-        local k = P.id_at(an.sc_k, i)
-        local a = P.id_at(an.sc_a, i)
-        local b = P.id_at(an.sc_b, i)
-        local s = sd_at(an.sc_s, i)
-        local j = i - 1
-        while j >= 1 and sd_at(an.sc_name, j) > nm do
-            an.sc_name[j + 1] = sd_at(an.sc_name, j)
-            an.sc_k[j + 1] = P.id_at(an.sc_k, j)
-            an.sc_a[j + 1] = P.id_at(an.sc_a, j)
-            an.sc_b[j + 1] = P.id_at(an.sc_b, j)
-            an.sc_s[j + 1] = sd_at(an.sc_s, j)
-            j -= 1
+    local ni = #an.sc_index
+    if ni == n and n > 0 then
+        local nn: string[] = { }
+        local nk: int[] = { }
+        local na: int[] = { }
+        local nb: int[] = { }
+        local ns_: string[] = { }
+        local i = 1
+        while i <= n do
+            local row = P.id_at(an.sc_index, i)
+            table.insert(nn, sd_at(an.sc_name, row))
+            table.insert(nk, P.id_at(an.sc_k, row))
+            table.insert(na, P.id_at(an.sc_a, row))
+            table.insert(nb, P.id_at(an.sc_b, row))
+            table.insert(ns_, sd_at(an.sc_s, row))
+            i += 1
         end
-        an.sc_name[j + 1] = nm
-        an.sc_k[j + 1] = k
-        an.sc_a[j + 1] = a
-        an.sc_b[j + 1] = b
-        an.sc_s[j + 1] = s
-        i += 1
+        an.sc_name = nn
+        an.sc_k = nk
+        an.sc_a = na
+        an.sc_b = nb
+        an.sc_s = ns_
     end
+    an.sc_index = { }
     an.top_rows = n
     while #an.fr > 0 do
         table.remove(an.fr, #an.fr)
@@ -1404,13 +1472,50 @@ function all_names(an): string[]
         if f < nfr then
             fhi = P.id_at(an.fr, f + 1)
         end
-        local i = flo
-        while i <= fhi do
-            local nm = sd_at(an.sc_name, i)
-            if nm ~= "" and not all_digits(nm) then
-                table.insert(out, nm)
+        if f == 1 and an.merge_top == 1 then
+            -- the merged frame 1 (see begin_function): a two-pointer
+            -- merge of the virtual top run (rows 1..top_rows) and the
+            -- tail run — one entry per name, sorted, exactly what the
+            -- copied clone used to hold. A name in both runs comes
+            -- from the tail (the clone's overwrite row)
+            local i = 1
+            local t = an.top_rows
+            local j = flo
+            while i <= t or j <= fhi do
+                local pick_top = false
+                if i <= t and j <= fhi then
+                    local tn = sd_at(an.sc_name, i)
+                    local jn = sd_at(an.sc_name, j)
+                    if tn < jn then
+                        pick_top = true
+                    end
+                elseif i <= t then
+                    pick_top = true
+                end
+                local nm
+                if pick_top then
+                    nm = sd_at(an.sc_name, i)
+                    i += 1
+                else
+                    nm = sd_at(an.sc_name, j)
+                    j += 1
+                    if i <= t and sd_at(an.sc_name, i) == nm then
+                        i += 1
+                    end
+                end
+                if nm ~= "" and not all_digits(nm) then
+                    table.insert(out, nm)
+                end
             end
-            i += 1
+        else
+            local i = flo
+            while i <= fhi do
+                local nm = sd_at(an.sc_name, i)
+                if nm ~= "" and not all_digits(nm) then
+                    table.insert(out, nm)
+                end
+                i += 1
+            end
         end
         f += 1
     end
@@ -2377,6 +2482,7 @@ function check_local(an, p, stmt: int)
                 -- re-run the body analysis so the (truncated) local
                 -- table is repopulated for this round
                 local saved_fn = an.cur_fn
+                local saved_merge = an.merge_top
                 local saved_fr: int[] = { }
                 local fi = 1
                 local fn_n = #an.fr
@@ -2407,6 +2513,7 @@ function check_local(an, p, stmt: int)
                     table.insert(an.fr, P.id_at(saved_fr, ri))
                     ri += 1
                 end
+                an.merge_top = saved_merge
                 an.cur_fn = saved_fn
                 return
             end
@@ -3525,6 +3632,7 @@ end
 -- re-declare path in check_local does not, exactly like Rust).
 function analyze_local_fn_with_self(an, p, fid: int, res)
     local saved_fn = an.cur_fn
+    local saved_merge = an.merge_top
     local saved_fr: int[] = { }
     local fi = 1
     local fn_n = #an.fr
@@ -3556,6 +3664,7 @@ function analyze_local_fn_with_self(an, p, fid: int, res)
         table.insert(an.fr, P.id_at(saved_fr, ri))
         ri += 1
     end
+    an.merge_top = saved_merge
     local ret = collect_ret_ty(an, p, P.id_at(an.fn_body, fid))
     if ret ~= 0 then
         an.fn_ret[fid] = ret
@@ -3563,9 +3672,9 @@ function analyze_local_fn_with_self(an, p, fid: int, res)
     an.cur_fn = saved_fn
 end
 
--- One hoisted function: a copy of the pristine top scope, params
--- declared into it, body checked once, the return type collected.
--- (moveck_fn / infer_fn_modes are 4f's.)
+-- One hoisted function: the merged top scope (virtual, see
+-- begin_function), params declared into its tail, body checked once,
+-- the return type collected. (moveck_fn / infer_fn_modes are 4f's.)
 function analyze_fn_body(an, p, fid: int)
     an.cur_fn = fid
     begin_function(an)

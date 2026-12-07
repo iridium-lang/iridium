@@ -454,7 +454,10 @@ end
 -- Render a whole list plus the rustc-style summary line (Rust's
 -- render_all with ColorMode::Never).
 function render_all(diags, sm): string
-    local out = ""
+    -- parts accumulate in an array and join once: `out ..= render(...)`
+    -- copies the whole output so far per diagnostic (quadratic in
+    -- diag-dense runs; the concat form is one linear pass)
+    local parts: string[] = { }
     local errors = 0
     local warnings = 0
     local i = 1
@@ -462,7 +465,7 @@ function render_all(diags, sm): string
     while i <= n do
         local d = diags[i]
         if d ~= nil then
-            out ..= render(d, sm)
+            table.insert(parts, render(d, sm))
             if d.level == WARNING then
                 warnings += 1
             else
@@ -476,15 +479,15 @@ function render_all(diags, sm): string
         if errors == 1 then
             plural = ""
         end
-        out ..= "error: could not compile due to " .. tostring(errors) .. " previous error" .. plural .. "\n"
+        table.insert(parts, "error: could not compile due to " .. tostring(errors) .. " previous error" .. plural .. "\n")
     else
         if warnings > 0 then
             local plural = "s"
             if warnings == 1 then
                 plural = ""
             end
-            out ..= "warning: `" .. tostring(warnings) .. "` warning" .. plural .. " emitted\n"
+            table.insert(parts, "warning: `" .. tostring(warnings) .. "` warning" .. plural .. " emitted\n")
         end
     end
-    return out
+    return table.concat(parts)
 end

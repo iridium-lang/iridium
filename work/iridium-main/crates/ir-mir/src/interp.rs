@@ -492,10 +492,11 @@ impl<'a> MirVm<'a> {
                         }
                     }
                     (Value::Str(s), Value::Int(i)) => {
-                        let chars: Vec<char> = s.chars().collect();
-                        if i >= 1 && (i as usize) <= chars.len() {
+                        // 1-based code point, no whole-string collect
+                        let cp = s.chars().nth((i - 1).max(0) as usize);
+                        if i >= 1 && cp.is_some() {
                             Ok(Value::Str(Rc::new(
-                                chars[(i - 1) as usize].to_string(),
+                                cp.unwrap().to_string(),
                             )))
                         } else {
                             Ok(Value::Nil)
@@ -632,9 +633,10 @@ impl<'a> MirVm<'a> {
                 }
             }
             (Value::Str(s), Value::Int(i)) => {
-                let chars: Vec<char> = s.chars().collect();
-                if i >= 1 && (i as usize) <= chars.len() {
-                    Ok(Value::Str(Rc::new(chars[(i - 1) as usize].to_string())))
+                // 1-based code point, no whole-string collect
+                let cp = s.chars().nth((i - 1).max(0) as usize);
+                if i >= 1 && cp.is_some() {
+                    Ok(Value::Str(Rc::new(cp.unwrap().to_string())))
                 } else {
                     Ok(Value::Nil)
                 }
