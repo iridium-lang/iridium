@@ -1,6 +1,7 @@
 -- check-driver.ir — Stage 4 differential driver for compiler/analyze.ir
 -- (slice 4a: name resolution and scopes; slice 4b: types and
--- inference).
+-- inference) + compiler/mir.ir + compiler/miran.ir (slice 4e-2:
+-- the MIR analyses).
 --
 --   usage: check-driver FILE
 --
@@ -14,7 +15,12 @@
 -- dump never contains a line starting `types `), renders lexical,
 -- parse, module and analysis diagnostics to stderr (in the CLI's
 -- order), and exits 1 when any of them is an error, 0 otherwise.
--- os.exit avoids the exit-time leak report on the native tier.
+-- Since 4e-2, a clean front end also lowers and runs the ported MIR
+-- analyses (definite initialization IR0390 + partial moves
+-- IR0384-MIR; IR0502/IR0503 are 4e-3 and stay Rust-side) and appends
+-- their diagnostics — the CLI's exact pipeline minus the unported
+-- codes. os.exit avoids the exit-time leak report on the native
+-- tier.
 --
 -- Divergence from the Rust CLI (never reached through the harness,
 -- which only feeds readable files): an unreadable file prints
@@ -24,6 +30,8 @@
 local P = require("./compiler/parser")
 local AN = require("./compiler/analyze")
 local M = require("./compiler/modules")
+local MIR = require("./compiler/mir")
+local MIRAN = require("./compiler/miran")
 local span = require("./compiler/span")
 local diag = require("./compiler/diag")
 
@@ -84,7 +92,7 @@ end
 -- module ones already collected, in the CLI's order. Every
 -- diagnostic on this surface is error-level (no warning-level
 -- diagnostic exists — IRW01xx are never emitted), so "any diagnostic"
--- is "any error": exit 1, exactly like ir check.
+-- is "any error".
 local adiags = AN.make_diags(an)
 local j = 1
 local an_n = #adiags
@@ -94,6 +102,23 @@ while j <= an_n do
         table.insert(diags, d)
     end
     j += 1
+end
+
+-- the MIR analyses run ONLY on a clean front end (the CLI's gate —
+-- lowering assumes a valid HIR): definite initialization (IR0390)
+-- and partial moves (IR0384-MIR) over the self-hosted MIR, their
+-- diagnostics appended after every HIR one (4e-2). IR0502/IR0503
+-- (4e-3) and the moveck pass (4f) are not ported and contribute
+-- nothing here.
+if #diags == 0 then
+    local lc = MIR.lower_program(an, p)
+    local mds = MIRAN.analyze(lc)
+    local k = 1
+    local mn = #mds
+    while k <= mn do
+        table.insert(diags, mds[k])
+        k += 1
+    end
 end
 if #diags > 0 then
     io.stderr(diag.render_all(diags, sm))

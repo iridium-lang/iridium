@@ -2385,7 +2385,10 @@ end
 -- lower_program: every HIR function, then main. The context record
 -- (m, an, p) is created here and threaded as the first parameter of
 -- every builder function (an/p are the caller's last use — the moveck
--- consumes them into c).
+-- consumes them into c). The CONTEXT is returned, not just its MIR:
+-- the 4e-2 analyses (compiler/miran.ir) read m and the analyzer's ty
+-- arena (an.t) off it, and Stage 5's interpreter will need an/p too —
+-- lowering must stay every driver's last use of the raw an/p records.
 function lower_program(an, p)
     local c = {
         m = new_mir(),
@@ -2400,7 +2403,7 @@ function lower_program(an, p)
     end
     local main_mf = lower_chunk(c)
     c.m.main_fn = main_mf
-    return c.m
+    return c
 end
 
 -- ---------------------------------------------------------------------------

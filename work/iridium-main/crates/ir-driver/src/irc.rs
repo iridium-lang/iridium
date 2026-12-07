@@ -3,9 +3,9 @@
 //!
 //! `irc check FILE` runs the self-hosted front end (lexer, parser,
 //! module expansion and the 4a–4d analysis — the natively built
-//! `tests/selfhost/check-driver.ir`) and hands the MIR-level half of
-//! `ir check` over to the Rust compiler, so the merged output is
-//! byte-identical to `ir check FILE`:
+//! `tests/selfhost/check-driver.ir`) and hands the rest of `ir check`
+//! over to the Rust compiler, so the merged output is byte-identical
+//! to `ir check FILE`:
 //!
 //! ```text
 //! irc check FILE [--emit=resolve-stable|types-stable]
@@ -15,13 +15,29 @@
 //! tool): the .ir front end and the Rust front end have been proven
 //! byte-identical on the whole corpus (tests/stage4.rs, slices
 //! 4a–4d), and `ir check`'s stderr is exactly its front-end blocks
-//! interleaved with the 4e/4f blocks (HIR moveck inside the final
+//! interleaved with the unported blocks (HIR moveck inside the final
 //! analysis rounds, the MIR analyses appended after a clean HIR) plus
-//! a summary line. So `irc` takes the front-end blocks from the .ir
-//! side and the 4e/4f blocks (IR0382/IR0384/IR0390/IR0502/IR0503/
-//! IR0510 — the same set the harness filters) from the Rust side, in
-//! the Rust side's order, and recomputes the summary. If the two
-//! front ends ever disagree, `irc` refuses to guess: it prints an
+//! a summary line. So `irc` walks the Rust side's blocks in order:
+//! the unported codes come from Rust, every other block must match
+//! the .ir front end's next block byte-for-byte. Since slice 4e-2 the
+//! front end itself lowers and runs definite-initialization (IR0390)
+//! and partial moves (IR0384-MIR) when its front end is clean, so
+//! those blocks are matched against the front end too — the handover
+//! set is down to IR0382, the HIR half of IR0384 (split by message:
+//! "was already moved" is 4f's moveck, "is missing" is 4e's),
+//! IR0502/IR0503 (4e-3) and the registered-but-never-emitted IR0510.
+//!
+//! One legitimate asymmetry, the phantom rule: when the Rust front
+//! end found an error it never lowers, so its output holds no MIR
+//! blocks at all — but the .ir front end (which does not implement
+//! the 4f moveck) may see a clean front end, lower anyway, and emit
+//! IR0390/IR0384-MIR diagnostics the real pipeline never reaches
+//! (e.g. a double `drop(x)`: Rust reports IR0384-HIR and stops; the
+//! front end lowers and the second drop reads an uninitialized
+//! slot). Those trailing blocks are dropped from the merge — they are
+//! unobservable in `ir check`'s output by construction, and Rust's
+//! blocks stay authoritative. If the two front ends ever disagree on
+//! anything else, `irc` refuses to guess: it prints an
 //! internal-divergence diagnostic and exits 2.
 //!
 //! `--emit=resolve-stable` / `--emit=types-stable` pass through from
@@ -40,20 +56,42 @@
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
-/// The codes handed over to the Rust side: the moveck pass (4f), the
-/// four MIR analyses (4e), and IR0510 (registered, never emitted,
-/// 4f). Literally the set tests/stage4.rs filters out of the oracle.
-const HANDOVER_CODES: [&str; 6] = [
-    "IR0382", "IR0384", "IR0390", "IR0502", "IR0503", "IR0510",
-];
+/// The codes still handed over to the Rust side: the HIR moveck pass
+/// (4f — IR0382, and the drop half of IR0384, split by message), the
+/// two 4e-3 MIR analyses, and IR0510 (registered, never emitted,
+/// 4f). Literally the set tests/stage4.rs filters out of the oracle;
+/// IR0390 and the MIR half of IR0384 are 4e-2's and are matched
+/// against the front end instead.
+const HANDOVER_CODES: [&str; 4] = ["IR0382", "IR0502", "IR0503", "IR0510"];
+
+/// The MIR analyses' diagnostic shapes: IR0390, the MIR half of
+/// IR0384 ("`x` is missing … because a field was moved out of it";
+/// the HIR half says "was already moved"), and the 4e-3 codes. A
+/// Rust stderr holding none of these as errors means its front end
+/// was clean and it lowered; any OTHER error block means it stopped
+/// before the MIR half.
+fn is_mir_analysis_block(b: &Block) -> bool {
+    if b.code == "IR0390" || b.code == "IR0502" || b.code == "IR0503" {
+        return true;
+    }
+    b.code == "IR0384" && first_line(&b.text).contains(" is missing ")
+}
+
+/// The first line of a rendered block (its `error[CODE]: message`
+/// header).
+fn first_line(text: &str) -> &str {
+    text.split('\n').next().unwrap_or("")
+}
 
 const USAGE: &str = "\
 irc — the Iridium front-end-milestone wrapper
 
-The front end (lexer, parser, modules, 4a–4d analysis) runs from the
-self-hosted compiler (compiler/*.ir, natively built); the MIR-level
-analyses (IR0382/IR0384/IR0390/IR0502/IR0503) are delegated to the
-Rust `ir` binary. Output is byte-identical to `ir check`.
+The front end (lexer, parser, modules, the 4a–4d analysis, and since
+4e-2 the definite-initialization + partial-move MIR analyses) runs
+from the self-hosted compiler (compiler/*.ir, natively built); the
+moveck pass (IR0382, the drop half of IR0384) and the 4e-3 analyses
+(IR0502/IR0503) are delegated to the Rust `ir` binary. Output is
+byte-identical to `ir check`.
 
 USAGE:
     irc check FILE [--emit=resolve-stable|types-stable]
@@ -256,21 +294,31 @@ fn run_frontend(tier: Tier, frontend: &PathBuf, ir: &PathBuf, file: &str) -> Res
 // the merge
 // ---------------------------------------------------------------------------
 
-/// Walk the Rust blocks in order; the 4e/4f codes come from the Rust
-/// side, every other block must match the .ir front end's next block
-/// byte-for-byte (the 4a–4d guarantee). Returns the merged stderr.
+/// Walk the Rust blocks in order; the unported codes come from the
+/// Rust side, every other block must match the .ir front end's next
+/// block byte-for-byte (the 4a–4d + 4e-2 guarantee). Trailing
+/// front-end blocks are legal ONLY as 4e-2 phantoms over an unclean
+/// Rust front end (see the module doc). Returns the merged stderr.
 fn merge_stderr(frontend_err: &str, rust_err: &str) -> Result<String, String> {
     let (f_blocks, _, _) = split_blocks(frontend_err)
         .map_err(|e| format!("the .ir front end's stderr: {e}"))?;
     let (r_blocks, r_errors, r_warnings) = split_blocks(rust_err)
         .map_err(|e| format!("the Rust `ir check` stderr: {e}"))?;
 
+    // Did the Rust side lower? It runs the MIR analyses only on a
+    // clean front end, so any non-MIR-analysis error block means it
+    // stopped before them.
+    let rust_lowered = !r_blocks
+        .iter()
+        .any(|b| b.is_error && !is_mir_analysis_block(b));
+
     let mut out = String::new();
     let mut errors = 0usize;
     let mut warnings = 0usize;
     let mut fi = 0usize;
     for rb in &r_blocks {
-        let handed_over = HANDOVER_CODES.contains(&rb.code.as_str());
+        let handed_over = HANDOVER_CODES.contains(&rb.code.as_str())
+            || (rb.code == "IR0384" && !is_mir_analysis_block(rb));
         if handed_over {
             if rb.is_error {
                 errors += 1;
@@ -303,12 +351,22 @@ fn merge_stderr(frontend_err: &str, rust_err: &str) -> Result<String, String> {
         fi += 1;
     }
     if fi != f_blocks.len() {
-        let extra = &f_blocks[fi];
-        return Err(format!(
-            "the .ir front end reports {} diagnostic(s) the Rust front end does not, e.g.:\n{}",
-            f_blocks.len() - fi,
-            truncate(&extra.text, 12)
-        ));
+        let leftover: Vec<&Block> = f_blocks[fi..].iter().collect();
+        // the phantom rule: the Rust front end was unclean (it never
+        // lowered, so it holds no MIR blocks to match), while the .ir
+        // front end lowered anyway and may report 4e-2 diagnostics
+        // the real pipeline never reaches
+        let all_phantoms = !rust_lowered
+            && leftover
+                .iter()
+                .all(|b| b.code == "IR0390" || (b.code == "IR0384" && is_mir_analysis_block(b)));
+        if !all_phantoms {
+            return Err(format!(
+                "the .ir front end reports {} diagnostic(s) the Rust front end does not, e.g.:\n{}",
+                leftover.len(),
+                truncate(&leftover[0].text, 12)
+            ));
+        }
     }
     // defense in depth: the merged stream is exactly the Rust side's
     // block sequence, so the counts must agree with its own summary
@@ -510,7 +568,7 @@ mod tests {
     }
 
     #[test]
-    fn merge_takes_4ef_from_rust_and_rest_from_frontend() {
+    fn merge_takes_unported_from_rust_and_rest_from_frontend() {
         let fe = format!("{}{}", block("IR0101", true, "undefined"), block("IR0303", true, "arity"));
         let rs = format!(
             "{}{}{}",
@@ -528,6 +586,88 @@ mod tests {
                 block("IR0303", true, "arity")
             )
         );
+    }
+
+    #[test]
+    fn merge_matches_4e2_codes_from_the_frontend() {
+        // a clean-both front end: Rust's IR0390 + IR0384-MIR blocks
+        // must match the front end's byte-for-byte (they are 4e-2's)
+        let fe = format!(
+            "{}{}",
+            block("IR0390", true, "`g` might not have a value yet on every path here"),
+            block("IR0384", true, "`r` is missing `r.tags` because a field was moved out of it")
+        );
+        let rs = fe.clone();
+        let merged = merge_stderr(&fe, &rs).unwrap();
+        assert_eq!(
+            merged,
+            format!(
+                "{}{}error: could not compile due to 2 previous errors\n",
+                block("IR0390", true, "`g` might not have a value yet on every path here"),
+                block("IR0384", true, "`r` is missing `r.tags` because a field was moved out of it")
+            )
+        );
+        // a diverging IR0390 text is refused
+        let rs2 = format!(
+            "{}{}",
+            block("IR0390", true, "`g` might not have a DIFFERENT message"),
+            block("IR0384", true, "`r` is missing `r.tags` because a field was moved out of it")
+        );
+        assert!(merge_stderr(&fe, &rs2).is_err());
+        // a Rust 4e-2 block the front end lacks is refused
+        assert!(merge_stderr("", &rs).is_err());
+    }
+
+    #[test]
+    fn merge_splits_ir0384_by_message() {
+        // the HIR half ("was already moved") is 4f's: handed over
+        let fe = block("IR0101", true, "undefined");
+        let rs = format!(
+            "{}{}",
+            block("IR0384", true, "`f` was already moved, so it cannot be dropped here"),
+            block("IR0101", true, "undefined")
+        );
+        let merged = merge_stderr(&fe, &rs).unwrap();
+        assert!(merged.starts_with(&block("IR0384", true, "`f` was already moved, so it cannot be dropped here")));
+    }
+
+    #[test]
+    fn merge_drops_phantom_4e2_blocks_over_an_unclean_rust_front_end() {
+        // the double-drop shape: Rust's only error is the 4f moveck
+        // (its front end never lowered), while the front end lowered
+        // and found a phantom IR0390 — unobservable in ir check's
+        // output, so dropped
+        let fe = block("IR0390", true, "`f` might not have a value yet on every path here");
+        let rs = block("IR0384", true, "`f` was already moved, so it cannot be dropped here");
+        let merged = merge_stderr(&fe, &rs).unwrap();
+        assert_eq!(
+            merged,
+            format!(
+                "{}error: could not compile due to 1 previous error\n",
+                block("IR0384", true, "`f` was already moved, so it cannot be dropped here")
+            )
+        );
+        // but a leftover NON-4e-2 block is a real divergence
+        let fe2 = format!(
+            "{}{}",
+            block("IR0390", true, "`f` might not have a value yet on every path here"),
+            block("IR0101", true, "undefined")
+        );
+        assert!(merge_stderr(&fe2, &rs).is_err());
+    }
+
+    #[test]
+    fn merge_rejects_frontend_4e2_extras_when_rust_lowered() {
+        // Rust's front end was clean (only MIR-analysis errors), so it
+        // ran the same analyses: a frontend block it does not have is
+        // a divergence, not a phantom
+        let fe = format!(
+            "{}{}",
+            block("IR0390", true, "`g` might not have a value yet on every path here"),
+            block("IR0384", true, "`r` is missing `r.tags` because a field was moved out of it")
+        );
+        let rs = block("IR0390", true, "`g` might not have a value yet on every path here");
+        assert!(merge_stderr(&fe, &rs).is_err());
     }
 
     #[test]

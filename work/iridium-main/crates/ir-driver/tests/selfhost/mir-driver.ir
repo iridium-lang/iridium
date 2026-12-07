@@ -1,12 +1,17 @@
--- mir-driver.ir — Stage 4 (4e-1) differential driver for
--- compiler/mir.ir.
+-- mir-driver.ir — Stage 4 (4e-1 + 4e-2) differential driver for
+-- compiler/mir.ir + compiler/miran.ir.
 --
 --   usage: mir-driver FILE
 --
 -- Mirrors `ir check FILE --emit=mir` (the Rust oracle): the full
 -- front end (read → lex → parse → expand requires → analyze), then,
 -- ONLY when the front end is clean (the CLI's gate — lowering
--- assumes a valid HIR), the MIR text on stdout. An unclean front end
+-- assumes a valid HIR), lowering + the ported MIR analyses
+-- (4e-2: definite initialization IR0390 + partial moves IR0384-MIR;
+-- IR0502/IR0503 are 4e-3 and stay Rust-side) and the MIR text on
+-- stdout. The MIR text prints even when the analyses found errors
+-- (the CLI prints the dump before the error gate); the analysis
+-- diagnostics render on stderr and exit 1. An unclean front end
 -- prints NO MIR (empty stdout), the rendered diagnostics on stderr,
 -- and exits 1. os.exit avoids the native tier's exit-time leak
 -- report.
@@ -18,6 +23,7 @@
 local P = require("./compiler/parser")
 local AN = require("./compiler/analyze")
 local MIR = require("./compiler/mir")
+local MIRAN = require("./compiler/miran")
 local span = require("./compiler/span")
 local diag = require("./compiler/diag")
 
@@ -69,12 +75,19 @@ if #diags > 0 then
     os.exit(1)
 end
 
-local mir = MIR.lower_program(an, p)
-local lines = MIR.print_program(mir)
+local lc = MIR.lower_program(an, p)
+local mds = MIRAN.analyze(lc)
+-- the MIR text prints even when the analyses found errors (the CLI's
+-- dump-before-the-gate order)
+local lines = MIR.print_program(lc.m)
 local i = 1
 local n = MIR.line_count(lines)
 while i <= n do
     print(MIR.line_at(lines, i))
     i += 1
+end
+if #mds > 0 then
+    io.stderr(diag.render_all(mds, sm))
+    os.exit(1)
 end
 os.exit(0)

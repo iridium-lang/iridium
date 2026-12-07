@@ -1,0 +1,993 @@
+-- compiler/miran.ir — Stage 4 (slice 4e-2): the MIR ownership
+-- analyses, self-hosted.
+--
+-- Port of the FIRST TWO analyses of crates/ir-mir/src/analysis.rs over
+-- the arena compiler/mir.ir produces: definite initialization
+-- (check_definite_init, IR0390) and partial moves (check_partial_moves
+-- + emit_partial, the MIR half of IR0384). The other two analyses
+-- (IR0502 iterator invalidation, IR0503 borrow conflicts) are slice
+-- 4e-3 and stay on the Rust side.
+--
+--   local MIRAN = require("./compiler/miran")
+--   local lc = MIR.lower_program(an, p)   -- the lowering context
+--   local rows = MIRAN.analyze(lc)        -- diag records, emission order
+--
+-- analyze takes the LOWERING CONTEXT (mir.ir's lower_program return),
+-- not the raw analyzer record: lowering consumes an/p into the context
+-- (its documented contract — the caller's last use of them), so the
+-- analyses read m and the ty arena (an.t) back off the context.
+--
+-- The driver contract mirrors the Rust CLI: analyze() runs ONLY when
+-- the front end was clean (the caller's gate, main.rs:394), and the
+-- diagnostics append after every HIR diagnostic, per function in
+-- mf-row order (HIR fid order, then the main chunk last — mir.ir's
+-- lower_program order), definite-init before partial-moves within a
+-- function — exactly analysis.rs::analyze's loop with the two 4e-3
+-- calls removed.
+--
+-- Faithfulness notes (each shape is pinned by the 4e-2 battery in
+-- tests/stage4.rs; the port replicates analysis.rs statement by
+-- statement, including the behaviors that look like bugs):
+--
+--   * IR0390 is a forward dataflow to a fixpoint with an
+--     INTERSECTION meet over predecessors whose OUT state is already
+--     computed (blocks whose predecessors have none computed yet are
+--     skipped that round; blocks with no predecessors at all stay
+--     unset forever — unreachable code, e.g. after a mid-block break
+--     or return, is skipped in the final replay and must not poison
+--     joins). The entry block's IN is the parameter set,
+--     re-intersected with its own previous value every round (the
+--     entry re-intersection; no lowered block ever targets bb0 today,
+--     so this is latent — ported literally). Reads are checked BEFORE
+--     the statement's own transfer; the first offending read of a
+--     statement emits and stops that statement's remaining reads (the
+--     same local errors again in a later statement); parameters are
+--     exempt; reads of a bare Global place are skipped (function
+--     bodies), while the main chunk's globals ARE its Local slots and
+--     are checked like any local. Rust asserts the 1000-round guard;
+--     the port stops iterating instead (a real non-convergence is a
+--     compiler bug and the differential catches the divergence).
+--   * Root ids beyond the function's slot table (a Global place's
+--     root indexes the global table, which shares the id space) are
+--     never queried by the dataflow — the transfer ignores them, like
+--     the harmless keys Rust's BTreeSet accumulates.
+--   * IR0384 is straight-line PER BLOCK: the moved-field rows and the
+--     move-site rows reset at every block boundary, so a move and a
+--     whole use in different blocks never interact (the documented
+--     Phase-3 rule; cross-block partial moves are NLL/Phase-5 work).
+--     SPEC §3.2: value-typed fields (int/float/bool/str, and
+--     optionals thereof — Ty::is_copy, including the Unknown type)
+--     COPY on read; only owning fields move. place_ty(Global) is
+--     none, so a field read rooted at a bare Global always reads as
+--     owning. The feeds_projection chain rule: a GetField whose
+--     immediately-following statement is a GetField on this one's
+--     place extracts nothing (the intermediate of `r.a.b`). SetField
+--     re-initializes its field (SetIndex does not). Whole uses are
+--     exactly: an Assign whose value is a Copy/Move place, a Call
+--     argument that is a bare place (one error per offending
+--     argument, no early stop — `copy(r)` counts, it is a builtin
+--     Call), and Drop. Len/Cmp/GetIndex bases/field reads are NOT
+--     whole uses. The moved set is NOT cleared by an emission, so two
+--     whole uses of the same root in one block emit twice.
+--   * The slot-space aliasing quirk is oracle behavior, ported
+--     literally: a GetField on a bare Global roots into the local
+--     slot space, so in a function whose slot N is an owning local,
+--     reading global #N's field records a move keyed on that local,
+--     and a later whole use of that local reports it (the m1c battery
+--     case).
+--   * emit_partial: fields listed SORTED (BTreeSet order), message
+--     singular/plural by field count, secondary labels in the order
+--     decl-then-move-sites (sites in sorted field order, only for
+--     fields still in the moved set, the LATEST site per field), help
+--     names the FIRST sorted field.
+--
+-- Data layout: no maps. The dataflow state is a pre-grown flat
+-- blocks x slots bool matrix (row = block, index b*nslots + slot +
+-- 1) plus per-block done flags for the Option tri-state; the moved
+-- fields and move sites are small parallel row arrays reset by count
+-- at each block. The mir/an records are only read through
+-- projections, and every helper takes plain arrays and ints — the
+-- moveck discipline mir.ir documents (a bare field read of a record
+-- moves the field; a whole-record use later in the same block would
+-- be IR0384 on this very file).
+
+local MI = require("./mir")
+local P = require("./parser")
+local TY = require("./ty")
+local diag = require("./diag")
+
+-- Hot kind constants, bound once (mir.ir's pinned tables).
+local ST_ASSIGN = MI.ST_ASSIGN
+local ST_GETFIELD = MI.ST_GETFIELD
+local ST_GETINDEX = MI.ST_GETINDEX
+local ST_SETFIELD = MI.ST_SETFIELD
+local ST_SETINDEX = MI.ST_SETINDEX
+local ST_BIN = MI.ST_BIN
+local ST_UN = MI.ST_UN
+local ST_CONCAT = MI.ST_CONCAT
+local ST_CMP = MI.ST_CMP
+local ST_DEEPCOPY = MI.ST_DEEPCOPY
+local ST_ARRAY = MI.ST_ARRAY
+local ST_RECORD = MI.ST_RECORD
+local ST_LEN = MI.ST_LEN
+local ST_DROP = MI.ST_DROP
+local ST_CALL = MI.ST_CALL
+local ST_USE = MI.ST_USE
+
+local PL_LOCAL = MI.PL_LOCAL
+local PL_GLOBAL = MI.PL_GLOBAL
+local PL_FIELD = MI.PL_FIELD
+local PL_INDEX = MI.PL_INDEX
+
+local OP_CONST = MI.OP_CONST
+
+-- The int-array read funnel (nil reads as 0, the parser's id_at).
+function id_at(xs: int[], i: int): int
+    local v = xs[i]
+    if v ~= nil then
+        return v
+    end
+    return 0
+end
+
+-- The string-array read funnel (nil reads as "").
+function sd_at(xs: string[], i: int): string
+    local v = xs[i]
+    if v ~= nil then
+        return v
+    end
+    return ""
+end
+
+-- Grow a bool[] to at least n rows of false (the pre-growth rule:
+-- out-of-range direct writes panic, IR0603).
+function bgrow(a: bool[], n: int)
+    while #a < n do
+        table.insert(a, false)
+    end
+end
+
+-- Grow an int[] to at least n rows of 0.
+function igrow(a: int[], n: int)
+    while #a < n do
+        table.insert(a, 0)
+    end
+end
+
+-- Write buf[k] = v, appending when k is one past the end (the safe
+-- write funnel for reused row buffers).
+function buf_set_int(buf: int[], k: int, v: int)
+    if k > #buf then
+        table.insert(buf, v)
+    else
+        buf[k] = v
+    end
+end
+
+-- ---------------------------------------------------------------------------
+-- Place helpers (lib.rs's Place, over mir.ir's pl_* rows)
+-- ---------------------------------------------------------------------------
+
+-- Place::root: walk to the Local/Global slot id.
+function place_root(m, row: int): int
+    local k = id_at(m.pl_kind, row)
+    if k == PL_LOCAL or k == PL_GLOBAL then
+        return id_at(m.pl_slot, row)
+    end
+    return place_root(m, id_at(m.pl_base, row))
+end
+
+-- Place::root_is_local: a bare Local or Global (no projections).
+function place_is_bare(m, row: int): bool
+    local k = id_at(m.pl_kind, row)
+    return k == PL_LOCAL or k == PL_GLOBAL
+end
+
+-- Structural place equality (Rust's derived PartialEq minus the
+-- projection spans — the compared places are always fresh temp
+-- locals in practice, where both agree exactly).
+function place_eq(m, a: int, b: int): bool
+    if a == b then
+        return true
+    end
+    local ka = id_at(m.pl_kind, a)
+    local kb = id_at(m.pl_kind, b)
+    if ka ~= kb then
+        return false
+    end
+    if ka == PL_LOCAL or ka == PL_GLOBAL then
+        return id_at(m.pl_slot, a) == id_at(m.pl_slot, b)
+    end
+    if ka == PL_FIELD then
+        return sd_at(m.pl_field, a) == sd_at(m.pl_field, b) and place_eq(m, id_at(m.pl_base, a), id_at(m.pl_base, b))
+    end
+    return place_eq(m, id_at(m.pl_base, a), id_at(m.pl_base, b)) and place_eq(m, id_at(m.pl_pl_index, a), id_at(m.pl_pl_index, b))
+end
+
+-- The slot row of a local slot id (callers guard the range).
+function slot_row(m, mf: int, slot: int): int
+    return id_at(m.mf_slot_start, mf) + slot
+end
+
+-- is_user_local: a real span (temps carry the dummy 0..0 span).
+function is_user_local(m, mf: int, slot: int): bool
+    if slot < 0 or slot >= id_at(m.mf_slot_count, mf) then
+        return false
+    end
+    local row = slot_row(m, mf, slot)
+    return id_at(m.sl_lo, row) ~= id_at(m.sl_hi, row)
+end
+
+-- MirFn.local_owning.get(root).unwrap_or(false).
+function slot_owning(m, mf: int, slot: int): bool
+    if slot < 0 or slot >= id_at(m.mf_slot_count, mf) then
+        return false
+    end
+    return id_at(m.sl_owning, slot_row(m, mf, slot)) == 1
+end
+
+-- The local's name, or Rust's `_{root}` fallback for a slot beyond
+-- the table (unreachable in practice; ported for parity).
+function slot_name(m, mf: int, slot: int): string
+    if slot >= 0 and slot < id_at(m.mf_slot_count, mf) then
+        return sd_at(m.sl_name, slot_row(m, mf, slot))
+    end
+    return "_" .. tostring(slot)
+end
+
+-- ---------------------------------------------------------------------------
+-- place_ty / place_field_ty (analysis.rs:347-373)
+-- ---------------------------------------------------------------------------
+
+-- The static type of a place, or 0 = none. A Local beyond the slot
+-- table is none (Rust's local_tys.get(l) = None); a valid slot with
+-- the Unknown type is ty id 0 (ty.ir's tt_get-absent convention) —
+-- both read as "not a record / not an array" downstream, exactly like
+-- Rust's Some(Unknown).
+function place_ty(m, t, mf: int, row: int): int
+    local k = id_at(m.pl_kind, row)
+    if k == PL_LOCAL then
+        local slot = id_at(m.pl_slot, row)
+        if slot < 0 or slot >= id_at(m.mf_slot_count, mf) then
+            return 0
+        end
+        return id_at(m.sl_ty, slot_row(m, mf, slot))
+    end
+    if k == PL_GLOBAL then
+        return 0
+    end
+    if k == PL_FIELD then
+        local tt = place_ty(m, t, mf, id_at(m.pl_base, row))
+        if tt == 0 then
+            return 0
+        end
+        if TY.ty_kind_of(t, tt) == TY.K_RECORD then
+            return TY.ty_record_get(t, tt, sd_at(m.pl_field, row))
+        end
+        return 0
+    end
+    -- PL_INDEX
+    local tt = place_ty(m, t, mf, id_at(m.pl_base, row))
+    if tt == 0 then
+        return 0
+    end
+    if TY.ty_kind_of(t, tt) == TY.K_ARRAY then
+        return TY.ty_payload(t, tt)
+    end
+    return 0
+end
+
+-- The type of base.field: -1 when unresolvable (the base is not a
+-- record we know, or the field is absent), else the ty id (0 = a
+-- present-but-Unknown field, which COPIES — the distinction
+-- place_field_ty's caller depends on).
+function place_field_ty(m, t, mf: int, base: int, field: string): int
+    local tt = place_ty(m, t, mf, base)
+    if tt == 0 then
+        return -1
+    end
+    if TY.ty_kind_of(t, tt) ~= TY.K_RECORD then
+        return -1
+    end
+    -- ty_record_get cannot distinguish an absent field from a
+    -- present Unknown-typed one; walk the sorted chain.
+    local row = TY.ty_rec_head(t, tt)
+    while row ~= 0 do
+        local rn = TY.ty_rf_name(t, row)
+        if rn == field then
+            return TY.ty_rf_ty(t, row)
+        end
+        if rn > field then
+            return -1
+        end
+        row = TY.ty_rf_next(t, row)
+    end
+    return -1
+end
+
+-- ---------------------------------------------------------------------------
+-- Stmt reads (lib.rs's Stmt::reads, in the exact order)
+-- ---------------------------------------------------------------------------
+
+-- The place row of an operand, 0 for a constant.
+function op_place(m, o: int): int
+    if id_at(m.op_kind, o) == OP_CONST then
+        return 0
+    end
+    return id_at(m.op_place, o)
+end
+
+-- Push every place a statement reads, in reads() order, into buf
+-- (positions 1..return value; earlier contents beyond are invalid).
+function stmt_reads(m, srow: int, buf: int[]): int
+    local k = id_at(m.st_kind, srow)
+    local n = 0
+    if k == ST_ASSIGN or k == ST_USE then
+        local p = op_place(m, id_at(m.st_value, srow))
+        if p ~= 0 then
+            n += 1
+            buf_set_int(buf, n, p)
+        end
+    elseif k == ST_GETFIELD then
+        n = 1
+        buf_set_int(buf, 1, id_at(m.st_base, srow))
+    elseif k == ST_GETINDEX then
+        buf_set_int(buf, 1, id_at(m.st_base, srow))
+        n = 1
+        local p = op_place(m, id_at(m.st_index, srow))
+        if p ~= 0 then
+            n = 2
+            buf_set_int(buf, 2, p)
+        end
+    elseif k == ST_SETFIELD then
+        buf_set_int(buf, 1, id_at(m.st_base, srow))
+        n = 1
+        local p = op_place(m, id_at(m.st_value, srow))
+        if p ~= 0 then
+            n = 2
+            buf_set_int(buf, 2, p)
+        end
+    elseif k == ST_SETINDEX then
+        buf_set_int(buf, 1, id_at(m.st_base, srow))
+        n = 1
+        local p = op_place(m, id_at(m.st_index, srow))
+        if p ~= 0 then
+            n += 1
+            buf_set_int(buf, n, p)
+        end
+        p = op_place(m, id_at(m.st_value, srow))
+        if p ~= 0 then
+            n += 1
+            buf_set_int(buf, n, p)
+        end
+    elseif k == ST_BIN or k == ST_CONCAT or k == ST_CMP then
+        local p = op_place(m, id_at(m.st_lhs, srow))
+        if p ~= 0 then
+            n += 1
+            buf_set_int(buf, n, p)
+        end
+        p = op_place(m, id_at(m.st_rhs, srow))
+        if p ~= 0 then
+            n += 1
+            buf_set_int(buf, n, p)
+        end
+    elseif k == ST_UN or k == ST_LEN or k == ST_DEEPCOPY then
+        local p = op_place(m, id_at(m.st_value, srow))
+        if p ~= 0 then
+            n = 1
+            buf_set_int(buf, 1, p)
+        end
+    elseif k == ST_ARRAY or k == ST_RECORD or k == ST_CALL then
+        local row = id_at(m.st_items, srow)
+        while row ~= 0 do
+            local p = op_place(m, id_at(m.ol_op, row))
+            if p ~= 0 then
+                n += 1
+                buf_set_int(buf, n, p)
+            end
+            row = id_at(m.ol_next, row)
+        end
+    elseif k == ST_DROP then
+        n = 1
+        buf_set_int(buf, 1, id_at(m.st_place, srow))
+    end
+    return n
+end
+
+-- Does block pb (within-mf id) of mf terminate into b?
+function succ_has(m, mf: int, pb: int, b: int): bool
+    local row = id_at(m.mf_blk_start, mf) + pb
+    local t = id_at(m.bk_term, row)
+    if t == MI.TM_GOTO then
+        return id_at(m.bk_goto, row) == b
+    end
+    if t == MI.TM_BRANCH then
+        return id_at(m.bk_then, row) == b or id_at(m.bk_else, row) == b
+    end
+    return false
+end
+
+-- ---------------------------------------------------------------------------
+-- IR0390 definite initialization (analysis.rs:44-224)
+-- ---------------------------------------------------------------------------
+
+-- transfer_init for ONE statement (Rust replays a single-statement
+-- block in the final pass — same effect).
+function di_transfer(m, mf: int, srow: int, state: bool[], nslots: int)
+    local k = id_at(m.st_kind, srow)
+    local root
+    if k == ST_SETFIELD or k == ST_SETINDEX then
+        root = place_root(m, id_at(m.st_base, srow))
+    elseif k == ST_DROP then
+        root = place_root(m, id_at(m.st_place, srow))
+    elseif k == ST_USE then
+        return
+    else
+        root = place_root(m, id_at(m.st_place, srow))
+    end
+    -- roots beyond the slot table (Global roots) are never queried
+    if root < 0 or root >= nslots then
+        return
+    end
+    if k == ST_DROP then
+        state[root + 1] = false
+    else
+        state[root + 1] = true
+    end
+end
+
+function di_run(m, mf: int, heads: int[], nxt: int[], first: int, nblk: int, out)
+    local nslots = id_at(m.mf_slot_count, mf)
+    local nparams = id_at(m.mf_nparams, mf)
+
+    -- quick scan: only functions that read a user local somewhere
+    -- (analysis.rs's any_use — includes unreachable blocks)
+    local rbuf: int[] = { }
+    local any_use = false
+    local b = 0
+    while b < nblk do
+        local node = id_at(heads, b + 1)
+        while node ~= 0 do
+            local srow = first + node - 1
+            local rn = stmt_reads(m, srow, rbuf)
+            local ri = 1
+            while ri <= rn do
+                local r = id_at(rbuf, ri)
+                if id_at(m.pl_kind, r) ~= PL_GLOBAL then
+                    if is_user_local(m, mf, place_root(m, r)) then
+                        any_use = true
+                    end
+                end
+                ri += 1
+            end
+            node = id_at(nxt, node)
+        end
+        b += 1
+    end
+    if not any_use then
+        return
+    end
+
+    -- the dataflow state: flat blocks x slots bools (row b at
+    -- b*nslots+1), plus the Option tri-state as done flags
+    local sz = nblk * nslots
+    local inset: bool[] = { }
+    local outset: bool[] = { }
+    bgrow(inset, sz)
+    bgrow(outset, sz)
+    local indone: bool[] = { }
+    local outdone: bool[] = { }
+    bgrow(indone, nblk)
+    bgrow(outdone, nblk)
+    -- in_states[0] = the params, before the loop (analysis.rs:131)
+    local p = 0
+    while p < nparams and p < nslots do
+        inset[p + 1] = true
+        p += 1
+    end
+    indone[1] = true
+    local state: bool[] = { }
+    bgrow(state, nslots)
+
+    local changed = true
+    local guard = 0
+    while changed do
+        changed = false
+        guard += 1
+        if guard >= 1000 then
+            break
+        end
+        b = 0
+        while b < nblk do
+            if b == 0 then
+                -- state = params, re-intersected with the previous
+                -- in_states[0]
+                local i = 0
+                while i < nslots do
+                    state[i + 1] = i < nparams and inset[i + 1]
+                    i += 1
+                end
+            else
+                -- intersection over predecessors with computed OUTs
+                local found = false
+                local pb = 0
+                while pb < nblk do
+                    if outdone[pb + 1] and succ_has(m, mf, pb, b) then
+                        local base = pb * nslots
+                        if not found then
+                            found = true
+                            local i = 0
+                            while i < nslots do
+                                state[i + 1] = outset[base + i + 1]
+                                i += 1
+                            end
+                        else
+                            local i = 0
+                            while i < nslots do
+                                if outset[base + i + 1] then
+                                    -- keep
+                                else
+                                    state[i + 1] = false
+                                end
+                                i += 1
+                            end
+                        end
+                    end
+                    pb += 1
+                end
+                if not found then
+                    -- no computed predecessor: not computed yet (skip
+                    -- this round) or unreachable (skip forever)
+                    b += 1
+                    continue
+                end
+            end
+            -- IN compare + set
+            local base = b * nslots
+            local diff = not indone[b + 1]
+            local i = 0
+            while i < nslots and not diff do
+                if state[i + 1] ~= inset[base + i + 1] then
+                    diff = true
+                end
+                i += 1
+            end
+            if diff then
+                i = 0
+                while i < nslots do
+                    inset[base + i + 1] = state[i + 1]
+                    i += 1
+                end
+                indone[b + 1] = true
+                changed = true
+            end
+            -- OUT = transfer(IN)
+            local node = id_at(heads, b + 1)
+            while node ~= 0 do
+                di_transfer(m, mf, first + node - 1, state, nslots)
+                node = id_at(nxt, node)
+            end
+            diff = not outdone[b + 1]
+            i = 0
+            while i < nslots and not diff do
+                if state[i + 1] ~= outset[base + i + 1] then
+                    diff = true
+                end
+                i += 1
+            end
+            if diff then
+                i = 0
+                while i < nslots do
+                    outset[base + i + 1] = state[i + 1]
+                    i += 1
+                end
+                outdone[b + 1] = true
+                changed = true
+            end
+            b += 1
+        end
+    end
+
+    -- final replay: a use is an error if the state replayed up to the
+    -- statement does not contain the local
+    b = 0
+    while b < nblk do
+        if indone[b + 1] then
+            local base = b * nslots
+            local i = 0
+            while i < nslots do
+                state[i + 1] = inset[base + i + 1]
+                i += 1
+            end
+            local node = id_at(heads, b + 1)
+            while node ~= 0 do
+                local srow = first + node - 1
+                local rn = stmt_reads(m, srow, rbuf)
+                local ri = 1
+                while ri <= rn do
+                    local r = id_at(rbuf, ri)
+                    if id_at(m.pl_kind, r) ~= PL_GLOBAL then
+                        local root = place_root(m, r)
+                        if is_user_local(m, mf, root) and not state[root + 1] and root >= nparams then
+                            local name = slot_name(m, mf, root)
+                            local dfile = 0
+                            local dlo = 0
+                            local dhi = 0
+                            if root < nslots then
+                                local drow = slot_row(m, mf, root)
+                                dfile = id_at(m.sl_file, drow)
+                                dlo = id_at(m.sl_lo, drow)
+                                dhi = id_at(m.sl_hi, drow)
+                            end
+                            local d = diag.error(
+                                "IR0390",
+                                "`" .. name .. "` might not have a value yet on every path here",
+                                id_at(m.st_file, srow), id_at(m.st_lo, srow), id_at(m.st_hi, srow))
+                            diag.label(d, "`" .. name .. "` is read here")
+                            diag.secondary(d, dfile, dlo, dhi, "`" .. name .. "` is declared here")
+                            diag.help(d, "initialize it in every branch, or declare it before the branch")
+                            table.insert(out, d)
+                            -- one error per statement: stop this
+                            -- statement's remaining reads
+                            break
+                        end
+                    end
+                    ri += 1
+                end
+                di_transfer(m, mf, srow, state, nslots)
+                node = id_at(nxt, node)
+            end
+        end
+        b += 1
+    end
+end
+
+-- ---------------------------------------------------------------------------
+-- IR0384 partial moves (analysis.rs:226-411)
+-- ---------------------------------------------------------------------------
+
+-- Add (root, field) to the moved rows if absent (BTreeSet insert).
+function moved_add(mv_root: int[], mv_field: string[], mv_n: int, root: int, field: string): int
+    local i = 1
+    while i <= mv_n do
+        if id_at(mv_root, i) == root and sd_at(mv_field, i) == field then
+            return mv_n
+        end
+        i += 1
+    end
+    buf_set_int(mv_root, mv_n + 1, root)
+    if mv_n + 1 > #mv_field then
+        table.insert(mv_field, field)
+    else
+        mv_field[mv_n + 1] = field
+    end
+    return mv_n + 1
+end
+
+-- Remove (root, field) from the moved rows (SetField re-init).
+function moved_remove(mv_root: int[], mv_field: string[], mv_n: int, root: int, field: string): int
+    local i = 1
+    while i <= mv_n do
+        if id_at(mv_root, i) == root and sd_at(mv_field, i) == field then
+            local j = i
+            while j < mv_n do
+                mv_root[j] = mv_root[j + 1]
+                mv_field[j] = mv_field[j + 1]
+                j += 1
+            end
+            return mv_n - 1
+        end
+        i += 1
+    end
+    return mv_n
+end
+
+-- The moved fields of root, SORTED (BTreeSet order), into fbuf;
+-- returns the count.
+function moved_fields(mv_root: int[], mv_field: string[], mv_n: int, root: int, fbuf: string[]): int
+    local n = 0
+    local i = 1
+    while i <= mv_n do
+        if id_at(mv_root, i) == root then
+            local f = sd_at(mv_field, i)
+            -- insertion sort (dedup is maintained on insert)
+            local j = n
+            while j >= 1 and sd_at(fbuf, j) > f do
+                if j + 1 > #fbuf then
+                    table.insert(fbuf, sd_at(fbuf, j))
+                else
+                    fbuf[j + 1] = sd_at(fbuf, j)
+                end
+                j -= 1
+            end
+            if j + 1 > #fbuf then
+                table.insert(fbuf, f)
+            else
+                fbuf[j + 1] = f
+            end
+            n += 1
+        end
+        i += 1
+    end
+    return n
+end
+
+-- Upsert the move site of (root, field) (BTreeMap insert replaces).
+function site_upsert(ms_root: int[], ms_field: string[], ms_file: int[], ms_lo: int[], ms_hi: int[], ms_n: int, root: int, field: string, file: int, lo: int, hi: int): int
+    local i = 1
+    while i <= ms_n do
+        if id_at(ms_root, i) == root and sd_at(ms_field, i) == field then
+            ms_file[i] = file
+            ms_lo[i] = lo
+            ms_hi[i] = hi
+            return ms_n
+        end
+        i += 1
+    end
+    buf_set_int(ms_root, ms_n + 1, root)
+    if ms_n + 1 > #ms_field then
+        table.insert(ms_field, field)
+    else
+        ms_field[ms_n + 1] = field
+    end
+    buf_set_int(ms_file, ms_n + 1, file)
+    buf_set_int(ms_lo, ms_n + 1, lo)
+    buf_set_int(ms_hi, ms_n + 1, hi)
+    return ms_n + 1
+end
+
+-- The move site of (root, field): found + the span, or not found.
+function site_get(ms_root: int[], ms_field: string[], ms_file: int[], ms_lo: int[], ms_hi: int[], ms_n: int, root: int, field: string, span: int[]): bool
+    local i = 1
+    while i <= ms_n do
+        if id_at(ms_root, i) == root and sd_at(ms_field, i) == field then
+            span[1] = id_at(ms_file, i)
+            span[2] = id_at(ms_lo, i)
+            span[3] = id_at(ms_hi, i)
+            return true
+        end
+        i += 1
+    end
+    return false
+end
+
+-- emit_partial (analysis.rs:375-411). fields are fbuf[1..fn_], sorted.
+function emit_partial(m, mf: int, root: int, fbuf: string[], fn_: int, ms_root: int[], ms_field: string[], ms_file: int[], ms_lo: int[], ms_hi: int[], ms_n: int, ufile: int, ulo: int, uhi: int, out)
+    local name = slot_name(m, mf, root)
+    local dfile = 0
+    local dlo = 0
+    local dhi = 0
+    if root >= 0 and root < id_at(m.mf_slot_count, mf) then
+        local drow = slot_row(m, mf, root)
+        dfile = id_at(m.sl_file, drow)
+        dlo = id_at(m.sl_lo, drow)
+        dhi = id_at(m.sl_hi, drow)
+    end
+    local parts: string[] = { }
+    local i = 1
+    while i <= fn_ do
+        table.insert(parts, "`" .. name .. "." .. sd_at(fbuf, i) .. "`")
+        i += 1
+    end
+    local list = table.concat(parts, ", ")
+    local verb = "fields were"
+    if fn_ == 1 then
+        verb = "a field was"
+    end
+    local d = diag.error(
+        "IR0384",
+        "`" .. name .. "` is missing " .. list .. " because " .. verb .. " moved out of it",
+        ufile, ulo, uhi)
+    diag.label(d, "`" .. name .. "` is used as a whole here")
+    diag.secondary(d, dfile, dlo, dhi, "`" .. name .. "` is declared here")
+    local span: int[] = { 0, 0, 0 }
+    i = 1
+    while i <= fn_ do
+        if site_get(ms_root, ms_field, ms_file, ms_lo, ms_hi, ms_n, root, sd_at(fbuf, i), span) then
+            diag.secondary(d, span[1], span[2], span[3], "`" .. name .. "." .. sd_at(fbuf, i) .. "` was moved here")
+        end
+        i += 1
+    end
+    diag.help(d, "move the whole record instead, or copy the field: `local o = copy(" .. name .. "." .. sd_at(fbuf, 1) .. ")`")
+    table.insert(out, d)
+end
+
+function pm_run(m, t, mf: int, heads: int[], nxt: int[], first: int, nblk: int, out)
+    -- quick scan: only functions that GetField out of a local or move
+    -- a place into an Assign (analysis.rs:240-248)
+    local relevant = false
+    local b = 0
+    while b < nblk and not relevant do
+        local node = id_at(heads, b + 1)
+        while node ~= 0 and not relevant do
+            local srow = first + node - 1
+            local k = id_at(m.st_kind, srow)
+            if k == ST_GETFIELD then
+                relevant = true
+            elseif k == ST_ASSIGN then
+                if id_at(m.op_kind, id_at(m.st_value, srow)) == MI.OP_MOVE then
+                    relevant = true
+                end
+            end
+            node = id_at(nxt, node)
+        end
+        b += 1
+    end
+    if not relevant then
+        return
+    end
+
+    local mv_root: int[] = { }
+    local mv_field: string[] = { }
+    local mv_n = 0
+    local ms_root: int[] = { }
+    local ms_field: string[] = { }
+    local ms_file: int[] = { }
+    local ms_lo: int[] = { }
+    local ms_hi: int[] = { }
+    local ms_n = 0
+    local fbuf: string[] = { }
+
+    b = 0
+    while b < nblk do
+        -- the moved sets reset at every block boundary
+        mv_n = 0
+        ms_n = 0
+        local node = id_at(heads, b + 1)
+        while node ~= 0 do
+            local srow = first + node - 1
+            local k = id_at(m.st_kind, srow)
+            if k == ST_GETFIELD then
+                local place = id_at(m.st_place, srow)
+                local baserow = id_at(m.st_base, srow)
+                if place_is_bare(m, baserow) then
+                    local root = place_root(m, baserow)
+                    if slot_owning(m, mf, root) then
+                        -- value-typed leaves copy (SPEC §3.2); a
+                        -- present-but-Unknown field copies too
+                        local ft = place_field_ty(m, t, mf, baserow, sd_at(m.st_field, srow))
+                        local leaf_copies = ft >= 0 and TY.ty_is_copy(t, ft)
+                        -- the projection chain rule: the immediately
+                        -- following statement is a GetField on this
+                        -- one's place
+                        local feeds = false
+                        local nn = id_at(nxt, node)
+                        if nn ~= 0 then
+                            local nrow = first + nn - 1
+                            if id_at(m.st_kind, nrow) == ST_GETFIELD then
+                                if place_eq(m, id_at(m.st_base, nrow), place) then
+                                    feeds = true
+                                end
+                            end
+                        end
+                        if not leaf_copies and not feeds then
+                            mv_n = moved_add(mv_root, mv_field, mv_n, root,
+                                             sd_at(m.st_field, srow))
+                            ms_n = site_upsert(ms_root, ms_field, ms_file,
+                                               ms_lo, ms_hi, ms_n, root,
+                                               sd_at(m.st_field, srow),
+                                               id_at(m.st_file, srow),
+                                               id_at(m.st_lo, srow),
+                                               id_at(m.st_hi, srow))
+                        end
+                    end
+                end
+            elseif k == ST_ASSIGN then
+                local p = op_place(m, id_at(m.st_value, srow))
+                if p ~= 0 and place_is_bare(m, p) then
+                    local root = place_root(m, p)
+                    local fn_ = moved_fields(mv_root, mv_field, mv_n, root, fbuf)
+                    if fn_ > 0 then
+                        emit_partial(m, mf, root, fbuf, fn_, ms_root, ms_field,
+                                     ms_file, ms_lo, ms_hi, ms_n,
+                                     id_at(m.st_file, srow), id_at(m.st_lo, srow),
+                                     id_at(m.st_hi, srow), out)
+                    end
+                end
+            elseif k == ST_CALL then
+                local arow = id_at(m.st_items, srow)
+                while arow ~= 0 do
+                    local p = op_place(m, id_at(m.ol_op, arow))
+                    if p ~= 0 and place_is_bare(m, p) then
+                        local root = place_root(m, p)
+                        local fn_ = moved_fields(mv_root, mv_field, mv_n, root, fbuf)
+                        if fn_ > 0 then
+                            emit_partial(m, mf, root, fbuf, fn_, ms_root, ms_field,
+                                         ms_file, ms_lo, ms_hi, ms_n,
+                                         id_at(m.st_file, srow), id_at(m.st_lo, srow),
+                                         id_at(m.st_hi, srow), out)
+                        end
+                    end
+                    arow = id_at(m.ol_next, arow)
+                end
+            elseif k == ST_DROP then
+                local p = id_at(m.st_place, srow)
+                if place_is_bare(m, p) then
+                    local root = place_root(m, p)
+                    local fn_ = moved_fields(mv_root, mv_field, mv_n, root, fbuf)
+                    if fn_ > 0 then
+                        emit_partial(m, mf, root, fbuf, fn_, ms_root, ms_field,
+                                     ms_file, ms_lo, ms_hi, ms_n,
+                                     id_at(m.st_file, srow), id_at(m.st_lo, srow),
+                                     id_at(m.st_hi, srow), out)
+                    end
+                end
+            elseif k == ST_SETFIELD then
+                -- writing the field back re-initializes it
+                mv_n = moved_remove(mv_root, mv_field, mv_n,
+                                    place_root(m, id_at(m.st_base, srow)),
+                                    sd_at(m.st_field, srow))
+            end
+            node = id_at(nxt, node)
+        end
+        b += 1
+    end
+end
+
+-- ---------------------------------------------------------------------------
+-- analyze (analysis.rs:33-42, the two 4e-3 analyses removed)
+-- ---------------------------------------------------------------------------
+
+-- Run both analyses over the whole program; returns diag records in
+-- emission order. The mf rows are visited in order (fid order, then
+-- main), definite-init before partial-moves per function. lc is the
+-- lowering context (mir.ir's lower_program return); the ty arena is
+-- lc.an.t — lowering consumed the raw analyzer record.
+function analyze(lc)
+    local m = lc.m
+    local t = lc.an.t
+    local out = { diag.error("", "", 0, 0, 0) }
+    table.remove(out, 1)
+    local nf = #m.mf_name
+    if nf == 0 then
+        return out
+    end
+    -- an mf's statement rows are contiguous (lower_fn lowers one
+    -- function completely); find each mf's first row in one scan
+    local mfirst: int[] = { }
+    igrow(mfirst, nf)
+    local i = 1
+    local n = #m.st_kind
+    while i <= n do
+        local f = id_at(m.st_fn, i)
+        if f >= 1 and f <= nf then
+            if id_at(mfirst, f) == 0 then
+                mfirst[f] = i
+            end
+        end
+        i += 1
+    end
+    local mf = 1
+    while mf <= nf do
+        local first = id_at(mfirst, mf)
+        local nblk = id_at(m.mf_blk_count, mf)
+        -- the per-block statement chains for this mf (heads by
+        -- within-mf block id, nxt by 1-based row offset)
+        local heads: int[] = { }
+        local tails: int[] = { }
+        igrow(heads, nblk)
+        igrow(tails, nblk)
+        local nxt: int[] = { }
+        i = first
+        while i ~= 0 and i <= n and id_at(m.st_fn, i) == mf do
+            local node = i - first + 1
+            table.insert(nxt, 0)
+            local bi = id_at(m.st_blk, i) + 1
+            while #heads < bi do
+                table.insert(heads, 0)
+                table.insert(tails, 0)
+            end
+            if id_at(heads, bi) == 0 then
+                heads[bi] = node
+            else
+                nxt[id_at(tails, bi)] = node
+            end
+            tails[bi] = node
+            i += 1
+        end
+        di_run(m, mf, heads, nxt, first, nblk, out)
+        pm_run(m, t, mf, heads, nxt, first, nblk, out)
+        mf += 1
+    end
+    return out
+end

@@ -1053,3 +1053,29 @@ the NATIVE RUNTIME's move check rejects — exit 101 IR0382 with the
 decl span; the static moveck does not see record-capture moves, the
 runtime is the backstop). Stage 5's interpreter port needs an/p
 after lowering too — the context return is the lasting shape.
+
+miran.ir itself: the arena consumption is one linear scan (an mf's
+statement rows are contiguous; per-mf block chains built once, both
+analyses share them), the dataflow state is a pre-grown flat
+blocks x slots bool matrix (row b at b*nslots+slot+1) with done
+flags for Rust's Option tri-state, and the moved fields / move
+sites are small row arrays reset by count per block. Helpers take
+plain arrays and ints only — module-function params are
+Unknown-typed, so the partial-move tracker never fires inside
+miran; the one discipline that mattered was the driver's (the
+whole-lc use must precede any lc field read in the same block).
+Two language surfaces bit during the port: multi-line function
+signatures and if-conditions do not parse (single-line only), and
+string array reads need the sd_at funnel (string? vs string in
+compare/concat). The IR0390 trigger surface, pinned by probe:
+chunk globals read before their first TOP-LEVEL write (branch/
+loop/nested reads included; assignments inside if-arms do not
+hoist), iter-for snapshot reads of such globals, and nothing else
+— function locals always initialize at their decl, temps are
+non-user, bare Global reads are skipped, and terminator operands
+are not statements (a bare `while g do` never fires; `while g < 3`
+does, through the Cmp). First-run divergences found by the smoke
+differential: mf rows with ZERO statement rows broke the chain
+scan (index-0 read — the guard is `i ~= 0`), and the four stmt
+spans above (every partial-move site label was the field NAME's
+span, not the expr's).

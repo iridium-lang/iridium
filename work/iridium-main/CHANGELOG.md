@@ -1,3 +1,36 @@
+## [Unreleased] — Stage 4, slice 4e-2 (part 1): the MIR ownership analyses, self-hosted
+
+compiler/miran.ir (the first two analyses of crates/ir-mir's
+analysis.rs) runs definite initialization (IR0390) and partial moves
+(the MIR half of IR0384) over mir.ir's arena: the intersection-meet
+dataflow with unreachable-block skips, entry re-intersection, params
+exemption and the per-statement first-read break; the per-block
+straight-line moved-field sets with SPEC 3.2's copy-typed leaves,
+the feeds_projection chain rule, SetField re-initialization and
+emit_partial's sorted field list, per-field move-site labels and
+help. Both differential drivers (check-driver, mir-driver) run the
+analyses behind the CLI's clean-front-end gate and append their
+diagnostics in emission order; the MIR text still prints before the
+error gate. mir.ir's lower_program now returns the whole lowering
+context (it consumes an/p — the analyses and Stage 5 read lc.m and
+lc.an.t back off it; passing the raw analyzer record afterwards is a
+use-after-move only the NATIVE RUNTIME's move check catches, exit
+101). irc's handover set shrinks to IR0382 + IR0384's HIR half
+(split by message: "was already moved" is 4f, "is missing" is
+4e-2's and now matched against the front end) + IR0502/IR0503
+(4e-3) + the never-emitted IR0510, with a phantom rule: front-end
+IR0390/IR0384-MIR blocks trailing an UNCLEAN Rust front end are
+dropped (Rust never lowered, so nothing observable contradicts them
+— e.g. a double drop(f): Rust stops at the 4f moveck, the front end
+lowers and flags the second drop as uninitialized). Verified on a
+40-case probe corpus: every must/must-not shape (branches, loops,
+unreachable code after break, globals read before their first
+top-level write, captured/global slot aliasing, nested projection
+chains, re-init after move, moves in other blocks, copy-vs-move,
+multi-field sorted lists) byte-identical to `ir check --emit=mir`
+on stdout, stderr and exit code, native tier. The harness filter
+change, battery and mutation checks land next.
+
 ## [Unreleased] — Stage 4, slice 4e-1: the MIR lowering + --emit=mir printer, self-hosted
 
 compiler/mir.ir (2,727 lines) is complete for this slice: the HIR→MIR
