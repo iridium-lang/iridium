@@ -31,12 +31,19 @@
 //!   filtered diagnostics contain an error; the oracle's own exit code
 //!   is asserted against its unfiltered output.
 //!
-//! Slices 4a+4b are ported: name resolution, scopes and module
-//! expansion (4a) plus types and inference (4b) — the type table, the
-//! multi-round fixpoint, call typing (user calls, builtins, dotted std
-//! calls, colon method sugar), std return types, IR0301/IR0302/IR0303
-//! (user-call and builtin-arity shapes)/IR0304/IR0305/IR0306/IR0410/
-//! IR0440/IR0604-static/IR0001-closure.
+//! Slices 4a+4b+4c are ported: name resolution, scopes and module
+//! expansion (4a); types and inference (4b) — the type table, the
+//! multi-round fixpoint, call typing (user calls, builtins, dotted
+//! std calls, colon method sugar), std return types, the 4b
+//! diagnostics; and FLOW NARROWING (4c, SPEC §2.5) — cond-derived
+//! if-arm-0/else frames, rest-of-block frames after early-exit
+//! guards (return/break/continue/os.exit, the trailing return
+//! value included), ipairs value-variable frames, and the
+//! clear-on-assign / clear-on-redeclare invalidation. The 4a/4b
+//! harness's narrowing-region filter is GONE: narrowing inputs are
+//! compared in full like everything else (narrowing is visible
+//! through the TY rows of narrowed uses; the oracle's behavior is
+//! pinned by the dump.rs goldens).
 //!
 //! The oracles are `ir check FILE --emit=resolve-stable` AND
 //! `ir check FILE --emit=types-stable` (ir-hir's `dump` module — see
@@ -45,56 +52,32 @@
 //! runs on the Rust compiler AND on the .ir analyzer on ALL THREE
 //! TIERS — tree interpreter, MIR interpreter, native build.
 //!
-//! What the 4a+4b comparison covers, precisely (everything the .ir
+//! What the 4a+4b+4c comparison covers, precisely (everything the .ir
 //! side implements; later slices widen it):
 //!
-//! * **stdout** — BOTH dumps in full, byte for byte. The 4a-era
-//!   method-sugar row filter is gone: the .ir analyzer now infers the
-//!   receiver types that pick those `std` rows.
+//! * **stdout** — BOTH dumps in full, byte for byte.
 //! * **stderr** — the rendered diagnostics, filtered to the
 //!   implemented surface:
 //!   - IR00xx (lex/parse — Stages 2/3 pin them) and IR01xx
 //!     (IR0101/IR0102/IR0008/IR0009): always kept.
-//!   - the 4b type codes (IR0001, IR0301, IR0302, IR0303, IR0304,
-//!     IR0305, IR0306, IR0410, IR0440, IR0604): kept EXCEPT (a) the
+//!   - the 4b/4c type codes (IR0001, IR0301, IR0302, IR0303, IR0304,
+//!     IR0305, IR0306, IR0410, IR0440, IR0604): kept EXCEPT the
 //!     slice-4d shapes — IR0303 blocks whose message names a std
 //!     function (dotted `string.`/`math.`/`table.`/`io.`/`os.`
 //!     prefixes, "expects ... for argument", "needs a variable to
 //!     modify") and the IR0304 ipairs-misuse block — the stdfn
-//!     parameter/arity tables are 4d's; and (b) blocks whose primary
-//!     span lies inside a NARROWING REGION (see below) — the 4c
-//!     slice owns flow narrowing, so a `if x ~= nil then` arm's types
-//!     legitimately differ there until it lands.
+//!     parameter/arity tables are 4d's. This is the ONE remaining
+//!     carve-out, documented here.
 //!   - IR0382/IR0383/IR0384/IR0390/IR05xx (moves, definite-init,
 //!     copy-of-copy, MIR analyses — slices 4e/4f): dropped from the
 //!     oracle side; the .ir side does not emit them.
 //!   The trailing summary line is recomputed from the surviving
 //!   blocks.
-//! * **types dump** — compared in full EXCEPT `TY` rows, `LOC`/`GLOBAL`
-//!   slot-type rows whose span lies inside a narrowing region, and
-//!   `FUNC ... RET` rows... no: function return types are collected
-//!   OUTSIDE narrowing regions' influence only when no return
-//!   expression sits inside one — so `FUNC` rows whose body contains
-//!   a narrowing region are dropped too (conservative, documented).
-//!
-//! The narrowing-region filter (the 4c slice's deferred surface,
-//! computed by parsing the input here): the arm-0/else blocks of any
-//! `if` whose condition is (possibly under one `not`) `x == nil` /
-//! `x ~= nil`; the rest of the enclosing block after an early-exit
-//! guard (`if x == nil then return/break/continue/os.exit(...) end`);
-//! and `for ... in ipairs/pairs` bodies with a value variable. Rows
-//! and diagnostics at spans inside those regions are dropped from
-//! BOTH sides — the regions are exactly where Rust's narrowing (4c)
-//! changes types. When 4c lands the filter disappears and the
-//! comparison becomes total again.
-//!
-//! * **exit code** — the oracle must exit 1 exactly when its
-//!   unfiltered stderr holds an error. The .ir side exits 1 exactly
-//!   when ITS unfiltered stderr holds an error: with narrowing not
-//!   ported, the .ir side can legitimately emit an error inside a
-//!   filtered region where Rust narrows the type away (the corpus's
-//!   nil-safety cases), so the filtered comparison cannot pin the
-//!   .ir exit code until 4c. Both self-consistency assertions stay.
+//! * **exit code** — each side must exit 1 exactly when its own
+//!   unfiltered stderr holds an error (the sides can still disagree
+//!   when a 4d/4e/4f error is the ONLY error: the .ir side
+//!   legitimately exits 0 there — both self-consistency assertions
+//!   stay).
 //!
 //! The Rust analyzer stays the default everywhere (the plan's
 //! amendment): the .ir analysis lives only behind this harness and the
@@ -345,15 +328,12 @@ nested push/pop: a=7,b=1,c=3
 }
 
 // ---------------------------------------------------------------------------
-// The 4a+4b differential: `ir check --emit=resolve-stable` and
+// The 4a+4b+4c differential: `ir check --emit=resolve-stable` and
 // `--emit=types-stable` vs the .ir analyzer (check-driver.ir) on all
 // three tiers
 // ---------------------------------------------------------------------------
 
 use ir_hir::{Builtin, Res};
-use ir_lexer::tokenize;
-use ir_parser::{ast as a, parse};
-use ir_span::SourceMap;
 
 /// The oracle with a chosen dump, cwd pinned to the scratch dir.
 fn oracle(dir: &Dir, emit: &str) -> RunOut {
@@ -389,185 +369,6 @@ fn native_driver() -> PathBuf {
     .clone()
 }
 
-// --- the narrowing-region filter (the 4c slice's deferred surface) ---
-
-/// Is this condition maybe-narrowing: (possibly under one `not`) a
-/// binary `==`/`~=` with a `nil` operand on either side? (Rust's
-/// narrow_from_cond shape, over-approximated: the var's Opt-ness is a
-/// type question this pre-parse cannot answer, and over-inclusion is
-/// the safe direction — rows in these regions are simply not
-/// compared.)
-fn cond_maybe_narrows(cond: &a::Expr) -> bool {
-    let mut c = cond;
-    if let a::Expr::Un { op: ir_parser::UnOp::Not, operand, .. } = c {
-        c = operand;
-    }
-    match c {
-        a::Expr::Bin { op, lhs, rhs, .. }
-            if matches!(*op, ir_parser::BinOp::Eq | ir_parser::BinOp::Ne)
-                && (matches!(&**lhs, a::Expr::Nil(_)) || matches!(&**rhs, a::Expr::Nil(_))) =>
-        {
-            true
-        }
-        _ => false,
-    }
-}
-
-/// Does this block unconditionally exit (the early-exit-guard test)?
-/// Top-level `return`/`break`/`continue`, a trailing return (the
-/// Block::ret), or a call to `os.exit` (the only never-returning
-/// callee that counts — matched textually here; a local named os.exit
-/// would over-filter one region, never under-filter).
-fn block_unconditionally_exits(b: &a::Block) -> bool {
-    if b.ret.is_some() {
-        return true;
-    }
-    b.stmts.iter().any(|s| match s {
-        a::Stmt::Return(_) | a::Stmt::Break(_) | a::Stmt::Continue(_) => true,
-        a::Stmt::Expr(a::Expr::Call { func, .. }) => match &**func {
-            a::Expr::Field { base, field, .. } => {
-                matches!(&**base, a::Expr::Var(n) if n.name == "os") && field.name == "exit"
-            }
-            _ => false,
-        },
-        _ => false,
-    })
-}
-
-/// Collect the narrowing regions of the MAIN file as byte spans (see
-/// the module doc): arm-0 and else blocks of nil-comparison `if`s, the
-/// rest of the enclosing block after an early-exit nil guard, and
-/// ipairs/pairs iterfor bodies with a value variable. The walk runs on
-/// a big-stack thread (deeply nested inputs overflow a default test
-/// stack in debug builds).
-fn narrowing_regions(src: &str) -> Vec<(usize, usize)> {
-    let src = src.to_string();
-    std::thread::Builder::new()
-        .stack_size(512 * 1024 * 1024)
-        .spawn(move || narrowing_regions_impl(&src))
-        .expect("spawn")
-        .join()
-        .expect("join")
-}
-
-fn narrowing_regions_impl(src: &str) -> Vec<(usize, usize)> {
-    let mut sm = SourceMap::new();
-    let file = sm.load("case.ir", src);
-    let (toks, _) = tokenize(file, src);
-    let (chunk, _) = parse(toks);
-    let mut out = Vec::new();
-    fn walk_block(b: &a::Block, out: &mut Vec<(usize, usize)>) {
-        // the statements, tracking early-exit guards for the
-        // rest-of-block regions
-        let mut guard_passed = false;
-        for s in &b.stmts {
-            if guard_passed {
-                // everything after an exiting nil guard is narrowed;
-                // still recurse for MORE regions
-                out.push(s.span().key_span());
-            }
-            walk_stmt(s, out);
-            if let a::Stmt::If { arms, .. } = s {
-                if let Some((c, arm0)) = arms.first() {
-                    if cond_maybe_narrows(c) && block_unconditionally_exits(arm0) {
-                        guard_passed = true;
-                    }
-                }
-            }
-        }
-        if let Some(r) = &b.ret {
-            if guard_passed {
-                out.push(r.span.key_span());
-            }
-        }
-    }
-    fn walk_stmt(s: &a::Stmt, out: &mut Vec<(usize, usize)>) {
-        match s {
-            a::Stmt::If { arms, else_, .. } => {
-                if let Some((c, _)) = arms.first() {
-                    if cond_maybe_narrows(c) {
-                        // arm 0's block (the then-narrowing) and the
-                        // else block (the inverse-narrowing) — both,
-                        // over-approximating which side narrows
-                        if let Some((_, b)) = arms.first() {
-                            out.push(b.span.key_span());
-                        }
-                        if let Some(b) = else_ {
-                            out.push(b.span.key_span());
-                        }
-                    }
-                }
-                for (_, b) in arms {
-                    walk_block(b, out);
-                }
-                if let Some(b) = else_ {
-                    walk_block(b, out);
-                }
-            }
-            a::Stmt::While { body, .. } => walk_block(body, out),
-            a::Stmt::Repeat { body, .. } => walk_block(body, out),
-            a::Stmt::NumFor { body, .. } => walk_block(body, out),
-            a::Stmt::IterFor { names, iter, body, .. } => {
-                // value variables narrow to the element type inside
-                // the body (only ipairs/pairs with an argument can)
-                if names.len() >= 2 {
-                    if let a::Expr::Call { func, args, .. } = iter {
-                        if let a::Expr::Var(n) = &**func {
-                            if (n.name == "ipairs" || n.name == "pairs") && !args.is_empty() {
-                                out.push(body.span.key_span());
-                            }
-                        }
-                    }
-                }
-                walk_block(body, out);
-            }
-            a::Stmt::FuncDecl { body, .. } => walk_block(&body.block, out),
-            _ => {}
-        }
-    }
-    walk_block(&chunk.block, &mut out);
-    out
-}
-
-/// A tiny helper the region walk uses: this node's byte span.
-trait KeySpan {
-    fn key_span(&self) -> (usize, usize);
-}
-impl KeySpan for ir_span::Span {
-    fn key_span(&self) -> (usize, usize) {
-        (self.lo, self.hi)
-    }
-}
-
-/// Byte offset -> (line, col) for translating rendered `--> l:c`
-/// headers (ir-diag's line_col: 1-based line, 1-based code-point
-/// column) into byte positions the region test understands.
-fn pos_index(src: &str) -> std::collections::HashMap<(usize, usize), usize> {
-    let mut map = std::collections::HashMap::new();
-    let mut line = 1usize;
-    let mut col = 1usize;
-    let mut byte = 0usize;
-    for ch in src.chars() {
-        map.insert((line, col), byte);
-        byte += ch.len_utf8();
-        if ch == '\n' {
-            line += 1;
-            col = 1;
-        } else {
-            col += 1;
-        }
-    }
-    map.insert((line, col), byte);
-    map
-}
-
-/// Is byte position `lo` inside one of the narrowing regions? A
-/// diagnostic's primary span starts at `lo`; a region covers it when
-/// the span begins at or after the region's start and before its end.
-fn in_regions(regions: &[(usize, usize)], lo: usize) -> bool {
-    regions.iter().any(|&(rlo, rhi)| lo >= rlo && lo < rhi)
-}
-
 // --- the stderr filter ---
 
 /// Is this IR0303 message one of the slice-4d std shapes? (std
@@ -586,20 +387,12 @@ fn is_4d_ir0303(msg: &str) -> bool {
 }
 
 /// Keep only the implemented surface's stderr blocks (see the module
-/// doc): IR00xx/IR01xx always; the 4b type codes unless they are 4d
-/// std shapes or sit inside a narrowing region (on narrowing-bearing
-/// inputs ALL type codes go — narrowing's contamination through the
-/// fixpoint is transitive, so no type-dependent diagnostic is stable
-/// until 4c); IR038x/IR05xx (moves, MIR) dropped. Returns the
+/// doc): IR00xx/IR01xx always; the 4b/4c type codes unless they are
+/// 4d std shapes; IR038x/IR05xx (moves, MIR) dropped. Returns the
 /// filtered stderr with a recomputed summary line.
-fn keep_4ab_stderr(
-    err: &str,
-    regions: &[(usize, usize)],
-    pos: &std::collections::HashMap<(usize, usize), usize>,
-    has_narrowing: bool,
-) -> (String, usize, usize) {
-    // split into (block text, code, is_error, primary line/col)
-    let mut blocks: Vec<(String, String, bool, Option<(usize, usize)>)> = Vec::new();
+fn keep_implemented_stderr(err: &str) -> (String, usize, usize) {
+    // split into (block text, code, is_error)
+    let mut blocks: Vec<(String, String, bool)> = Vec::new();
     for line in err.lines() {
         let starts_block =
             (line.starts_with("error[") || line.starts_with("warning[")) && line.contains("]: ");
@@ -610,21 +403,12 @@ fn keep_4ab_stderr(
                 .and_then(|rest| rest.split(']').next())
                 .unwrap_or("")
                 .to_string();
-            blocks.push((String::new(), code, line.starts_with("error"), None));
+            blocks.push((String::new(), code, line.starts_with("error")));
         }
         if line.starts_with("error: could not compile") || line.starts_with("warning: `") {
             continue; // the old summary — recomputed below
         }
         if let Some(last) = blocks.last_mut() {
-            // the primary span line: "  --> file:LINE:COL"
-            if last.3.is_none() && line.trim_start().starts_with("--> ") {
-                let rest = line.trim_start().trim_start_matches("--> ").trim();
-                if let Some((l, c)) = rest.rsplit_once(':') {
-                    if let (Ok(l), Ok(c)) = (l.rsplit('/').next().unwrap_or(l).parse(), c.parse()) {
-                        last.3 = Some((l, c));
-                    }
-                }
-            }
             if !last.0.is_empty() {
                 last.0.push('\n');
             }
@@ -635,12 +419,10 @@ fn keep_4ab_stderr(
     let mut out = String::new();
     let mut errors = 0usize;
     let mut warnings = 0usize;
-    for (text, code, is_error, pos_lc) in &blocks {
+    for (text, code, is_error) in &blocks {
         let is_00_01 = code.starts_with("IR00") || code.starts_with("IR01");
         let keep = if is_00_01 {
             true
-        } else if has_narrowing {
-            false // all type codes wait for 4c on narrowing inputs
         } else {
             let type_code = matches!(
                 code.as_str(),
@@ -648,17 +430,11 @@ fn keep_4ab_stderr(
                     | "IR0410" | "IR0440" | "IR0604"
             );
             if !type_code {
-                false
+                false // 4e/4f: moves, definite-init, MIR analyses
             } else if code == "IR0304" && text.contains("`ipairs` can only be used") {
                 false // the 4d ipairs-misuse shape
-            } else if code == "IR0303" && is_4d_ir0303(&primary_msg(text)) {
-                false
             } else {
-                // narrowing-region test on the primary span
-                match pos_lc.and_then(|lc| pos.get(&lc)) {
-                    Some(&lo) => !in_regions(regions, lo),
-                    None => true, // no parseable span: keep (loud, not blind)
-                }
+                !(code == "IR0303" && is_4d_ir0303(&primary_msg(text)))
             }
         };
         if !keep {
@@ -693,30 +469,11 @@ fn primary_msg(block: &str) -> String {
         .unwrap_or_default()
 }
 
-/// The resolutions section of a types dump (from its `resolutions N`
-/// header through the last RES row).
-fn resolutions_section(dump: &str) -> String {
-    let mut out = String::new();
-    let mut in_res = false;
-    for line in dump.lines() {
-        if line.starts_with("resolutions ") {
-            in_res = true;
-        } else if in_res && !line.starts_with("RES ") {
-            break; // the next section header
-        }
-        if in_res {
-            out.push_str(line);
-            out.push('\n');
-        }
-    }
-    out
-}
-
 /// One case: the input is written to `case.ir`; the oracle runs both
 /// dumps; the three .ir-analyzer tiers run the check-driver (its
 /// stdout holds BOTH dumps — resolve first, types second); the
-/// 4a+4b surface must agree byte for byte (see the module doc for the
-/// exact filters), and each side's exit code must match its own
+/// 4a+4b+4c surface must agree byte for byte (see the module doc for
+/// the exact filters), and each side's exit code must match its own
 /// unfiltered diagnostics.
 fn diff_case(dir: &Dir, tag: &str, src: &str) {
     dir.write("case.ir", src);
@@ -739,46 +496,31 @@ fn diff_case(dir: &Dir, tag: &str, src: &str) {
         "{tag}: the two oracle runs disagree on stderr"
     );
 
-    // the narrowing-region filter state for this input
-    let regions = narrowing_regions(src);
-    let has_narrowing = !regions.is_empty();
-    let pos = pos_index(src);
-    let (oracle_err_kept, o_errors, o_warnings) =
-        keep_4ab_stderr(&o_res.stderr, &regions, &pos, has_narrowing);
+    let (oracle_err_kept, o_errors, o_warnings) = keep_implemented_stderr(&o_res.stderr);
     let _ = (o_errors, o_warnings);
 
     let t = driver_tree(dir, "check-driver.ir");
     let m = driver_mir(dir, "check-driver.ir");
     let n = driver_native(&native_driver(), dir);
     for (tier, out) in [("tree", &t), ("mir", &m), ("native", &n)] {
-        compare_one_tier(
-            tag, tier, out, &o_res, &o_typ, &regions, &pos, has_narrowing, &oracle_err_kept,
-        );
+        compare_one_tier(tag, tier, out, &o_res, &o_typ, &oracle_err_kept);
     }
 }
 
 /// The per-tier comparison core of diff_case (also used by the
-/// native-only self-check): both dumps (modulo the documented
-/// narrowing rule), the filtered stderr, and the exit-code
-/// self-consistency assertions.
-#[allow(clippy::too_many_arguments)]
+/// native-only self-check): both dumps in full, the filtered stderr,
+/// and the exit-code self-consistency assertions.
 fn compare_one_tier(
     tag: &str,
     tier: &str,
     out: &RunOut,
     o_res: &RunOut,
     o_typ: &RunOut,
-    regions: &[(usize, usize)],
-    pos: &std::collections::HashMap<(usize, usize), usize>,
-    has_narrowing: bool,
     oracle_err_kept: &str,
 ) {
-    // the .ir side's stderr goes through the SAME filter: on
-    // narrowing inputs it legitimately emits type diagnostics
-    // inside the regions where Rust narrows the types away (and
-    // never emits the 4d/4e/4f shapes at all)
-    let (self_err_kept, s_errors, s_warnings) =
-        keep_4ab_stderr(&out.stderr, regions, pos, has_narrowing);
+    // the .ir side's stderr goes through the SAME filter (it never
+    // emits the 4d/4e/4f shapes at all)
+    let (self_err_kept, s_errors, s_warnings) = keep_implemented_stderr(&out.stderr);
     let _ = (s_errors, s_warnings);
     // the driver prints resolve-dump then types-dump; split at the
     // types header
@@ -790,32 +532,18 @@ fn compare_one_tier(
             &out.stdout[..out.stdout.len().min(2000)]
         ),
     };
-    // resolve dump: FULL comparison (4b produces the method-sugar
-    // rows; narrowing cannot change resolutions)
+    // resolve dump: FULL comparison (narrowing cannot change
+    // resolutions)
     assert_eq!(
         o_res.stdout, d_res,
         "{tag}: resolve dump differs oracle/{tier}:\n--oracle--\n{}\n--{tier}--\n{}",
         o_res.stdout, d_res
     );
-    // types dump: full, unless the input narrows — then only the
-    // resolutions section (narrowing contaminates the fixpoint:
-    // param types, return types and slot types can all carry
-    // narrowed values out of the regions; 4c restores the full
-    // comparison)
-    let cmp_o = if has_narrowing {
-        resolutions_section(&o_typ.stdout)
-    } else {
-        o_typ.stdout.clone()
-    };
-    let cmp_d = if has_narrowing {
-        resolutions_section(d_typ)
-    } else {
-        d_typ.to_string()
-    };
+    // types dump: FULL comparison, narrowing included (4c)
     assert_eq!(
-        cmp_o, cmp_d,
+        o_typ.stdout, d_typ,
         "{tag}: types dump differs oracle/{tier}:\n--oracle--\n{}\n--{tier}--\n{}",
-        cmp_o, cmp_d
+        o_typ.stdout, d_typ
     );
     // stderr on the filtered surface
     assert_eq!(
@@ -823,8 +551,9 @@ fn compare_one_tier(
         "{tag}: diagnostics differ oracle/{tier}:\n--oracle kept--\n{}\n--{tier} kept--\n{}",
         oracle_err_kept, self_err_kept
     );
-    // exit: self-consistency (with narrowing unported, the .ir side
-    // may legitimately hold an error inside a filtered region)
+    // exit: self-consistency (the .ir side may legitimately exit 0
+    // where the oracle exits 1 when the only error is a 4d/4e/4f
+    // shape it does not implement)
     let self_should_fail = out.stderr.contains("error[");
     assert_eq!(
         out.code,
@@ -1695,14 +1424,304 @@ fn diff_4b_battery() {
     eprintln!("stage4/battery4b: {} cases ok (3 tiers each)", cases.len());
 }
 
+/// The slice-4c battery: every narrowing shape. The MUST-narrow side
+/// (arm, else-arm, each early-exit kind, nested frames, ipairs value
+/// variables, the propagation of narrowed types into params) and the
+/// must-NOT-narrow side (or/and chains, elseif arms, while/repeat
+/// bodies, fields and index expressions, non-Opt slots, function
+/// boundaries, user `exit` fields) — each pinned with the exact
+/// diagnostics Rust emits (the suppressed IR0604s are as much the
+/// contract as the kept ones).
+#[test]
+fn diff_4c_battery() {
+    let dir = Dir::new("battery4c");
+    install_driver(&dir, "check-driver.ir");
+    let cases: Vec<(&str, String)> = vec![
+        // ---- arms ----
+        // the basic then-arm: x narrows to int, no diagnostic
+        (
+            "arm-basic",
+            "local x: int? = nil\nif x ~= nil then\n    local a = x + 1\n    print(a)\nend\n".into(),
+        ),
+        // operand order: nil on the left narrows the right var
+        (
+            "arm-reversed",
+            "local x: int? = nil\nif nil ~= x then\n    local a = x + 1\n    print(a)\nend\n".into(),
+        ),
+        // one `not` unwrap by double inversion
+        (
+            "arm-not-eq",
+            "local x: int? = nil\nif not (x == nil) then\n    local a = x + 1\n    print(a)\nend\n".into(),
+        ),
+        // the then-arm of `x == nil` knows nothing (x IS nil there):
+        // the IR0604 stays
+        (
+            "arm-eq-nil-side",
+            "local x: int? = nil\nif x == nil then\n    local a = x + 1\nend\n".into(),
+        ),
+        // the else arm narrows on the inverse of the condition
+        (
+            "else-of-eq",
+            "local x: int? = nil\nif x == nil then\n    print(\"nil\")\nelse\n    local a = x + 1\nend\n".into(),
+        ),
+        // ...and the else arm of `x ~= nil` is the nil side: no narrow
+        (
+            "else-of-ne",
+            "local x: int? = nil\nif x ~= nil then\n    print(\"some\")\nelse\n    local a = x + 1\nend\n".into(),
+        ),
+        // `not (x ~= nil)` then-arm is the nil side
+        (
+            "arm-not-ne",
+            "local x: int? = nil\nif not (x ~= nil) then\n    local a = x + 1\nend\n".into(),
+        ),
+        // ---- must NOT narrow: shapes ----
+        // or-chains and and-chains narrow nothing
+        (
+            "or-chain-no",
+            "local x: int? = nil\nif x ~= nil or x == 5 then\n    local a = x + 1\nend\n".into(),
+        ),
+        (
+            "and-chain-no",
+            "local x: int? = nil\nif x ~= nil and x > 2 then\n    local a = x + 1\nend\n".into(),
+        ),
+        // elseif arms never narrow (only arm 0)
+        (
+            "elseif-no",
+            "local x: int? = nil\nif 1 == 2 then\n    print(\"a\")\nelseif x ~= nil then\n    local a = x + 1\nend\n".into(),
+        ),
+        // the else arm of an if with elseifs narrows on the inverse of
+        // the FIRST condition (sound: reaching else means arm 0 was
+        // false) — even though the elseif was in between
+        (
+            "else-with-elseif",
+            "local x: int? = nil\nif x == nil then\n    print(\"n\")\nelseif 1 == 2 then\n    print(\"e\")\nelse\n    local a = x + 1\nend\n".into(),
+        ),
+        // while bodies and repeat bodies never narrow
+        (
+            "while-no",
+            "local x: int? = nil\nwhile x ~= nil do\n    local a = x + 1\n    break\nend\n".into(),
+        ),
+        (
+            "repeat-no",
+            "local x: int? = 1\nrepeat\n    x += 0\nuntil x == nil\nprint(x)\n".into(),
+        ),
+        // fields and index expressions are not narrowable (only plain
+        // vars): the IR0604s stay
+        (
+            "field-no",
+            "local t = { f = 1 }\nif t.f ~= nil then\n    local a = t.f\n    print(a)\nend\n".into(),
+        ),
+        (
+            "index-no",
+            "local xs = { 1 }\nif xs[1] ~= nil then\n    local a = xs[1] + 1\n    print(a)\nend\n".into(),
+        ),
+        // a non-Opt slot has nothing to narrow (int ~= nil: fine, no
+        // change, no crash)
+        (
+            "non-opt-no",
+            "local i = 1\nif i ~= nil then\n    local a = i + 1\n    print(a)\nend\n".into(),
+        ),
+        // ---- early-exit guards: every exit kind ----
+        // the lib.rs battery, verbatim
+        (
+            "guard-return",
+            "local xs = { 1, 2 }\nlocal v = xs[3]\nif v == nil then\n    return\nend\nprint(v + 1)\n".into(),
+        ),
+        // a trailing `return <value>` is a Block::ret — narrows the
+        // same way, and the trailing `return v * 2` is checked while
+        // the frame is still held
+        (
+            "guard-return-value",
+            "function first_or(xs: int[]): int\n    local v = xs[3]\n    if v == nil then\n        return -1\n    end\n    return v * 2\nend\nprint(first_or({ 1, 2 }))\n".into(),
+        ),
+        // os.exit never returns (the REAL std one)
+        (
+            "guard-os-exit",
+            "local xs = { 1, 2 }\nlocal v = xs[3]\nif v == nil then\n    os.exit(3)\nend\nprint(v + 1)\n".into(),
+        ),
+        // break/continue guards narrow the rest of the loop body
+        (
+            "guard-break",
+            "local xs = { 1, 2 }\nlocal i = 1\nwhile i <= 3 do\n    local v = xs[i]\n    if v == nil then\n        break\n    end\n    print(v + 1)\n    i += 1\nend\n".into(),
+        ),
+        (
+            "guard-continue",
+            "local xs = { 1, 2 }\nlocal sum = 0\nfor j = 1, 4 do\n    local v = xs[j]\n    if v == nil then\n        continue\n    end\n    sum += v\nend\nprint(sum)\n".into(),
+        ),
+        // a guard that only prints narrows nothing (IR0604 stays)
+        (
+            "guard-non-exiting",
+            "local xs = { 1, 2 }\nlocal v = xs[3]\nif v == nil then\n    print(\"nil\")\nend\nprint(v + 1)\n".into(),
+        ),
+        // a user record field named `exit` is NOT os.exit: no narrow,
+        // IR0304 on the call, IR0604 after it
+        (
+            "guard-user-exit-field",
+            "local os = { exit = 1 }\nlocal x: int? = nil\nif x == nil then\n    os.exit(3)\nend\nprint(x + 1)\n".into(),
+        ),
+        // a local function named exit is not os.exit either
+        (
+            "guard-local-exit-fn",
+            "local function exit()\n    return 1\nend\nlocal x: int? = nil\nif x == nil then\n    exit()\nend\nprint(x + 1)\n".into(),
+        ),
+        // a guard whose arm condition is x ~= nil proves x IS nil
+        // after it — Opt stays, nothing narrows
+        (
+            "guard-neq-arm",
+            "local x: int? = nil\nif x ~= nil then\n    return\nend\nprint(x + 1)\n".into(),
+        ),
+        // two guards in a row: both frames live for the rest
+        (
+            "guard-two-vars",
+            "local x: int? = nil\nlocal y: int? = nil\nif x == nil then\n    return\nend\nif y == nil then\n    return\nend\nprint(x + y)\n".into(),
+        ),
+        // a guard INSIDE an if arm narrows the rest of that arm
+        (
+            "guard-inside-arm",
+            "local x: int? = nil\nlocal y: int? = nil\nif x ~= nil then\n    if y == nil then\n        return\n    end\n    print(x + y)\nend\n".into(),
+        ),
+        // ---- invalidation ----
+        // assignment after the guard: the new value may be nil again
+        (
+            "invalidate-assign-after",
+            "local xs = { 1, 2 }\nlocal v = xs[3]\nif v == nil then\n    return\nend\nv = xs[3]\nprint(v + 1)\n".into(),
+        ),
+        // assignment inside the arm: the frame entry leaves
+        (
+            "invalidate-assign-in-arm",
+            "local x: int? = nil\nif x ~= nil then\n    x = nil\n    local a = x + 1\nend\n".into(),
+        ),
+        // assignment in ONE branch after a guard clears it too (the
+        // clear is unconditional at the assign statement)
+        (
+            "invalidate-assign-in-branch",
+            "local y: int? = nil\nif y == nil then\n    return\nend\nif 1 == 2 then\n    y = nil\nend\nprint(y + 1)\n".into(),
+        ),
+        // a call between guard and use does NOT invalidate (Rust
+        // clears on assignment and re-declaration only)
+        (
+            "no-invalidate-on-call",
+            "function maybe()\n    return 1\nend\nlocal x: int? = nil\nif x == nil then\n    return\nend\nmaybe()\nlocal a = x + 1\nprint(a)\n".into(),
+        ),
+        // a second top-level `local v` re-binds the used global slot:
+        // the new value's Opt-ness wins (lib.rs)
+        (
+            "invalidate-redeclare",
+            "local xs = { 1, 2 }\nlocal v = xs[3]\nif v == nil then\n    return\nend\nlocal v = xs[2]\nprint(v + 1)\n".into(),
+        ),
+        // shadowing INSIDE the arm re-binds the main-chunk global slot
+        // (main-chunk locals are hoisted globals) and clears the frame
+        (
+            "invalidate-shadow-in-arm",
+            "local x: int? = nil\nif x ~= nil then\n    local x = tonumber(\"9\")\n    local a = x + 1\n    print(a)\nend\n".into(),
+        ),
+        // a shadowing local in a FUNCTION is a fresh slot: the outer
+        // param's narrowing is untouched
+        (
+            "shadow-fresh-slot-in-fn",
+            "function f(x: int?)\n    if x == nil then\n        return 0\n    end\n    if 1 == 2 then\n        local x = nil\n    end\n    return x + 1\nend\nprint(f(1))\n".into(),
+        ),
+        // ---- frames and nesting ----
+        // innermost frame wins; outer frames stay live after the inner
+        (
+            "nested-frames",
+            "local x: int? = nil\nlocal y: int? = nil\nif x ~= nil then\n    if y ~= nil then\n        print(x + y)\n    end\n    print(x + 1)\n    print(y + 1)\nend\n".into(),
+        ),
+        // the arm's frame is gone after the arm ends (the use after
+        // the `end` is un-narrowed)
+        (
+            "frame-ends-with-arm",
+            "local x: int? = nil\nif x ~= nil then\n    print(x + 1)\nend\nprint(x + 1)\n".into(),
+        ),
+        // ---- function boundaries ----
+        // narrowing inside a module-level function: the param's guard
+        // narrows the rest of ITS body, the trailing return included
+        (
+            "fn-param-guard",
+            "function g(x: int?)\n    if x == nil then\n        return 0\n    end\n    return x + 1\nend\nprint(g(2))\n".into(),
+        ),
+        // a local function's body sees its own params narrowed the
+        // same way (empty starting scope, same machinery)
+        (
+            "local-fn-param-guard",
+            "local function g(x: int?)\n    if x == nil then\n        return 0\n    end\n    return x + 1\nend\nprint(g(2))\n".into(),
+        ),
+        // narrowing does not cross INTO a local function declared
+        // inside an arm: its body starts from an empty scope (the
+        // outer names are not even visible — IR0101)
+        (
+            "local-fn-in-arm-boundary",
+            "local x: int? = nil\nif x ~= nil then\n    local function inner()\n        return x + 1\n    end\n    inner()\nend\n".into(),
+        ),
+        // ---- ipairs value variables ----
+        // int[] elements narrow to int (the classic nil-safety shape)
+        (
+            "ipairs-int",
+            "local xs = { 1, 2 }\nfor i, v in ipairs(xs) do\n    print(v + 1)\nend\n".into(),
+        ),
+        // int?[] elements narrow to int? — still not int (IR0604)
+        (
+            "ipairs-opt-elem",
+            "local ws: int?[] = { nil }\nfor i, w in ipairs(ws) do\n    local b = w + 1\nend\n".into(),
+        ),
+        // unknown-typed iterables narrow nothing
+        (
+            "ipairs-unknown",
+            "function head(xs)\n    for i, v in ipairs(xs) do\n        return v\n    end\n    return nil\nend\nprint(head({ 1 }))\n".into(),
+        ),
+        // assigning the value variable inside the body invalidates
+        // its narrowing for the rest of the body
+        (
+            "ipairs-assign-invalidates",
+            "local xs = { 1, 2 }\nfor i, v in ipairs(xs) do\n    v = xs[3]\n    print(v + 1)\nend\n".into(),
+        ),
+        // ---- narrowing's reach through the fixpoint ----
+        // a narrowed argument's type propagates into an Unknown param
+        (
+            "narrowed-arg-propagates",
+            "function add(a, b)\n    return a + b\nend\nlocal x: int? = nil\nif x == nil then\n    return\nend\nprint(add(x, 2))\n".into(),
+        ),
+        // a narrowed string? receiver gets the string method sugar
+        // inside the arm (the UNGUARDED call after it is the 4d std
+        // shape — filtered by the harness on the oracle side)
+        (
+            "narrowed-string-method",
+            "local s: string? = nil\nif s ~= nil then\n    local t = s:upper()\n    print(t)\nend\n".into(),
+        ),
+        // a narrowed record value (an Opt record from array indexing):
+        // field reads inside the arm are fine, the slot stays Opt
+        (
+            "narrowed-record-use",
+            "local rs = { { a = 1 } }\nlocal r = rs[1]\nif r ~= nil then\n    print(r.a + 1)\nend\nprint(r)\n".into(),
+        ),
+        // the mid-block return quirk under a guard: an arm return
+        // followed by dead code does not collect a ret type, narrowed
+        // or not (f's ret stays int from `return 3`)
+        (
+            "guard-midblock-ret-quirk",
+            "function f(x: int?)\n    if x == nil then\n        return\n    end\n    if 1 == 2 then\n        return x + 1\n        print(\"dead\")\n    end\n    return 3\nend\nprint(f(1))\n".into(),
+        ),
+        // global narrowing in the main chunk with a second global
+        // narrowed through a chain of guards
+        (
+            "global-guard-chain",
+            "local a: int? = nil\nlocal b: int? = nil\nif a == nil then\n    if b == nil then\n        return\n    end\n    print(b + 1)\nend\nprint(a + b)\n".into(),
+        ),
+    ];
+    for (name, body) in &cases {
+        diff_case(&dir, &format!("battery4c/{name}"), body);
+    }
+    eprintln!("stage4/battery4c: {} cases ok (3 tiers each)", cases.len());
+}
+
 /// The self-referential check: the .ir analyzer analyzing ITS OWN
 /// source (compiler/analyze.ir and its whole module graph — parser,
 /// lexer, token, ast, span, diag, stdfn, ty, modules), native tier
 /// only with explicit budgets (the 4a numbers: the interpreters need
 /// tens of millions of steps at this size). The input narrows (its
-/// funnel helpers guard `if v ~= nil then`), so the types dump is
-/// compared on its resolutions section until 4c — exactly like any
-/// other narrowing input; the resolve dump is compared in full.
+/// funnel helpers guard `if v ~= nil then`) — since 4c the comparison
+/// is TOTAL: both dumps in full, byte for byte, narrowed rows
+/// included.
 #[test]
 fn diff_analyzer_on_itself() {
     let dir = Dir::new("selfcheck");
@@ -1712,12 +1731,13 @@ fn diff_analyzer_on_itself() {
     dir.write("case.ir", &src);
     let o_res = oracle(&dir, "resolve-stable");
     let o_typ = oracle(&dir, "types-stable");
-    let regions = narrowing_regions(&src);
-    let has_narrowing = !regions.is_empty();
-    assert!(has_narrowing, "the analyzer's own source must still narrow");
-    let pos = pos_index(&src);
-    let (oracle_err_kept, _, _) =
-        keep_4ab_stderr(&o_res.stderr, &regions, &pos, has_narrowing);
+    // the input narrows: its funnel helpers guard `if v ~= nil`, and
+    // the 4c port must agree with Rust on every narrowed row
+    assert!(
+        o_typ.stdout.lines().any(|l| l.starts_with("TY ") && l.ends_with(" int")),
+        "the analyzer's own source must still produce narrowed rows"
+    );
+    let (oracle_err_kept, _, _) = keep_implemented_stderr(&o_res.stderr);
     let n = {
         let mut c = Command::new(native_driver());
         c.arg("case.ir")
@@ -1725,23 +1745,12 @@ fn diff_analyzer_on_itself() {
             .env("IRR_MAX_DEPTH", "16384");
         run(&mut c)
     };
-    compare_one_tier(
-        "selfcheck",
-        "native",
-        &n,
-        &o_res,
-        &o_typ,
-        &regions,
-        &pos,
-        has_narrowing,
-        &oracle_err_kept,
-    );
+    compare_one_tier("selfcheck", "native", &n, &o_res, &o_typ, &oracle_err_kept);
     eprintln!(
-        "stage4/self-check: compiler/analyze.ir ({} lines, {} res rows, {} ty rows, narrowing regions: {}) byte-identical on native",
+        "stage4/self-check: compiler/analyze.ir ({} lines, {} res rows, {} ty rows — narrowing included) byte-identical on native",
         src.lines().count(),
         o_res.stdout.lines().filter(|l| l.starts_with("RES ")).count(),
         o_typ.stdout.lines().filter(|l| l.starts_with("TY ")).count(),
-        regions.len(),
     );
 }
 
@@ -1871,6 +1880,83 @@ fn harness_detects_single_row_divergence() {
         o3.stdout, o_res.stdout,
         "a length-changing input edit produced an identical resolve dump"
     );
+
+    // ---- the narrowing mutation check (4c): a NARROWING input, and
+    // tampering with exactly the rows narrowing produces ----
+    let nsrc = "local xs = { 1, 2 }\nlocal v = xs[3]\nif v == nil then\n    return\nend\nprint(v + 1)\n";
+    dir.write("case.ir", nsrc);
+    let no_res = oracle(&dir, "resolve-stable");
+    let no_typ = oracle(&dir, "types-stable");
+    let nt = driver_tree(&dir, "check-driver.ir");
+    let nsplit = nt.stdout.find("\ntypes ").map(|i| i + 1).expect("types header");
+    assert_eq!(&nt.stdout[..nsplit], no_res.stdout, "narrowing sanity: resolve");
+    assert_eq!(&nt.stdout[nsplit..], no_typ.stdout, "narrowing sanity: types");
+    assert_eq!(nt.stderr, no_res.stderr, "narrowing sanity: stderr");
+    // the input must actually narrow: v's use after the guard is int,
+    // while the slot stays int?
+    assert!(
+        no_typ.stdout.lines().any(|l| l.starts_with("TY ") && l.ends_with(" int")),
+        "the narrowing case lost its narrowed rows:\n{}",
+        no_typ.stdout
+    );
+    assert!(no_typ.stdout.contains("GLOBAL 1 26 27 v int?"), "{}", no_typ.stdout);
+    let mut ntampered: Vec<(&str, String, bool)> = Vec::new();
+    {
+        // flip the NARROWED row (the int at the use) back to the
+        // declared type — exactly the row a narrow-less port would emit
+        let mut v: Vec<String> = no_typ.stdout.lines().map(|s| s.to_string()).collect();
+        let idx = v
+            .iter()
+            .position(|l| l.starts_with("TY ") && l.ends_with(" int"))
+            .expect("the narrowed row");
+        v[idx] = v[idx].replace(" int", " int?");
+        ntampered.push(("narrowed row un-narrowed", v.join("\n") + "\n", false));
+    }
+    {
+        // flip the declared slot's type (the GLOBAL row keeps int?)
+        let mut v: Vec<String> = no_typ.stdout.lines().map(|s| s.to_string()).collect();
+        let idx = v
+            .iter()
+            .position(|l| l.starts_with("GLOBAL 1 26 27 v int?"))
+            .expect("the slot row");
+        v[idx] = v[idx].replace(" int?", " int");
+        ntampered.push(("declared slot narrowed", v.join("\n") + "\n", false));
+    }
+    {
+        // invent the IR0604 a narrow-less port would emit (v + 1 with
+        // v still int?)
+        let mut e = nt.stderr.clone();
+        e.push_str("error[IR0604]: `+` cannot be applied to int? and int\n");
+        e.push_str("  --> case.ir:6:7\n");
+        ntampered.push(("a suppressed IR0604 invented", e, true));
+    }
+    for (what, fake, is_stderr) in &ntampered {
+        let caught = if *is_stderr {
+            fake != &nt.stderr
+        } else {
+            fake != &no_res.stdout && fake != &no_typ.stdout
+        };
+        assert!(caught, "harness blind spot (narrowing): {what} was NOT detected");
+    }
+    // end-to-end: flip the guard's sense (== to ~=) and the narrowing
+    // must vanish — the types dump and the diagnostics both move
+    let flipped = nsrc.replacen("if v == nil then", "if v ~= nil then", 1);
+    dir.write("case.ir", &flipped);
+    let f_res = oracle(&dir, "resolve-stable");
+    let f_typ = oracle(&dir, "types-stable");
+    let f_tree = driver_tree(&dir, "check-driver.ir");
+    let fs = f_tree.stdout.find("\ntypes ").map(|i| i + 1).expect("types header");
+    assert_eq!(&f_tree.stdout[..fs], f_res.stdout, "the flipped guard must still pass");
+    assert_eq!(&f_tree.stdout[fs..], f_typ.stdout, "the flipped guard must still pass");
+    assert_ne!(
+        f_typ.stdout, no_typ.stdout,
+        "flipping the guard's sense produced an identical types dump"
+    );
+    assert!(
+        f_res.stderr.contains("error["),
+        "sanity: the flipped guard must error (v is the nil side now)"
+    );
+    assert_ne!(f_res.stderr, no_res.stderr, "the flipped guard's diagnostics moved");
 }
 
 // ---------------------------------------------------------------------------
@@ -1880,13 +1966,11 @@ fn harness_detects_single_row_divergence() {
 /// The repo's biggest source file (106 KB, 25,500 tokens, 2,904 AST
 /// nodes, 1,711 diagnostics through `ir check` — 579 of them IR0101,
 /// each with a closest() scan over the scope names; 1,014 type rows)
-/// through the whole 4a+4b differential on the NATIVE tier, both
-/// dumps and the full rendered stderr byte-identical (the recovered
-/// Rust source contains no narrowing regions, so nothing is
-/// filtered). The interpreters skip it (the Stage 3 numbers: the
-/// parser alone needs ~8-10M steps there; the analyzer adds its own
-/// passes) — native-only, exactly like Stage 3, with an explicit
-/// depth budget via IRR_MAX_DEPTH.
+/// through the whole 4a+4b+4c differential on the NATIVE tier, both
+/// dumps and the full rendered stderr byte-identical. The interpreters
+/// skip it (the Stage 3 numbers: the parser alone needs ~8-10M steps
+/// there; the analyzer adds its own passes) — native-only, exactly
+/// like Stage 3, with an explicit depth budget via IRR_MAX_DEPTH.
 #[test]
 fn diff_biggest_source_file() {
     let dir = Dir::new("big");
@@ -1905,12 +1989,6 @@ fn diff_biggest_source_file() {
     assert!(
         o_typ.stdout.lines().filter(|l| l.starts_with("TY ")).count() > 900,
         "type rows shrank"
-    );
-    let regions = narrowing_regions(&src);
-    assert!(
-        regions.is_empty(),
-        "the big file unexpectedly narrows: {:?}",
-        &regions[..regions.len().min(4)]
     );
     let n = {
         let mut c = Command::new(native_driver());
@@ -1958,9 +2036,6 @@ fn diff_fuzz_mutations() {
     }
     eprintln!("stage4/mutations: 60 cases ok (3 tiers each)");
 }
-
-// ---------------------------------------------------------------------------
-// Mutation check: the harness must catch a single diverging row
 
 /// The module battery: every slice-4a module behavior — expansion,
 /// renaming, memoization, cycles, load failures, no-exports, nested
