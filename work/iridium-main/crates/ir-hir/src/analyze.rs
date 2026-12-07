@@ -801,7 +801,32 @@ fn check_stmt(cx: &mut Cx, stmt: &a::Stmt) {
                                         break;
                                     }
                                 }
-                                Res::Global(idx.unwrap_or(cx.globals.len()))
+                                let idx = match idx {
+                                    Some(i) => i,
+                                    // A `local function` nested in a block
+                                    // (an if arm, a loop body) was never
+                                    // hoisted, so the final rounds' globals
+                                    // truncation removed its round-1 row:
+                                    // re-declare the binding as a fresh
+                                    // global so the index is valid — the
+                                    // same fresh-row push the local path
+                                    // above does. (The old fallback
+                                    // `Global(globals.len())` indexed one
+                                    // past the end and panicked at the
+                                    // call site.)
+                                    None => {
+                                        let i = cx.globals.len();
+                                        cx.globals.push(LocalInfo {
+                                            name: n.name.clone(),
+                                            ty: Ty::Func(existing),
+                                            span: n.span,
+                                            mode: Mode::Read,
+                                            is_param: false,
+                                        });
+                                        i
+                                    }
+                                };
+                                Res::Global(idx)
                             }
                         };
                         cx.set_res(n.span, res.clone());

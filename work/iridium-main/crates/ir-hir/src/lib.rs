@@ -509,6 +509,38 @@ mod tests {
         assert!(codes(&d).contains(&code::BAD_OPERATION), "{d:#?}");
     }
 
+    /// A `local function` nested in a BLOCK (an if arm) is not hoisted,
+    /// so the final analysis rounds' globals truncation drops its
+    /// round-1 global row. The re-declare path used to fall back to
+    /// `Global(globals.len())` — one past the end — and the call site's
+    /// `globals[idx]` panicked (an ICE found by the slice-4c battery:
+    /// `local-fn-in-arm-boundary`). It must re-declare a fresh global.
+    #[test]
+    fn arm_nested_local_function_redeclares_cleanly() {
+        // clean: the call typechecks, no diagnostics, no panic
+        let src = "local x: int? = nil\nif x ~= nil then\n    local function inner()\n        return 1\n    end\n    inner()\nend\n";
+        let (a, d) = run(src);
+        assert!(d.is_empty(), "{d:#?}");
+        // the binding resolves to a valid global row (the fresh push)
+        assert!(
+            a.resolutions.values().all(|r| match r {
+                Res::Global(i) => *i < a.program.globals.len(),
+                _ => true,
+            }),
+            "a resolution points past the globals table: {:?}",
+            a.resolutions
+        );
+        // the body sees an empty scope: the outer x is undefined there
+        let src = "local x: int? = nil\nif x ~= nil then\n    local function inner()\n        return x + 1\n    end\n    inner()\nend\n";
+        let (_, d) = run(src);
+        assert!(codes(&d).contains(&code::UNDEFINED_VARIABLE), "{d:#?}");
+        // the same shape inside a FUNCTION body (the local path, which
+        // always pushed a fresh row — must keep working)
+        let src = "function f(x: int?)\n    if x ~= nil then\n        local function inner()\n            return 2\n        end\n        return inner()\n    end\n    return 0\nend\nprint(f(1))\n";
+        let (_, d) = run(src);
+        assert!(d.is_empty(), "{d:#?}");
+    }
+
     // ---- SPEC §4: reassignment keeps the declared record shape ----
 
     /// Reassigning a record local to a record with different fields is

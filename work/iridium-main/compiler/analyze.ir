@@ -2203,9 +2203,14 @@ function check_local(an, p, stmt: int)
                 else
                     local grow = glob_find_by_key(an, P.file_of(p, nm), P.lo_of(p, nm), P.hi_of(p, nm))
                     if grow == 0 then
-                        -- the hoisted global always carries this span
-                        -- (Rust's dead fallback: Global(len), no push)
-                        grow = glob_count(an)
+                        -- a `local function` nested in a block is not
+                        -- hoisted, so the final rounds' globals truncation
+                        -- dropped its round-1 row: re-declare the binding
+                        -- as a FRESH global so the index is valid (the
+                        -- same fresh-row push the local path above does;
+                        -- Rust's old `Global(len)` fallback indexed one
+                        -- past the end — an ICE the 4c battery found)
+                        grow = glob_push(an, name, P.file_of(p, nm), P.lo_of(p, nm), P.hi_of(p, nm), TY.ty_func(an.t, key_fid))
                     end
                     res = res_global(grow)
                 end
