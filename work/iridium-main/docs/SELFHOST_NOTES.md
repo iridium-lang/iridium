@@ -1020,3 +1020,36 @@ Performance (this container, native, debug build): the mir-self run
 (lowering + printing each compiler source through the self-hosted
 front end) 158 s for 12 files; mir.ir's own MIR is 38.9k lines.
 Battery 72 s, UI corpus 205 s, examples 58 s, fuzz 120 cases 376 s.
+
+## Slice 4e-2 — the MIR ownership analyses, self-hosted (in progress)
+
+The slice ports analysis.rs's first two analyses (definite
+initialization IR0390 + partial moves IR0384-MIR) as
+compiler/miran.ir over mir.ir's arena, wires them into both
+differential drivers behind the CLI's clean-front-end gate, removes
+the two codes from the harness filter (IR0384 is split by message:
+the MIR half "… is missing …" is compared in full, the HIR half
+"was already moved" stays 4f-filtered), and shrinks `irc`'s handover
+set accordingly.
+
+Preparing the port surfaced a 4e-1 latent bug class the --emit=mir
+printer could never see: **four statement spans were the wrong AST
+node's** — GetField carried the field NAME's span (lower.rs:657 uses
+the whole `base.field` expr), GetIndex the index child's (lower.rs
+uses the `base[index]` expr), SetField/SetIndex in assign_one the
+name/index child's (lower.rs uses the target expr's own span). The
+printer never renders spans, so 4e-1's byte-diff was blind to them;
+the 4e-2 move-site labels ("`r.tags` was moved here" underlining
+`r.tags`, not `tags`) made every one of the four visible on the
+first partial-move probe. Fixed in mir.ir against lower.rs's
+destructures; pinned by the battery's move-site cases.
+
+The second 4e-1 correction: **lower_program now returns the whole
+lowering context `c`, not `c.m`** — it consumes an/p into c (the
+documented last-use contract), so the analyses read `lc.m` and the
+ty arena `lc.an.t` back off the context instead of taking the raw
+analyzer record (passing `an` after lowering is a use-after-move
+the NATIVE RUNTIME's move check rejects — exit 101 IR0382 with the
+decl span; the static moveck does not see record-capture moves, the
+runtime is the backstop). Stage 5's interpreter port needs an/p
+after lowering too — the context return is the lasting shape.

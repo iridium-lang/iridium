@@ -1242,9 +1242,12 @@ function b_expr_to_place(c, b, e: int): int
         end
         local bp = b_expr_to_place(c, b, base)
         local out = slots_temp(c, b, ty_of_node(c, b, e))
-        local file = P.file_of(p, fspan)
-        local lo = P.lo_of(p, fspan)
-        local hi = P.hi_of(p, fspan)
+        -- the stmt span is the FIELD EXPR's span (lower.rs:653 —
+        -- `span: *span`), not the field name's; the 4e-2 analyses'
+        -- move-site labels render it
+        local file = P.file_of(p, e)
+        local lo = P.lo_of(p, e)
+        local hi = P.hi_of(p, e)
         b_push_stmt(c, b, ST_GETFIELD, pl_local(m, out), bp, field, 0, 0, 0, 0, 0, 0, 0, 0, file, lo, hi)
         return pl_local(m, out)
     elseif k == KA.INDEX then
@@ -1253,9 +1256,11 @@ function b_expr_to_place(c, b, e: int): int
         local bp = b_expr_to_place(c, b, base)
         local idx = b_expr(c, b, index)
         local out = slots_temp(c, b, ty_of_node(c, b, e))
-        local file = P.file_of(p, index)
-        local lo = P.lo_of(p, index)
-        local hi = P.hi_of(p, index)
+        -- the stmt span is the INDEX EXPR's span (lower.rs:665), not
+        -- the index child's
+        local file = P.file_of(p, e)
+        local lo = P.lo_of(p, e)
+        local hi = P.hi_of(p, e)
         b_push_stmt(c, b, ST_GETINDEX, pl_local(m, out), bp, "", idx, 0, 0, 0, 0, 0, 0, 0, file, lo, hi)
         return pl_local(m, out)
     elseif k == KA.CALL then
@@ -1950,17 +1955,20 @@ function b_assign_one(c, b, t: int, v: int)
         local fnode = P.child_b(p, t)
         local bp = b_expr_to_place(c, b, base)
         local value = b_expr(c, b, v)
+        -- the stmt span is the TARGET FIELD EXPR's span (lower.rs:1560
+        -- — the target's own span), not the field name's
         b_push_stmt(c, b, ST_SETFIELD, 0, bp, P.name_text(p, fnode), 0, value,
-                    0, 0, 0, 0, 0, 0, P.file_of(p, fnode), P.lo_of(p, fnode),
-                    P.hi_of(p, fnode))
+                    0, 0, 0, 0, 0, 0, P.file_of(p, t), P.lo_of(p, t),
+                    P.hi_of(p, t))
     elseif k == KA.INDEX then
         local base = P.child_a(p, t)
         local index = P.child_b(p, t)
         local bp = b_expr_to_place(c, b, base)
         local idx = b_expr(c, b, index)
         local value = b_expr(c, b, v)
+        -- the stmt span is the TARGET INDEX EXPR's span (lower.rs:1571)
         b_push_stmt(c, b, ST_SETINDEX, 0, bp, "", idx, value, 0, 0, 0, 0, 0, 0,
-                    P.file_of(p, index), P.lo_of(p, index), P.hi_of(p, index))
+                    P.file_of(p, t), P.lo_of(p, t), P.hi_of(p, t))
     end
 end
 
