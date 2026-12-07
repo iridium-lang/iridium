@@ -28,7 +28,7 @@ and the `.ir` side must run on **all three tiers**:
 | 1.5 | hardening: module memoization, value-field copies, nil-narrowing after early exit, record-shape reassign is an error | done |
 | 2 | `compiler/lexer.ir` (port of crates/ir-lexer) + `ir lex` stable dump + three-tier differential (`tests/stage2.rs`) | done |
 | 3 | `compiler/ast.ir` + `compiler/parser.ir` (port of crates/ir-parser lib.rs + ast.rs) + `ir parse` stable AST dump + differential (`tests/stage3.rs`) | done (6 commits + 2 prep) |
-| 4 | HIR + semantic analysis (`compiler/ty.ir`, `compiler/analyze.ir`, `compiler/modules.ir`, `compiler/stdfn.ir`, `compiler/mir.ir`), `ir check --emit=resolve-stable/types-stable` dumps, differential (`tests/stage4.rs`) | plan approved with amendments (docs/STAGE4_PLAN.md). **4a done**: name resolution, scopes and module expansion. **4b done**: types and inference — `compiler/ty.ir` (the type arena) + the 4b analyzer surface + `ir check --emit=types-stable` + the 4b differential (both dumps, three tiers, 74-case battery, the self-check). Next stop: 4c narrowing, then 4d stdlib validation, then the decision gate on 4e/4f. The Rust analyzer stays the default everywhere; the .ir analysis runs only behind the harness and drivers |
+| 4 | HIR + semantic analysis (`compiler/ty.ir`, `compiler/analyze.ir`, `compiler/modules.ir`, `compiler/stdfn.ir`, `compiler/mir.ir`), `ir check --emit=resolve-stable/types-stable` dumps, differential (`tests/stage4.rs`) | plan approved with amendments (docs/STAGE4_PLAN.md). **4a done**: name resolution, scopes and module expansion. **4b done**: types and inference — `compiler/ty.ir` (the type arena) + the 4b analyzer surface + `ir check --emit=types-stable` + the 4b differential (both dumps, three tiers, 74-case battery, the self-check). **4c done**: flow narrowing (SPEC §2.5), the narrowing-region filter deleted. **4d done**: stdlib call validation (check_std_args, IR0383, the ipairs misuse), the std-shape carve-out deleted — every diagnostic the plan assigns to 4a–4d is now compared in full on all three tiers. **NEXT: the decision gate** (docs/STAGE4_GATE.md) on 4e (MIR lowering + the four analyses) vs stopping at the front-end milestone; 4f (moveck/modes) only after that decision. The Rust analyzer stays the default everywhere; the .ir analysis runs only behind the harness and drivers |
 
 Approvals so far: Stage 1.5 approved Stage 2; Stage 2 approved Stage 3;
 Stage 3 approved Stage 4 scoping; the Stage 4 plan was approved with
@@ -606,3 +606,144 @@ Line counts vs the plan's estimate: the plan said ~500 .ir lines for
 stop-and-report threshold. The under-shoot is structural: the slice
 reused the existing scope machinery, the res table (rt_get_node), and
 the dump paths; only the frame machinery itself was new.
+
+## Stage 4 slice 4d: what exists and how it fits together
+
+Files: stdfn.ir grown 136 -> 330 lines (the arity triple STD_ARITY/
+STD_MIN/STD_MAX with -1 for Rust's usize::MAX, the parameter-shape
+strings — one s/i/o/n/a/y character per DECLARED parameter, Param::
+show, the mutating set — plus accessors), analyze.ir grown 4,060 ->
+4,244 (std_param_accepts = Param::accepts over the type arena,
+std_check_param = the per-argument IR0303, std_check_args = the
+shared arity + shape + temporary check with the method-sugar receiver
+counted as argument 1, the per-diag suggestion slot dsg_* +
+attach_suggest + diag.suggest for IR0383, and the IR0304 ipairs
+misuse). No new oracle: std validation is fully visible through the
+existing dumps (RES `std` rows, TY ret rows) and the rendered stderr.
+
+The 4a+4b+4c+4d surface, precisely: BOTH dumps in full, and stderr
+keeping IR00xx/IR01xx plus IR0001, IR0301-IR0306 (every IR0303 shape
+— user-call, builtin, std arity/param/mutating alike — and the
+IR0304 ipairs misuse included), IR0383 (with its suggestion line,
+rendered after the helps), IR0410, IR0440, IR0604. The ONLY things
+still filtered are the 4e/4f codes: IR0382 and IR0384 (the moveck
+pass — IR0384 has a HIR and a MIR half, both unported), IR0390
+(definite-init), IR0502/IR0503 (iterator invalidation, borrow
+conflicts), IR0510 (never emitted). Exit codes: per-side
+self-consistency only.
+
+Rust quirks ported verbatim (all pinned by the battery):
+- The arity triple is three different numbers: `string.sub` is
+  arity 3 / min 2 / max 3, so sub("abc") says "takes 2 arguments"
+  and sub("a",1,2,3) says "takes 3"; `string.byte` is arity 3 / min
+  1 / max NO CEILING, so byte("a") is legal and byte("a",1,2,3,4)
+  is too; `math.random` is min 1 / max 2.
+- sin/cos/tan DECLARE two Num parameter shapes at arity 1 (Rust's
+  params() table) — an arity error fires before any second-argument
+  shape could matter.
+- Parameters past the declared shapes are NEVER param-checked
+  (params().get(i) is None and the else-branch is empty); only the
+  min/max arity tests bound the variadics.
+- Unknown passes every parameter shape; only the OptInt slot admits
+  Opt/nil — `string.rep("a", xs[1])` with xs[1]: int? is an error
+  ("expects int for argument 2, found int?"), the narrowed form is
+  not.
+- An Opt receiver keeps the method sugar (method_for unwraps one
+  layer): `s:upper()` on a string? is NOT an error, narrowed or not.
+- copy() of Unknown errors ("unknowns are always copied") — Unknown
+  is a copy type; copy(int?) errors too ("int?s are always copied"
+  — Opt of a copy type is copy); arrays are not.
+- IR0383's suggestion: Rust replaces the covering span of `copy`
+  and the argument with the argument's lo byte offset AS TEXT (the
+  argument's source text was surely meant). Only the message
+  ("remove the `copy(...)`") renders in the terminal output; the
+  span/insertion/applicability ride along in the new dsg_* slot for
+  the JSON renderer Stage 5 may want.
+- The mutating temporary test matches a CALL node only: `mk():sort()`
+  and `table.sort(mk())` error, a method-call receiver or a literal
+  does not.
+
+Corpus additions: a 77-case 4d battery (45 generated — one per
+StdFn::ALL entry, built from the same pinned tables: min call, full
+shape, one-past-the-shapes extras, min-1, max+1, and a wrong-typed
+argument in every non-Any slot — plus 32 hand-written for the sugar/
+alias/temporary/Opt-nil/narrowing/io-os/results/IR0383-family/
+ipairs/namespace-misuse shapes), and a 4d mutation section (param
+shape renamed, suggestion dropped, copy plural dropped, IR0383 block
+dropped, one-byte input flip).
+
+Harness bug fixed this slice (found while measuring; the test now
+regression-pins it): the self-check wrote its input to the scratch
+ROOT, where `require("./parser")` could not resolve — both sides
+failed the same IR0102 and the comparison only ever covered the
+single file (~7.8k res rows), not the module graph the doc comment
+claimed. The input now lives at compiler/selfcheck-case.ir; the
+expanded graph (~16k res rows, ~25.5k ty rows) is byte-identical on
+the native tier. CORRECTION to the 4b/4c notes: their "4.9 s"/"5.6 s"
+self-check times were single-file numbers; the full-graph run was
+already ~23.4 s at 4c (re-measured on the 4c worktree) and is
+~24.4 s now — 4d's cost over 4c is +4% on a +3%-bigger input, i.e.
+linear, but the self-check's absolute native cost is ~24 s, and it
+will grow with every slice.
+
+Traps met this slice (all resolved, tests pin them):
+- `ir run`'s argument order is `run FILE --backend=... --max-steps
+  =N -- ARGS` — the driver file first, options next, `--` before the
+  program arguments. Getting it wrong fails with "unknown option",
+  and a measurement script that ignores the error reads a stale
+  stderr file and reports nonsense.
+- The interpreter tiers exit 1 on a diagnostics-holding input (the
+  check-driver's os.exit(1)); a step-bisection script must treat
+  only "ran too long"/IR0605 as budget failure, not the exit code.
+- The 4d-generated battery must derive its wrong-arity calls from
+  the SAME pinned tables the .ir side reads (StdFn::ALL), or the
+  battery and the tables can drift apart silently.
+
+## Stage 4d performance numbers (this container)
+
+`crates/ir-hir/src/analyze.rs` as input (106 KB, 2,620 lines, 557
+resolution rows, 1,014 type rows, 1,732 diagnostics) — steps are
+bisected --max-steps minima ("what the run needs"):
+
+| tier | lex | parse | full check |
+|---|---|---|---|
+| `ir check` (Rust oracle) | - | - | 0.019 s |
+| .ir native (best of 5) | 1.41 s | 1.91 s | 3.03 s |
+| .ir tree interpreter | ~4.8M steps | ~8.3M | ~29.7M (12.8 s) |
+| .ir MIR interpreter | ~7.0M steps | ~10.3M | ~28.0M (4.0 s) |
+
+Depth needed: ~660 nested frames (both interpreter tiers; the native
+runs use IRR_MAX_DEPTH=16384). 4d's cost over 4c: +0.03 s native and
++0.0M steps on this input (noise) — the validation is O(args) per
+std call and analyze.rs has almost none.
+
+The self-hosting source as input (compiler/analyze.ir, 4,244 lines,
+whose requires expand the whole graph — ~10k lines of AST, 16,067
+res rows, 25,535 ty rows, clean):
+
+| tier | lex (single file) | parse (single file) | full check (graph expanded) |
+|---|---|---|---|
+| `ir check` (Rust oracle) | - | - | 0.285 s |
+| .ir native (best of 5) | 2.04 s | 2.46 s | 24.32 s |
+| .ir tree interpreter | ~5.3M steps | ~9.2M | ~280M (270-300M bracketed; 117 s at a 300M budget) |
+| .ir MIR interpreter | ~8.0M steps | ~12.0M | ~305M (30 s) |
+
+The interpreters' ~300M steps / 2 minutes put the self-check far
+outside the 5M default budget — it stays native-only in the harness
+(as it always was). The native 24.32 s is the honest full-graph
+number (see the correction above); it is dominated by the multi-round
+fixpoint over the ~10k-line expanded arena, not by 4d (+4% over 4c's
+re-measured 23.4 s).
+
+Line counts vs the plan's estimate: the plan said ~700 .ir lines for
+4d (stdfn tables ~380 + call paths); measured 399 insertions / 26
+deletions (stdfn.ir +204, analyze.ir net +195) — net +373, 47% UNDER
+the estimate, inside the 50% stop-and-report threshold but close to
+it; the under-shoot is because 4b had already paid the shared
+plumbing (arity_err, expr_ty, the res/ty rows, the sugar resolution)
+and 4d's table rows are dense (several values per line). Cumulative
+Stage 4: plan 4a-4d ~6,200 lines, measured 2,927 + 2,519 + 352 +
+373 = 6,171 net new .ir lines — 0.5% under, remarkably on target.
+compiler/ totals 11,056 lines (token 162, span 339, diag 490,
+stdfn 330, ast 286, ty 547, modules 1,001, lexer 1,275, parser
+2,382, analyze 4,244).

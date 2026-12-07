@@ -1,4 +1,70 @@
-## [Unreleased] — Stage 4, slice 4c: the self-hosted flow narrowing
+## [Unreleased] — Stage 4, slice 4d: the self-hosted stdlib call validation
+
+Slice 4d ports stdlib call validation (the plan's docs/
+STAGE4_PLAN.md): every dotted (`string.upper(s)`) and method-sugar
+(`s:upper()`, `xs:append(v)`) std call is now arity- and
+parameter-checked exactly like the Rust analyzer's check_std_args —
+min/max arity (want is min when too few, max when too many, no
+ceiling for the variadic format/char/byte/min/max), per-argument
+parameter shapes (Unknown passes everything; only the optional-int
+slot admits Opt/nil; parameters past the declared shapes are never
+checked), and the mutating-table temporary check
+("`table.sort` needs a variable to modify"). The two builtin misuse
+shapes land too: IR0383 copy-of-copy (with the analyzer's only
+`.suggest()`, "remove the `copy(...)`", carried by a new per-diag
+suggestion slot and rendered after the helps) and the IR0304
+ipairs/pairs misuse. The 4d std-shape carve-out is DELETED from the
+harness: after this slice the differential compares both dumps in
+full plus the full rendered stderr and exit code for everything
+except the documented 4e/4f codes (IR0382/IR0384 the moveck pass,
+IR0390/IR0502/IR0503 the MIR analyses). The stdfn tables — arity
+triple, parameter shapes, Param::show, the mutating set — are pinned
+against Rust's StdFn with exhaustive matches, and carry Rust's quirks
+verbatim (sin/cos/tan declare two Num shapes at arity 1; math.random
+takes 1 or 2; string.byte's min is 1 with no ceiling). The Rust
+analyzer remains the default everywhere.
+
+### Fixed (harness)
+- **The self-check never expanded the analyzer's module graph.**
+  diff_analyzer_on_itself wrote its input to the scratch root, where
+  the analyzer source's `require("./parser")` & co. could not
+  resolve: both sides failed the same IR0102 and stayed
+  byte-identical, so the test passed while comparing only the single
+  file (~7.8k res rows) instead of the whole graph the doc comment
+  claimed. The input now lives at `compiler/selfcheck-case.ir` so the
+  requires expand (~16k res rows, ~25k ty rows), with a row-count
+  assertion pinning the graph's presence. This also corrects the
+  record: the 4b/4c notes' "4.9 s"/"5.6 s" self-check times were
+  single-file measurements; the full-graph run was already ~23 s at
+  4c and is ~24.4 s now.
+
+### Added (4d)
+- **compiler/stdfn.ir** grows the call-validation tables — STD_ARITY/
+  STD_MIN/STD_MAX (-1 for Rust's usize::MAX), the parameter-shape
+  strings (s/i/o/n/a/y per declared parameter), Param::show, and the
+  mutating set — with accessors, all pinned by the extended
+  stage4-tables driver against `StdFn::arity/min_arity/max_arity/
+  params/Param::show` and the mutating `matches!`.
+- **compiler/analyze.ir** grows std_check_args (the shared arity +
+  parameter-shape + temporary check; a method-sugar receiver is
+  argument 1 of the same total shape), std_param_accepts
+  (Param::accepts over the type arena), the per-diag suggestion slot
+  (attach_suggest + diag.suggest, IR0383's "remove the `copy(...)`"
+  rendered after the helps like Rust), and the IR0304 ipairs misuse
+  diagnostic.
+- **A 77-case 4d battery** (three tiers each): a generated half
+  walking StdFn::ALL — per function, the min-arity call, the
+  full-shape call, one-past-the-shapes extras, min-1/max+1 arity
+  errors, and a wrong-typed argument in every non-Any slot — plus a
+  hand-written half for sugar receivers as argument 1, the append
+  alias, temporary receivers, Opt/nil against non-optional slots,
+  narrowed optional receivers, io/os end to end, results fed into
+  further expressions, the IR0383 family (Unknown and Opt included),
+  ipairs misuse, and namespace misuse. The mutation check grows a 4d
+  section (param shape renamed, suggestion line dropped, copy plural
+  dropped, IR0383 block dropped, one-byte input flip).
+
+## Stage 4, slice 4c: the self-hosted flow narrowing
 
 Slice 4c ports flow narrowing (SPEC §2.5, the plan's docs/
 STAGE4_PLAN.md): the narrow-frame machinery in compiler/analyze.ir —
