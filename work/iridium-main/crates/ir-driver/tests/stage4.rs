@@ -350,6 +350,15 @@ fn oracle(dir: &Dir, emit: &str) -> RunOut {
     run(&mut c)
 }
 
+/// The oracle on an arbitrary input path inside the scratch dir (the
+/// self-check's input lives in compiler/ so its requires resolve).
+fn oracle_file(dir: &Dir, file: &str, emit: &str) -> RunOut {
+    let mut c = Command::new(ir_binary());
+    c.args(["check", file, &format!("--emit={emit}")])
+        .current_dir(dir.path());
+    run(&mut c)
+}
+
 /// Build the native check driver once per test-binary run.
 fn native_driver() -> PathBuf {
     use std::sync::OnceLock;
@@ -1997,39 +2006,53 @@ fn diff_4d_battery() {
 }
 
 /// The self-referential check: the .ir analyzer analyzing ITS OWN
-/// source (compiler/analyze.ir and its whole module graph — parser,
-/// lexer, token, ast, span, diag, stdfn, ty, modules), native tier
-/// only with explicit budgets (the 4a numbers: the interpreters need
-/// tens of millions of steps at this size). The input narrows (its
-/// funnel helpers guard `if v ~= nil then`) — since 4c the comparison
-/// is TOTAL: both dumps in full, byte for byte, narrowed rows
-/// included.
+/// source — compiler/analyze.ir TOGETHER WITH its whole module graph
+/// (the input's `require("./parser")` & co. expand parser.ir, lexer.ir,
+/// token.ir, span.ir, ast.ir, diag.ir, stdfn.ir, ty.ir into the same
+/// analysis arena; ~10 k lines of AST), native tier only with explicit
+/// budgets (the interpreters need tens of millions of steps at this
+/// size). The input narrows (its funnel helpers guard `if v ~= nil
+/// then`) and, since 4d, is full of std calls (string.sub in stdfn.ir,
+/// table.insert everywhere) — both compared in full. The input is
+/// written INTO the compiler directory (as `compiler/selfcheck-case.ir`,
+/// a copy of analyze.ir) so its relative requires actually resolve:
+/// writing it to the scratch root silently skipped the whole expansion
+/// (both sides failing the same IR0102 — byte-identical, but testing
+/// only the single file; found and fixed in 4d).
 #[test]
 fn diff_analyzer_on_itself() {
     let dir = Dir::new("selfcheck");
     install_driver(&dir, "check-driver.ir");
     let src =
         std::fs::read_to_string(repo_root().join("compiler/analyze.ir")).expect("analyze.ir");
-    dir.write("case.ir", &src);
-    let o_res = oracle(&dir, "resolve-stable");
-    let o_typ = oracle(&dir, "types-stable");
+    dir.write("compiler/selfcheck-case.ir", &src);
+    let o_res = oracle_file(&dir, "compiler/selfcheck-case.ir", "resolve-stable");
+    let o_typ = oracle_file(&dir, "compiler/selfcheck-case.ir", "types-stable");
     // the input narrows: its funnel helpers guard `if v ~= nil`, and
     // the 4c port must agree with Rust on every narrowed row
     assert!(
         o_typ.stdout.lines().any(|l| l.starts_with("TY ") && l.ends_with(" int")),
         "the analyzer's own source must still produce narrowed rows"
     );
+    // ...and its graph must actually have expanded (the harness bug
+    // this test once had: a failed require left a single-file arena at
+    // ~7.8k rows; the expanded graph is ~16k)
+    assert!(
+        o_res.stdout.lines().filter(|l| l.starts_with("RES ")).count() > 14_000,
+        "the self-check lost its module graph ({} res rows)",
+        o_res.stdout.lines().filter(|l| l.starts_with("RES ")).count()
+    );
     let (oracle_err_kept, _, _) = keep_implemented_stderr(&o_res.stderr);
     let n = {
         let mut c = Command::new(native_driver());
-        c.arg("case.ir")
+        c.arg("compiler/selfcheck-case.ir")
             .current_dir(dir.path())
             .env("IRR_MAX_DEPTH", "16384");
         run(&mut c)
     };
     compare_one_tier("selfcheck", "native", &n, &o_res, &o_typ, &oracle_err_kept);
     eprintln!(
-        "stage4/self-check: compiler/analyze.ir ({} lines, {} res rows, {} ty rows — narrowing included) byte-identical on native",
+        "stage4/self-check: compiler/analyze.ir ({} lines + its module graph, {} res rows, {} ty rows — narrowing and std validation included) byte-identical on native",
         src.lines().count(),
         o_res.stdout.lines().filter(|l| l.starts_with("RES ")).count(),
         o_typ.stdout.lines().filter(|l| l.starts_with("TY ")).count(),
