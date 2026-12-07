@@ -328,3 +328,29 @@ function std_mutates(id: int): bool
     end
     return false
 end
+
+-- StdFn::VALUE (stdfn.rs): the namespace constants math.pi/math.e.
+-- Pinned by the stage4 table test (the .ir values must equal Rust's
+-- std::f64::consts::PI/E bit for bit).
+CONST_NAMES = { "pi", "e" }
+CONST_VALUES = { 3.141592653589793, 2.718281828459045 }
+
+-- The VALUE of a namespace constant by name, nil when absent
+-- (lower.rs's math.pi / math.e path). Literal returns keep the
+-- inferred type float? — a global-array read here would infer nil
+-- (module globals stay unknown through the fixpoint).
+function const_value(name: string)
+    if name == "pi" then
+        return 3.141592653589793
+    end
+    if name == "e" then
+        return 2.718281828459045
+    end
+    return nil
+end
+
+-- The full dotted name of a stdfn row ("string.upper") — StdFn's
+-- full_name(), what the MIR printer shows for Callee::Std.
+function full_name(row: int): string
+    return std_full(row)
+end

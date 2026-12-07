@@ -940,3 +940,83 @@ Profiling scripts live outside the repo (the sandbox's scripts/
 dir); the probes are reproducible from the descriptions above
 (concat-scaling for the lexer, emptyfn/clean-dense/mainA/main-dense
 generators, phase-elimination driver variants).
+
+## Stage 4 slice 4e-1: the MIR lowering + printer, self-hosted
+
+`compiler/mir.ir` (2,727 lines) now ports all of crates/ir-mir's
+lowering surface — the CFG builder with drop elaboration and the
+param-mode scan (lower.rs), the MIR arena (lib.rs's row arrays), and
+printer.rs's `print_program` byte-exactly. `mir-driver.ir` (the
+check-driver convention: front end, gate on clean, then the MIR text)
+exposes it to the harness. Slice 4e-2 (the four MIR analyses:
+IR0390/IR0384-MIR/IR0502/IR0503/IR0510) remains on the Rust side per
+the milestone handover.
+
+The harness (stage4.rs, six new tests): the whole UI corpus +
+examples (3 tiers each), a 15-case 4e-1 battery (every stmt kind,
+callee kind, float/str Debug boundaries, temp numbering, globals,
+loop forms, move-vs-copy, compound assigns, func values, early
+returns, drop elaboration), the compiler's own 11 sources + the
+driver itself native-only (mir.ir lowers itself: 38.9k MIR lines),
+grammar-soup + byte-mutation fuzz (60 + 60, 3 tiers), and a mutation
+check that tampers four shapes of the oracle text. The comparison:
+full MIR-text equality, the filtered diagnostics surface, and each
+side's exit self-consistency — with one documented divergence: when
+the oracle's ONLY errors are handed-over 4e/4f codes it refuses to
+lower and prints no MIR, while the .ir front end (which does not
+implement them) lowers and prints; there the stdout compare is
+skipped and the driver is required to have lowered.
+
+First-run testing of the dead-session draft found and fixed, in
+order: duplicate parameter names (b_seal_into/b_seal's `c`), the
+context-field confusion (`b.m`/`b.p`/`b.an` → `c.m`/`c.p`/`c.an` —
+the builder record holds only per-function state), a shadowed `c`
+in the loop lowerers passing the branch operand as the context, the
+never-written printer (this slice's main work), `cur_start`
+initialized to 0 instead of the first st row (first seal crashed),
+the missing RET_STMT dispatch (trailing returns were silently
+dropped — parser wraps non-trailing returns in RETURN but stores
+trailing ones RAW on the block), `mf_blk_count` never finalized
+(b_finish now records it), slot ids as GLOBAL rows instead of
+per-function LocalIds (temps printed `_10`/off-by-one), fid
+conventions (fn_param_modes takes the 0-based FuncId; ty_func
+payloads are 1-BASED fn rows — every consumer subtracts), the mode
+scan's TABLE_POS value read from child_b (absent → kind_of(0)
+crash), four string-array reads through the int helper (works on
+the interpreters, garbage on native: rt_s/ns_name/nsm_name — the
+native tier boxes strings), the usize::MAX fid sentinel printing
+(`fn18446744073709551615`, not `fn-1`), NUL as `\0` (str Debug
+keeps the lexer escape), and dbg_float's exponential branch rebuilt
+(|x| ≥ 1e16 is always integral, so tostring gives the EXACT
+expansion — a k=1..17 correctly-rounded round-trip search recovers
+Rust's shortest scientific form; 0 < |x| < 1e-4 is fractional, so
+tostring's Display digits ARE the shortest already).
+
+Two lessons worth pinning for every future module:
+
+- **Module-level locals share one namespace when inlined.** A
+  module's top-level `local X` hoists into the root chunk like every
+  other top-level local; two modules binding the same name to
+  DIFFERENT values silently break (same-value bindings — the
+  conventional P/A/TY/SF/AN requires — are harmless). mir.ir's
+  `local A = {kind table}` collided with parser/ty/modules' `local A
+  = require("./ast")` and truncated ast's export record to the fields
+  the two tables coincidentally shared (19 wrong-field errors, 318
+  when minimized). Renamed to `KA`. New modules must audit their
+  module-level locals against every other module's.
+- **The MIR partial-move check is straight-line per block.** A bare
+  `local m = c.m` (or a single-level `f(c.m)` argument) moves the
+  field out of `c`, and a whole-`c` use later in the SAME block is
+  IR0384; projections (`c.m.mf_name`) never move, and marks never
+  cross blocks. lower_fn dodges it by accident (its rows loop breaks
+  the block); lower_chunk navigates it deliberately (whole-c first,
+  projections after, the c.p reads isolated in the entry block).
+
+ty.ir's readers are now 0-safe (id 0 reads as K_UNKNOWN — Rust's
+Ty::Unknown as a value; tt_get's absent-span answer); the analyzer
+itself always passes live rows, so nothing pinned can change.
+
+Performance (this container, native, debug build): the mir-self run
+(lowering + printing each compiler source through the self-hosted
+front end) 158 s for 12 files; mir.ir's own MIR is 38.9k lines.
+Battery 72 s, UI corpus 205 s, examples 58 s, fuzz 120 cases 376 s.

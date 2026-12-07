@@ -2505,3 +2505,454 @@ fn diff_4a_modules_battery() {
     }
     eprintln!("stage4/modules-battery: {} cases ok (3 tiers each)", cases.len());
 }
+
+// ---------------------------------------------------------------------------
+// Slice 4e-1: the MIR lowering + the --emit=mir printer (compiler/
+// mir.ir + selfhost/mir-driver.ir against `ir check --emit=mir`)
+// ---------------------------------------------------------------------------
+
+/// The MIR oracle with a chosen input path inside the scratch dir.
+fn mir_oracle_at(dir: &Dir, path: &str) -> RunOut {
+    let mut c = Command::new(ir_binary());
+    c.args(["check", path, "--emit=mir"]).current_dir(dir.path());
+    run(&mut c)
+}
+
+/// mir-driver on the tree interpreter, any input path.
+fn mir_driver_tree(dir: &Dir, path: &str) -> RunOut {
+    let mut c = Command::new(ir_binary());
+    c.args(["run", "mir-driver.ir", "--", path]).current_dir(dir.path());
+    run(&mut c)
+}
+
+/// mir-driver on the MIR interpreter, any input path.
+fn mir_driver_mir(dir: &Dir, path: &str) -> RunOut {
+    let mut c = Command::new(ir_binary());
+    c.args(["run", "mir-driver.ir", "--backend=mir", "--", path])
+        .current_dir(dir.path());
+    run(&mut c)
+}
+
+/// The native mir-driver, any input path (IRR_MAX_DEPTH for the deep
+/// module graphs of the self-source cases).
+fn mir_driver_native(exe: &Path, dir: &Dir, path: &str) -> RunOut {
+    let mut c = Command::new(exe);
+    c.arg(path).current_dir(dir.path()).env("IRR_MAX_DEPTH", "16384");
+    run(&mut c)
+}
+
+/// Build the native mir-driver once per test-binary run.
+fn native_mir_driver() -> PathBuf {
+    use std::sync::OnceLock;
+    static EXE: OnceLock<PathBuf> = OnceLock::new();
+    EXE.get_or_init(|| {
+        let dir = Dir::new("native_mir");
+        install_driver(&dir, "mir-driver.ir");
+        let build = {
+            let mut c = Command::new(ir_binary());
+            c.args(["build", "mir-driver.ir", "--out=mir_native"])
+                .current_dir(dir.path())
+                .env("NO_COLOR", "1");
+            run(&mut c)
+        };
+        assert_eq!(
+            build.code, 0,
+            "native mir-driver build failed:\n{}{}",
+            build.stdout, build.stderr
+        );
+        let p = dir.path().join("mir_native");
+        std::mem::forget(dir);
+        p
+    })
+    .clone()
+}
+
+/// One MIR differential case on an input already written into the
+/// scratch dir. The comparison:
+///   * MIR text — full equality whenever the oracle produced
+///     reference text (or neither side did). The one legitimate
+///     divergence: the oracle's front end refuses to lower when its
+///     ONLY errors are 4e/4f codes (the moveck and the MIR analyses
+///     — handed over to Rust), while the .ir front end, which does
+///     not implement them, lowers and prints. There the stdout
+///     comparison is skipped and the driver is required to have
+///     lowered.
+///   * diagnostics — the filtered (implemented) surface, always.
+///   * exit — each side self-consistent with its own diagnostics.
+fn diff_mir_case_at(dir: &Dir, tag: &str, path: &str) {
+    let o = mir_oracle_at(dir, path);
+    let oracle_should_fail = o.stderr.contains("error[");
+    assert_eq!(
+        o.code,
+        if oracle_should_fail { 1 } else { 0 },
+        "{tag}: oracle exit code disagrees with its own diagnostics:\n{}",
+        o.stderr
+    );
+    let (_, o_err_count, _) = keep_implemented_stderr(&o.stderr);
+    let oracle_all_handover = o_err_count == 0 && oracle_should_fail;
+
+    let t = mir_driver_tree(dir, path);
+    let m = mir_driver_mir(dir, path);
+    let n = mir_driver_native(&native_mir_driver(), dir, path);
+    for (tier, out) in [("tree", &t), ("mir", &m), ("native", &n)] {
+        if !(o.stdout.is_empty() && !out.stdout.is_empty()) {
+            assert_eq!(
+                o.stdout, out.stdout,
+                "{tag}: MIR text differs oracle/{tier}:\n--oracle--\n{}\n--{tier}--\n{}",
+                o.stdout, out.stdout
+            );
+        }
+        if oracle_all_handover {
+            assert!(
+                !out.stdout.is_empty(),
+                "{tag}: {tier} driver should have lowered (the oracle's only \
+                 errors are handed-over 4e/4f codes):\n{}",
+                out.stderr
+            );
+        }
+        let (o_kept, _, _) = keep_implemented_stderr(&o.stderr);
+        let (s_kept, _, _) = keep_implemented_stderr(&out.stderr);
+        assert_eq!(
+            o_kept, s_kept,
+            "{tag}: diagnostics differ oracle/{tier}:\n--oracle kept--\n{}\n--{tier} kept--\n{}",
+            o_kept, s_kept
+        );
+        let self_should_fail = out.stderr.contains("error[");
+        assert_eq!(
+            out.code,
+            if self_should_fail { 1 } else { 0 },
+            "{tag}: {tier} exit code disagrees with its own diagnostics:\n{}",
+            out.stderr
+        );
+    }
+}
+
+/// One MIR differential case from source (written to case.ir).
+fn diff_mir_case(dir: &Dir, tag: &str, src: &str) {
+    dir.write("case.ir", src);
+    diff_mir_case_at(dir, tag, "case.ir");
+}
+
+/// The whole UI tree through the MIR differential (the same corpus
+/// as the check-driver's diff_ui_corpus: every case is just an input
+/// to `ir check --emit=mir`; the modules mains need their data
+/// trees).
+#[test]
+fn diff_mir_ui_corpus() {
+    let dir = Dir::new("mir_ui");
+    install_driver(&dir, "mir-driver.ir");
+    let mut cases: Vec<(String, String)> = Vec::new();
+    for sub in ["compile-fail", "run-pass", "memory", "panics"] {
+        cases.extend(collect_ir(
+            &repo_root().join("crates/ir-driver/tests/ui").join(sub),
+        ));
+    }
+    assert!(cases.len() >= 40, "the UI corpus shrank: {}", cases.len());
+    for (name, body) in &cases {
+        diff_mir_case(&dir, name, body);
+    }
+    // the modules mains with their data trees
+    let ui = repo_root().join("crates/ir-driver/tests/ui/modules");
+    for main in ["modules.ir", "diamond.ir"] {
+        let body = std::fs::read_to_string(ui.join(main)).unwrap();
+        for entry in std::fs::read_dir(ui.join("data")).unwrap().flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|x| x.to_str()) == Some("ir") {
+                let rel = format!("data/{}", p.file_name().unwrap().to_string_lossy());
+                dir.write(&rel, &std::fs::read_to_string(&p).unwrap());
+            }
+        }
+        dir.write("case.ir", &body);
+        diff_mir_case_at(&dir, &format!("modules/{main}"), "case.ir");
+    }
+    eprintln!(
+        "stage4/mir-ui: {} single cases + modules ok (3 tiers each)",
+        cases.len()
+    );
+}
+
+/// The examples through the MIR differential (modules example with
+/// its util sibling).
+#[test]
+fn diff_mir_examples_corpus() {
+    let dir = Dir::new("mir_examples");
+    install_driver(&dir, "mir-driver.ir");
+    let cases = collect_ir(&repo_root().join("examples"));
+    let cases: Vec<(String, String)> = cases
+        .into_iter()
+        .filter(|(name, _)| !name.starts_with("examples/modules/"))
+        .collect();
+    assert!(cases.len() >= 9, "the examples corpus shrank: {}", cases.len());
+    for (name, body) in &cases {
+        diff_mir_case(&dir, name, body);
+    }
+    let memod = repo_root().join("examples/modules");
+    let main = std::fs::read_to_string(memod.join("main.ir")).unwrap();
+    let util = std::fs::read_to_string(memod.join("util.ir")).unwrap();
+    dir.write("util.ir", &util);
+    dir.write("case.ir", &main);
+    diff_mir_case_at(&dir, "examples/modules/main.ir", "case.ir");
+    eprintln!("stage4/mir-examples: {} cases ok (3 tiers each)", cases.len());
+}
+
+/// The 4e-1 battery: every MIR shape this slice owns. Each case runs
+/// through diff_mir_case (the oracle vs all three tiers).
+#[test]
+fn diff_mir_battery() {
+    let dir = Dir::new("mir_battery");
+    install_driver(&dir, "mir-driver.ir");
+    let cases: Vec<(&str, String)> = vec![
+        // every statement kind in one program: assign, getfield,
+        // setfield, getindex, setindex, bin, un (all three), concat,
+        // cmp, deepcopy, array, record, len, drop, call, use
+        (
+            "stmt-kinds",
+            "local r = { x = 1, y = { 2, 3 } }\nlocal a = r.x\nr.x = a + 2 * 3 - 1\nlocal i = r.y[1]\nr.y[2] = i // 2\nlocal b = not (a < 5)\nlocal u = -a\nlocal l = #r.y\nlocal s = \"ab\" .. \"cd\"\nlocal c = a >= 3\nlocal d = copy(r.y)\nlocal arr = { 9, 8 }\nlocal rec = { p = 1, q = \"s\" }\nprint(d, arr, rec, s, b, c, u, l)\ndrop r\n".into(),
+        ),
+        // unary ops as their own statements (each op text)
+        (
+            "unary-ops",
+            "local n = 5\nlocal f = 2.5\nlocal s = \"hey\"\nprint(-n, -f, #s, not true, #s .. \"!\")\n".into(),
+        ),
+        // callee kinds: user fn, std fn, builtin, method sugar
+        (
+            "callee-kinds",
+            "function twice(x: int): int\n    return x * 2\nend\nlocal s = \"hello\"\nprint(twice(21))\nprint(string.upper(s))\nprint(s:upper())\nprint(tostring(1.5))\nprint(type_of(s))\nlocal c = copy(s)\nprint(c)\n".into(),
+        ),
+        // the stdfn const path (math.pi / math.e as float consts)
+        (
+            "ns-consts",
+            "local p = math.pi\nlocal e = math.e\nprint(p + e)\nprint(p * 2.0)\n".into(),
+        ),
+        // float Debug boundaries: the middle range (Display + .0),
+        // 1e-4 inclusive, 1e-5 (exponential), 1e16 (exponential),
+        // 1e15 (still decimal), negatives, and a two-digit mantissa
+        (
+            "float-boundaries",
+            "local xs = { 0.0001, 0.00001, 1e15, 1e16, -1e16, 1.5e-7, -2.5e-7, 5.0, 0.1, 1e100, 1e-100 }\nlocal i = 1\nwhile i <= #xs do\n    print(xs[i])\n    i += 1\nend\n".into(),
+        ),
+        // string Debug escapes: \0, DEL, quote, backslash, tab, CR,
+        // newline, a non-ASCII literal
+        (
+            "str-escapes",
+            "local s = \"a\\0b\\u{7f}c\\td\\re\\nf\\\\g\\\"h\" .. \"it's\" .. \"é\"\nprint(s)\nprint(\"\\u{1}\")\n".into(),
+        ),
+        // temp numbering: several temps in one fn plus params
+        (
+            "temp-numbering",
+            "function mix(a: int, b: int, c: int): int\n    local t = a * b\n    return t + c - (a - b)\nend\nprint(mix(1, 2, 3))\n".into(),
+        ),
+        // globals addressed as g{n} from function bodies
+        (
+            "globals",
+            "g = 1\nh = \"two\"\nfunction bump()\n    g = g + 1\n    print(h, g)\nend\nbump()\nbump()\n".into(),
+        ),
+        // every loop form with break/continue, nested
+        (
+            "loops",
+            "local i = 0\nwhile true do\n    i += 1\n    if i == 2 then\n        continue\n    end\n    if i > 4 then\n        break\n    end\n    print(\"w\", i)\nend\nfor j = 10, 1, -4 do\n    print(\"n\", j)\nend\nlocal t = { \"a\", \"b\" }\nfor k, v in ipairs(t) do\n    print(k, v)\nend\nlocal n = 0\nrepeat\n    n += 1\nuntil n >= 2\nprint(n)\n".into(),
+        ),
+        // move vs copy operands: an array into a consume-mode param
+        // moves; a read-mode param copies
+        (
+            "move-vs-copy",
+            "function eat(xs: int[])\n    print(#xs)\nend\nfunction peek(xs: int[])\n    print(xs[1])\nend\nlocal a = { 1, 2 }\npeek(a)\neat(a)\n".into(),
+        ),
+        // compound assigns (binop through ST_BIN, concat through
+        // ST_CONCAT)
+        (
+            "compound",
+            "local n = 1\nn += 2\nn *= 3\nn -= 1\nn //= 2\nn %= 3\nlocal s = \"a\"\ns ..= \"b\"\ns ..= \"c\"\nprint(n, s)\n".into(),
+        ),
+        // a function VALUE materialized as a const (module exports of
+        // functions), and the fid sentinel through an unresolved
+        // function-typed slot
+        (
+            "func-values",
+            "function ping(): int\n    return 1\nend\nlocal f = ping\nprint(f())\nlocal t = { fn = ping }\nprint(t.fn())\n".into(),
+        ),
+        // early returns: a return that seals mid-block, the implicit
+        // trailing return after it
+        (
+            "early-return",
+            "function abs(x: int): int\n    if x < 0 then\n        return -x\n    end\n    return x\nend\nprint(abs(-3), abs(3))\n".into(),
+        ),
+        // drop elaboration at scope exit (owning locals in nested
+        // blocks)
+        (
+            "drop-elaboration",
+            "local outer = { 1 }\nif true then\n    local inner = { 2, 3 }\n    print(#inner)\nend\nprint(#outer)\n".into(),
+        ),
+        // the params line: none, one, several
+        (
+            "params-line",
+            "function none()\n    return 7\nend\nfunction one(a: int): int\n    return a\nend\nfunction three(a: int, b: string, c: float): int\n    return a + #b\nend\nprint(none(), one(1), three(2, \"x\", 0.5))\n".into(),
+        ),
+    ];
+    for (name, body) in &cases {
+        diff_mir_case(&dir, &format!("mirbat/{name}"), body);
+    }
+    eprintln!("stage4/mir-battery: {} cases ok (3 tiers each)", cases.len());
+}
+
+/// The compiler's own sources through the MIR differential — the
+/// MIR of the MIR lowerer included (mir.ir lowers itself through the
+/// self-hosted front end). These are the biggest inputs (analyze.ir
+/// alone is 30k MIR lines), so they run native-only: the
+/// interpreters need step budgets past the 5M default.
+#[test]
+fn diff_mir_self_source() {
+    let dir = Dir::new("mir_self");
+    install_driver(&dir, "mir-driver.ir");
+    let comp = repo_root().join("compiler");
+    let mut names: Vec<String> = std::fs::read_dir(&comp)
+        .expect("compiler/ dir")
+        .filter_map(|e| {
+            let p = e.ok()?.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("ir") {
+                Some(p.file_name().unwrap().to_string_lossy().into_owned())
+            } else {
+                None
+            }
+        })
+        .collect();
+    names.sort();
+    assert!(names.len() >= 11, "the compiler shrank: {}", names.len());
+    // sanity: mir.ir's own MIR is big (it lowers itself)
+    {
+        dir.write("probe.ir", "");
+        let o = {
+            let mut c = Command::new(ir_binary());
+            c.args(["check", "compiler/mir.ir", "--emit=mir"])
+                .current_dir(dir.path());
+            run(&mut c)
+        };
+        assert_eq!(o.code, 0, "mir.ir must check clean:\n{}", o.stderr);
+        assert!(
+            o.stdout.lines().count() > 30_000,
+            "mir.ir's own MIR shrank: {} lines",
+            o.stdout.lines().count()
+        );
+    }
+    for n in &names {
+        let path = format!("compiler/{n}");
+        let o = mir_oracle_at(&dir, &path);
+        let out = mir_driver_native(&native_mir_driver(), &dir, &path);
+        // full MIR-text equality (the front end of every compiler
+        // module is clean; the oracle always produces reference text)
+        assert_eq!(
+            o.stdout, out.stdout,
+            "mir-self/{n}: MIR text differs oracle/native"
+        );
+        assert_eq!(o.stderr, out.stderr, "mir-self/{n}: diagnostics differ");
+        assert_eq!(o.code, out.code, "mir-self/{n}: exit code");
+    }
+    // the driver itself as an input (requires ./compiler/* — present)
+    let o = mir_oracle_at(&dir, "mir-driver.ir");
+    let out = mir_driver_native(&native_mir_driver(), &dir, "mir-driver.ir");
+    assert_eq!(o.stdout, out.stdout, "mir-self/driver: MIR text differs");
+    assert_eq!(o.stderr, out.stderr, "mir-self/driver: diagnostics differ");
+    assert_eq!(o.code, out.code, "mir-self/driver: exit code");
+    eprintln!(
+        "stage4/mir-self: {} compiler sources + the driver ok (native)",
+        names.len() + 1
+    );
+}
+
+/// Grammar soup and byte mutations through the MIR differential (the
+/// Stage 3 generators, 4e-1 seeds — no `require` can be generated,
+/// so no module loading happens here).
+#[test]
+fn diff_mir_fuzz_grammar_soup() {
+    let dir = Dir::new("mir_soup");
+    install_driver(&dir, "mir-driver.ir");
+    let mut rng = common::Rng::new(0x4952_3445); // "IR4E"
+    for i in 0..60 {
+        let src = common::random_program(&mut rng);
+        diff_mir_case(&dir, &format!("mir-soup/{i}"), &src);
+    }
+    eprintln!("stage4/mir-soup: 60 cases ok (3 tiers each)");
+}
+
+#[test]
+fn diff_mir_fuzz_mutations() {
+    let dir = Dir::new("mir_mut");
+    install_driver(&dir, "mir-driver.ir");
+    let mut rng = common::Rng::new(0x4952_3446); // "IR4F"
+    for i in 0..60 {
+        let seed = common::SEED_CORPUS[i % common::SEED_CORPUS.len()];
+        let src = common::mutate(seed, &mut rng);
+        diff_mir_case(&dir, &format!("mir-mutation/{i}"), &src);
+    }
+    eprintln!("stage4/mir-mutations: 60 cases ok (3 tiers each)");
+}
+
+/// Mutation check: the harness must catch a single diverging MIR
+/// line. Every tampered variant of the oracle's text must UNEQUAL
+/// the real mir-driver output — the comparison has no blind spot a
+/// one-line divergence could slip through.
+#[test]
+fn harness_detects_mir_divergence() {
+    let dir = Dir::new("mir_mutation_check");
+    install_driver(&dir, "mir-driver.ir");
+    let src = "local t = { x = 2, y = 1.5 }\nfunction f(a: int): int\n    if a > 1 then\n        return a + 2\n    end\n    return 1\nend\nif f(t.x) > 2 then\n    print(\"big\", t.y)\nend\n";
+    dir.write("case.ir", src);
+    let o = mir_oracle_at(&dir, "case.ir");
+    let t = mir_driver_tree(&dir, "case.ir");
+    assert_eq!(o.stdout, t.stdout, "sanity: the untampered case must pass");
+    let lines: Vec<&str> = o.stdout.lines().collect();
+    assert!(lines.len() >= 12, "unexpectedly small MIR dump");
+    // one stmt payload changed
+    let mut tampered: Vec<(&str, String)> = Vec::new();
+    {
+        let idx = lines.iter().position(|l| l.contains("a + 2")).expect("the Bin line");
+        let v: Vec<String> = lines
+            .iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .into_iter()
+            .enumerate()
+            .map(|(i, l)| if i == idx { l.replacen("a + 2", "a + 3", 1) } else { l })
+            .collect();
+        tampered.push(("stmt payload", v.join("\n") + "\n"));
+    }
+    // a block id in a branch target changed
+    {
+        let idx = lines.iter().position(|l| l.contains("branch")).expect("the branch line");
+        let v: Vec<String> = lines
+            .iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .into_iter()
+            .enumerate()
+            .map(|(i, l)| if i == idx { l.replacen("bb1", "bb2", 1) } else { l })
+            .collect();
+        tampered.push(("branch target", v.join("\n") + "\n"));
+    }
+    // a const payload changed (float)
+    {
+        let idx = lines.iter().position(|l| l.contains("1.5")).expect("the float line");
+        let v: Vec<String> = lines
+            .iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .into_iter()
+            .enumerate()
+            .map(|(i, l)| if i == idx { l.replacen("1.5", "1.6", 1) } else { l })
+            .collect();
+        tampered.push(("float const", v.join("\n") + "\n"));
+    }
+    // one line dropped
+    {
+        let idx = lines.iter().position(|l| l.contains("t.x")).expect("the field line");
+        let mut v: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+        v.remove(idx);
+        tampered.push(("line dropped", v.join("\n") + "\n"));
+    }
+    for (what, text) in &tampered {
+        assert_ne!(
+            *text, t.stdout,
+            "mir mutation check: a tampered dump ({what}) still matched"
+        );
+    }
+}

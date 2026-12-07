@@ -1,0 +1,2727 @@
+-- mir.ir — the MIR arena, HIR→MIR lowering, and the --emit=mir
+-- printer (Stage 4, slice 4e-1).
+--
+-- Port of crates/ir-mir: lib.rs (Place/Const/Operand/Callee/Stmt/
+-- Term/Block/MirFn — flattened into parallel row arrays), lower.rs
+-- (lower_program: the CFG builder with drop elaboration, and the
+-- param-mode scan the call-argument lowering reads), printer.rs
+-- (print_program — the byte-exact --emit=mir text).
+--
+-- The oracle is `ir check FILE --emit=mir` (ir-mir's printer). The
+-- harness (tests/stage4.rs, the 4e-1 differential) requires the .ir
+-- side's text byte-identical on the whole corpus, examples, the
+-- dedicated battery, the fuzz corpus and the analyzer's own source,
+-- small inputs on all three tiers, big inputs native-only.
+--
+-- Data layout (all rows 1-based, 0 = absent):
+--   places  pl_kind (1 Local, 2 Global, 3 Field, 4 Index),
+--           pl_slot (Local/Global slot id), pl_base (place row),
+--           pl_field (name), pl_pl_index (place row)
+--   operands op_kind (1 Copy, 2 Move, 3 Const), op_place,
+--           op_ck (1 Nil, 2 Bool, 3 Int, 4 Float, 5 Str, 6 Func),
+--           op_cb, op_ci, op_cf, op_cs (const payloads)
+--   stmts   st_kind (1..16, the ST.* table below), st_fn, st_blk,
+--           payload columns, st_items (operand-list chain head)
+--   lists   ol rows: ol_next, ol_op, ol_name ("" except Record
+--           fields) — Call args, Array items, Record fields
+--   blocks  bk rows grouped per mf: bk_term (1 Goto, 2 Branch,
+--           3 Return, 4 Abort), bk_goto, bk_cond, bk_then, bk_else,
+--           bk_ret, bk_abort. Block id = row offset within the mf.
+--   fns     mf rows: mf_name, mf_fid (0 = main), mf_nparams,
+--           mf_slot_start/mf_slot_count, mf_blk_start/mf_blk_count.
+--           Param slot ids are ALWAYS 0..nparams-1 (lower_fn
+--           allocates the HIR locals first, params first in that
+--           table — the Rust invariant).
+--   slots   sl rows grouped per mf: sl_name, sl_owning, sl_ty,
+--           sl_file/sl_lo/sl_hi (temps carry the dummy span).
+--   by-decl the slot lookup keyed (mf, file, lo, hi) — bucket rows
+--           chained per file offset, like the analyzer's tables.
+--
+-- Kind tables are pinned to the Rust enums by tests/stage4.rs
+-- (mir_tables_match_rust) — adding a variant fails that compile
+-- until this file's tables are updated.
+
+local P = require("./parser")
+local TY = require("./ty")
+local SF = require("./stdfn")
+local AN = require("./analyze")
+
+-- String-array read funnel (nil reads as "", the house convention).
+function sd_at(xs: string[], i: int): string
+    local v = xs[i]
+    if v ~= nil then
+        return v
+    end
+    return ""
+end
+
+-- ---------------------------------------------------------------------------
+-- Kind tables (pinned)
+-- ---------------------------------------------------------------------------
+
+-- Stmt variants, in lib.rs declaration order.
+ST_ASSIGN = 1
+ST_GETFIELD = 2
+ST_GETINDEX = 3
+ST_SETFIELD = 4
+ST_SETINDEX = 5
+ST_BIN = 6
+ST_UN = 7
+ST_CONCAT = 8
+ST_CMP = 9
+ST_DEEPCOPY = 10
+ST_ARRAY = 11
+ST_RECORD = 12
+ST_LEN = 13
+ST_DROP = 14
+ST_CALL = 15
+ST_USE = 16
+
+-- Place variants.
+PL_LOCAL = 1
+PL_GLOBAL = 2
+PL_FIELD = 3
+PL_INDEX = 4
+
+-- Operand variants.
+OP_COPY = 1
+OP_MOVE = 2
+OP_CONST = 3
+
+-- Const variants.
+CK_NIL = 1
+CK_BOOL = 2
+CK_INT = 3
+CK_FLOAT = 4
+CK_STR = 5
+CK_FUNC = 6
+
+-- Callee variants.
+CL_FUNC = 1
+CL_BUILTIN = 2
+CL_STD = 3
+
+-- Term variants.
+TM_GOTO = 1
+TM_BRANCH = 2
+TM_RETURN = 3
+TM_ABORT = 4
+
+-- Param modes (lower.rs reads the HIR's infer_fn_modes result).
+MD_READ = 1
+MD_MUTATE = 2
+MD_CONSUME = 3
+
+-- Rust's usize::MAX sentinel for unresolved callee fids, as i64.
+FID_MAX = -1
+
+local KA = {
+    CHUNK = 1, BLOCK = 2, LOCAL = 3, ASSIGN = 4, COMPOUND = 5,
+    EXPR_STMT = 6, IF = 7, IF_ARM = 8, WHILE = 9, REPEAT = 10,
+    NUM_FOR = 11, ITER_FOR = 12, FUNC_DECL = 13, FUNC_NAME = 14,
+    FN_BODY = 15, RETURN = 16, RET_STMT = 17, BREAK = 18,
+    CONTINUE = 19, TYPE_DECL = 20, VARIANT = 21, DROP = 22,
+    NIL = 23, BOOL = 24, INT = 25, FLOAT = 26, STR = 27, VAR = 28,
+    FIELD = 29, INDEX = 30, CALL = 31, METHOD_CALL = 32, BIN = 33,
+    UN = 34, TABLE = 35, FUNCTION = 36, IS = 37, TYPE_NAMED = 38,
+    TYPE_OPTIONAL = 39, TYPE_ARRAY = 40, TABLE_NAMED = 41,
+    TABLE_INDEXED = 42, TABLE_POS = 43, NAME = 44, PARAM = 45,
+    NAME_TY = 46,
+    BIN_ADD = 1, BIN_SUB = 2, BIN_MUL = 3, BIN_DIV = 4,
+    BIN_INT_DIV = 5, BIN_MOD = 6, BIN_POW = 7, BIN_CONCAT = 8,
+    BIN_EQ = 9, BIN_NE = 10, BIN_LT = 11, BIN_GT = 12, BIN_LE = 13,
+    BIN_GE = 14, BIN_AND = 15, BIN_OR = 16,
+}
+local UN_NEG = 1
+local UN_NOT = 2
+local UN_LEN = 3
+
+-- BinOp::text() (ir-parser ast.rs), by the parser's BIN_* codes.
+local BIN_TEXT = {
+    "+", "-", "*", "/", "//", "%", "^", "..",
+    "==", "~=", "<", ">", "<=", ">=", "and", "or",
+}
+
+-- ---------------------------------------------------------------------------
+-- The program store
+-- ---------------------------------------------------------------------------
+
+function new_mir()
+    return {
+        -- places
+        pl_kind = { }, pl_slot = { }, pl_base = { }, pl_field = { },
+        pl_pl_index = { },
+        -- operands
+        op_kind = { }, op_place = { }, op_ck = { }, op_cb = { },
+        op_ci = { }, op_cf = { }, op_cs = { },
+        -- statements
+        st_kind = { }, st_fn = { }, st_blk = { }, st_place = { },
+        st_base = { }, st_field = { }, st_index = { },
+        st_value = { }, st_lhs = { }, st_rhs = { }, st_op = { },
+        st_items = { }, st_calleep = { }, st_callee = { },
+        st_file = { }, st_lo = { }, st_hi = { },
+        -- operand lists (args / items / record fields)
+        ol_next = { }, ol_op = { }, ol_name = { },
+        -- blocks
+        bk_fn = { }, bk_term = { }, bk_goto = { }, bk_cond = { },
+        bk_then = { }, bk_else = { }, bk_ret = { }, bk_abort = { },
+        -- functions
+        mf_name = { }, mf_fid = { }, mf_nparams = { },
+        mf_slot_start = { }, mf_slot_count = { },
+        mf_blk_start = { }, mf_blk_count = { },
+        -- slots
+        sl_name = { }, sl_owning = { }, sl_ty = { },
+        sl_file = { }, sl_lo = { }, sl_hi = { },
+        -- the by-decl bucket table: rows chained per lo offset (the
+        -- analyzer's rt pattern: head indexed by lo + 1, the chain
+        -- matches (mf, file, hi))
+        declb_head = { },
+        declb_fn = { }, declb_file = { }, declb_lo = { },
+        declb_hi = { }, declb_slot = { }, declb_next = { },
+        main_fn = 0,
+    }
+end
+
+-- ---------------------------------------------------------------------------
+-- Row builders (places, operands, operand lists)
+-- ---------------------------------------------------------------------------
+
+function pl_local(m, slot: int): int
+    table.insert(m.pl_kind, PL_LOCAL)
+    table.insert(m.pl_slot, slot)
+    table.insert(m.pl_base, 0)
+    table.insert(m.pl_field, "")
+    table.insert(m.pl_pl_index, 0)
+    return #m.pl_kind
+end
+
+function pl_global(m, slot: int): int
+    table.insert(m.pl_kind, PL_GLOBAL)
+    table.insert(m.pl_slot, slot)
+    table.insert(m.pl_base, 0)
+    table.insert(m.pl_field, "")
+    table.insert(m.pl_pl_index, 0)
+    return #m.pl_kind
+end
+
+function pl_field(m, base: int, field: string): int
+    table.insert(m.pl_kind, PL_FIELD)
+    table.insert(m.pl_slot, 0)
+    table.insert(m.pl_base, base)
+    table.insert(m.pl_field, field)
+    table.insert(m.pl_pl_index, 0)
+    return #m.pl_kind
+end
+
+function pl_index(m, base: int, index: int): int
+    table.insert(m.pl_kind, PL_INDEX)
+    table.insert(m.pl_slot, 0)
+    table.insert(m.pl_base, base)
+    table.insert(m.pl_field, "")
+    table.insert(m.pl_pl_index, index)
+    return #m.pl_kind
+end
+
+function op_copy(m, place: int): int
+    table.insert(m.op_kind, OP_COPY)
+    table.insert(m.op_place, place)
+    table.insert(m.op_ck, 0)
+    table.insert(m.op_cb, 0)
+    table.insert(m.op_ci, 0)
+    table.insert(m.op_cf, 0.0)
+    table.insert(m.op_cs, "")
+    return #m.op_kind
+end
+
+function op_move(m, place: int): int
+    table.insert(m.op_kind, OP_MOVE)
+    table.insert(m.op_place, place)
+    table.insert(m.op_ck, 0)
+    table.insert(m.op_cb, 0)
+    table.insert(m.op_ci, 0)
+    table.insert(m.op_cf, 0.0)
+    table.insert(m.op_cs, "")
+    return #m.op_kind
+end
+
+function op_const_nil(m): int
+    table.insert(m.op_kind, OP_CONST)
+    table.insert(m.op_place, 0)
+    table.insert(m.op_ck, CK_NIL)
+    table.insert(m.op_cb, 0)
+    table.insert(m.op_ci, 0)
+    table.insert(m.op_cf, 0.0)
+    table.insert(m.op_cs, "")
+    return #m.op_kind
+end
+
+function op_const_bool(m, b: int): int
+    table.insert(m.op_kind, OP_CONST)
+    table.insert(m.op_place, 0)
+    table.insert(m.op_ck, CK_BOOL)
+    table.insert(m.op_cb, b)
+    table.insert(m.op_ci, 0)
+    table.insert(m.op_cf, 0.0)
+    table.insert(m.op_cs, "")
+    return #m.op_kind
+end
+
+function op_const_int(m, i: int): int
+    table.insert(m.op_kind, OP_CONST)
+    table.insert(m.op_place, 0)
+    table.insert(m.op_ck, CK_INT)
+    table.insert(m.op_cb, 0)
+    table.insert(m.op_ci, i)
+    table.insert(m.op_cf, 0.0)
+    table.insert(m.op_cs, "")
+    return #m.op_kind
+end
+
+function op_const_float(m, f: float): int
+    table.insert(m.op_kind, OP_CONST)
+    table.insert(m.op_place, 0)
+    table.insert(m.op_ck, CK_FLOAT)
+    table.insert(m.op_cb, 0)
+    table.insert(m.op_ci, 0)
+    table.insert(m.op_cf, f)
+    table.insert(m.op_cs, "")
+    return #m.op_kind
+end
+
+function op_const_str(m, s: string): int
+    table.insert(m.op_kind, OP_CONST)
+    table.insert(m.op_place, 0)
+    table.insert(m.op_ck, CK_STR)
+    table.insert(m.op_cb, 0)
+    table.insert(m.op_ci, 0)
+    table.insert(m.op_cf, 0.0)
+    table.insert(m.op_cs, s)
+    return #m.op_kind
+end
+
+function op_const_func(m, fid: int): int
+    table.insert(m.op_kind, OP_CONST)
+    table.insert(m.op_place, 0)
+    table.insert(m.op_ck, CK_FUNC)
+    table.insert(m.op_cb, 0)
+    table.insert(m.op_ci, fid)
+    table.insert(m.op_cf, 0.0)
+    table.insert(m.op_cs, "")
+    return #m.op_kind
+end
+
+-- Prepend one (operand, name) row onto a list chain.
+function ol_cons(m, head: int, op: int, name: string): int
+    table.insert(m.ol_next, head)
+    table.insert(m.ol_op, op)
+    table.insert(m.ol_name, name)
+    return #m.ol_next
+end
+
+-- ---------------------------------------------------------------------------
+-- Rust Debug formatting: f64 and str (the printer's Const payload
+-- shapes — Const::Float shows {f:?}, Const::Str shows {s:?})
+-- ---------------------------------------------------------------------------
+
+-- Rust's `{:?}` for f64, built on tostring (the runtime's
+-- fmt_float: integral values print the EXACT decimal with ".1"
+-- precision, fractional values print Rust Display — the shortest
+-- round-trip decimal, never exponential):
+--   * finite, 1e-4 <= |f| < 1e16: the Display shape with at least
+--     one fractional digit ("5.0", "3.14", "0.0001") — tostring
+--     already matches
+--   * zero, inf, -inf, NaN: tostring's shapes match Debug's
+--   * 0 < |f| < 1e-4: fractional, so tostring = Display = the
+--     SHORTEST round-trip digits — the very digits Debug's
+--     scientific form shows; normalize them directly
+--   * |f| >= 1e16: integral by construction (the f64 spacing is
+--     >= 2 past 2^53), so tostring = the EXACT expansion — search
+--     k = 1..17 correctly-rounded digits until the candidate
+--     parses back (Rust Debug prints the shortest round-trip
+--     scientific form)
+-- Pinned by tests against the Rust oracle (the 4e-1 battery's
+-- float-boundary cases).
+function bump_digits(s: string): string
+    local i = #s
+    while i >= 1 do
+        local c = string.byte(s, i)
+        if c == 57 then
+            s = string.sub(s, 1, i - 1) .. "0" .. string.sub(s, i + 1)
+            i -= 1
+        else
+            return string.sub(s, 1, i - 1) .. string.char(c + 1) ..
+                   string.sub(s, i + 1)
+        end
+    end
+    return "1" .. s
+end
+
+function dbg_float(f: float): string
+    local neg = f < 0.0
+    local a = f
+    if neg then
+        a = -f
+    end
+    if a == 0.0 then
+        return tostring(f)
+    end
+    -- NaN and infinities: tostring's shapes already match Debug's
+    if a ~= a or a - a ~= 0.0 then
+        return tostring(f)
+    end
+    -- tostring = Rust Display: shortest digits, no exponent
+    local s = tostring(a)
+    if a >= 1e16 or a < 1e-4 then
+        -- exponential: normalize the Display digits
+        local digits = ""
+        local exp10 = 0
+        local i = 1
+        local n = #s
+        local seen_sig = false
+        local int_part = true
+        local frac_sig = 0
+        while i <= n do
+            local c = string.byte(s, i)
+            if c == 46 then
+                int_part = false
+            elseif c >= 48 and c <= 57 then
+                local d = c - 48
+                if d > 0 then
+                    seen_sig = true
+                end
+                if seen_sig then
+                    if d > 0 or #digits > 0 then
+                        digits ..= string.sub(s, i, i)
+                    end
+                    if int_part then
+                        exp10 += 1
+                    else
+                        frac_sig = frac_sig + 1
+                    end
+                else
+                    if not int_part then
+                        exp10 -= 1
+                    end
+                end
+            end
+            i += 1
+        end
+        if #digits == 0 then
+            digits = "0"
+        end
+        -- strip the trailing zero run (the ".0" pad, and the exact
+        -- expansion's trailing zeros — no information lost)
+        while #digits > 1 and string.byte(digits, #digits) == 48 do
+            digits = string.sub(digits, 1, #digits - 1)
+        end
+        if a >= 1e16 then
+            -- the exact digits: search the shortest k whose
+            -- correctly-rounded value round-trips (Rust's shortest
+            -- scientific form)
+            local k = 1
+            while k <= 17 do
+                local mant = string.sub(digits, 1, k)
+                local me = exp10 - 1
+                if k < #digits and string.byte(digits, k + 1) >= 53 then
+                    mant = bump_digits(mant)
+                    if #mant > k then
+                        mant = "1"
+                        me += 1
+                    end
+                end
+                local cand
+                if #mant == 1 then
+                    cand = mant .. "e" .. tostring(me)
+                else
+                    cand = string.sub(mant, 1, 1) .. "." ..
+                           string.sub(mant, 2) .. "e" .. tostring(me)
+                end
+                if tonumber(cand) == a then
+                    if neg then
+                        return "-" .. cand
+                    end
+                    return cand
+                end
+                k += 1
+            end
+        end
+        -- the small side: Display's digits are already the shortest
+        local out
+        if #digits == 1 then
+            out = digits
+        else
+            out = string.sub(digits, 1, 1) .. "." .. string.sub(digits, 2)
+        end
+        out ..= "e" .. tostring(exp10 - 1)
+        if neg then
+            return "-" .. out
+        end
+        return out
+    end
+    -- middle range: Display shape; tostring guarantees the ".0"
+    return tostring(f)
+end
+
+-- Whether a code point is escaped by Rust's str Debug (escape_debug)
+-- — the ranges that matter for real payloads (control, C1, DEL,
+-- NBSP, soft hyphen, the common zero-width/format characters). The
+-- ASCII range is exact (pinned by the Rust probe); above 0x300 this
+-- covers the format characters the corpora can produce; a payload
+-- outside these tables prints literally.
+function dbg_escaped_cp(cp: int): bool
+    if cp <= 31 or cp == 127 then
+        return true
+    end
+    if cp == 34 or cp == 92 then
+        return true
+    end
+    if cp >= 128 and cp <= 160 then
+        return true
+    end
+    if cp == 173 then
+        return true
+    end
+    if cp >= 0x200B and cp <= 0x200F then
+        return true
+    end
+    if cp >= 0x2028 and cp <= 0x202E then
+        return true
+    end
+    if cp >= 0x2060 and cp <= 0x2064 then
+        return true
+    end
+    if cp == 0xFEFF then
+        return true
+    end
+    if cp >= 0xFFF9 and cp <= 0xFFFB then
+        return true
+    end
+    return false
+end
+
+local HEXD = "0123456789abcdef"
+
+function hex_of(cp: int): string
+    local out = ""
+    local going = true
+    while going do
+        local d = cp % 16
+        out = string.sub(HEXD, d + 1, d + 1) .. out
+        cp = cp // 16
+        if cp == 0 then
+            going = false
+        end
+    end
+    return out
+end
+
+-- Rust's {:?} for a string payload: quotes + escape_debug per char
+-- (\t \r \n \\ \" \0 named; other non-printables as \u{hex}).
+function dbg_str(s: string): string
+    local cps = string.codepoints(s)
+    local out = "\""
+    local i = 1
+    local n = #cps
+    while i <= n do
+        local cp = cps[i]
+        if cp ~= nil then
+            if cp == 9 then
+                out ..= "\\t"
+            elseif cp == 13 then
+                out ..= "\\r"
+            elseif cp == 10 then
+                out ..= "\\n"
+            elseif cp == 0 then
+                out ..= "\\0"
+            elseif cp == 92 then
+                out ..= "\\\\"
+            elseif cp == 34 then
+                out ..= "\\\""
+            elseif dbg_escaped_cp(cp) then
+                out ..= "\\u{" .. hex_of(cp) .. "}"
+            else
+                out ..= string.char(cp)
+            end
+        end
+        i += 1
+    end
+    out ..= "\""
+    return out
+end
+
+-- ---------------------------------------------------------------------------
+-- Param modes (analyze.rs's compute_modes — a name-based scan of the
+-- body; the lowering's args_for reads it). Ported verbatim: reads
+-- stay Read, `p.f = ..`/`p[i] = ..` bases Mutate, table-field /
+-- return / drop positions Consume.
+-- ---------------------------------------------------------------------------
+
+function mode_scan_block(an, p, block: int, name: string, m: int): int
+    local s = P.child_a(p, block)
+    while s ~= 0 do
+        m = mode_scan_stmt(an, p, s, name, m)
+        s = P.next_of(p, s)
+    end
+    local ret = P.child_b(p, block)
+    if ret ~= 0 then
+        local v = P.child_a(p, ret)
+        while v ~= 0 do
+            m = mode_scan_escape(an, p, v, name, m)
+            v = P.next_of(p, v)
+        end
+    end
+    return m
+end
+
+function mode_scan_stmt(an, p, s: int, name: string, m: int): int
+    local k = P.kind_of(p, s)
+    if k == KA.LOCAL then
+        local e = P.child_b(p, s)
+        while e ~= 0 do
+            m = mode_scan_expr(an, p, e, name, m)
+            e = P.next_of(p, e)
+        end
+    elseif k == KA.ASSIGN then
+        local t = P.child_a(p, s)
+        while t ~= 0 do
+            local tk = P.kind_of(p, t)
+            if tk == KA.FIELD or tk == KA.INDEX then
+                m = mode_scan_expr_assign(an, p, P.child_a(p, t), name, m)
+            else
+                m = mode_scan_expr(an, p, t, name, m)
+            end
+            t = P.next_of(p, t)
+        end
+        local v = P.child_b(p, s)
+        while v ~= 0 do
+            m = mode_scan_expr(an, p, v, name, m)
+            v = P.next_of(p, v)
+        end
+    elseif k == KA.COMPOUND then
+        m = mode_scan_expr(an, p, P.child_a(p, s), name, m)
+        m = mode_scan_expr(an, p, P.child_b(p, s), name, m)
+    elseif k == KA.EXPR_STMT then
+        m = mode_scan_expr(an, p, P.child_a(p, s), name, m)
+    elseif k == KA.IF then
+        local arm = P.child_a(p, s)
+        while arm ~= 0 do
+            m = mode_scan_expr(an, p, P.child_a(p, arm), name, m)
+            m = mode_scan_block(an, p, P.child_b(p, arm), name, m)
+            arm = P.next_of(p, arm)
+        end
+        local eb = P.child_b(p, s)
+        if eb ~= 0 then
+            m = mode_scan_block(an, p, eb, name, m)
+        end
+    elseif k == KA.WHILE then
+        m = mode_scan_expr(an, p, P.child_a(p, s), name, m)
+        m = mode_scan_block(an, p, P.child_b(p, s), name, m)
+    elseif k == KA.REPEAT then
+        m = mode_scan_block(an, p, P.child_a(p, s), name, m)
+        m = mode_scan_expr(an, p, P.child_b(p, s), name, m)
+    elseif k == KA.NUM_FOR then
+        m = mode_scan_expr(an, p, P.child_b(p, s), name, m)
+        m = mode_scan_expr(an, p, P.child_c(p, s), name, m)
+        local st = P.child_d(p, s)
+        if st ~= 0 then
+            m = mode_scan_expr(an, p, st, name, m)
+        end
+        m = mode_scan_block(an, p, P.child_e(p, s), name, m)
+    elseif k == KA.ITER_FOR then
+        m = mode_scan_expr(an, p, P.child_b(p, s), name, m)
+        m = mode_scan_block(an, p, P.child_c(p, s), name, m)
+    elseif k == KA.RETURN then
+        local rs = P.child_a(p, s)
+        local v = P.child_a(p, rs)
+        while v ~= 0 do
+            m = mode_scan_escape(an, p, v, name, m)
+            v = P.next_of(p, v)
+        end
+    elseif k == KA.DROP then
+        local n = P.child_a(p, s)
+        if P.name_text(p, n) == name then
+            m = MD_CONSUME
+        end
+    end
+    -- FUNC_DECL / TYPE_DECL / BREAK / CONTINUE: nothing
+    return m
+end
+
+function mode_scan_expr(an, p, e: int, name: string, m: int): int
+    local k = P.kind_of(p, e)
+    if k == KA.VAR then
+        -- a bare read: stays Read (Rust's comment)
+        return m
+    elseif k == KA.FIELD then
+        return mode_scan_expr(an, p, P.child_a(p, e), name, m)
+    elseif k == KA.INDEX then
+        m = mode_scan_expr(an, p, P.child_a(p, e), name, m)
+        return mode_scan_expr(an, p, P.child_b(p, e), name, m)
+    elseif k == KA.CALL then
+        m = mode_scan_expr(an, p, P.child_a(p, e), name, m)
+        local a = P.child_b(p, e)
+        while a ~= 0 do
+            m = mode_scan_expr(an, p, a, name, m)
+            a = P.next_of(p, a)
+        end
+        return m
+    elseif k == KA.METHOD_CALL then
+        m = mode_scan_expr(an, p, P.child_a(p, e), name, m)
+        local a = P.child_c(p, e)
+        while a ~= 0 do
+            m = mode_scan_expr(an, p, a, name, m)
+            a = P.next_of(p, a)
+        end
+        return m
+    elseif k == KA.BIN then
+        m = mode_scan_expr(an, p, P.child_a(p, e), name, m)
+        return mode_scan_expr(an, p, P.child_b(p, e), name, m)
+    elseif k == KA.UN then
+        return mode_scan_expr(an, p, P.child_a(p, e), name, m)
+    elseif k == KA.TABLE then
+        local f = P.child_a(p, e)
+        while f ~= 0 do
+            local fk = P.kind_of(p, f)
+            if fk == KA.TABLE_NAMED then
+                m = mode_scan_escape(an, p, P.child_b(p, f), name, m)
+            elseif fk == KA.TABLE_POS then
+                -- the positional field's value is child_a (no name)
+                m = mode_scan_escape(an, p, P.child_a(p, f), name, m)
+            elseif fk == KA.TABLE_INDEXED then
+                m = mode_scan_expr(an, p, P.child_a(p, f), name, m)
+                m = mode_scan_escape(an, p, P.child_b(p, f), name, m)
+            end
+            f = P.next_of(p, f)
+        end
+        return m
+    elseif k == KA.IS then
+        return mode_scan_expr(an, p, P.child_a(p, e), name, m)
+    end
+    -- literals, Function (no closures): nothing
+    return m
+end
+
+function mode_scan_escape(an, p, e: int, name: string, m: int): int
+    if P.kind_of(p, e) == KA.VAR then
+        local n = P.child_a(p, e)
+        if P.name_text(p, n) == name then
+            return MD_CONSUME
+        end
+    end
+    return mode_scan_expr(an, p, e, name, m)
+end
+
+function mode_scan_expr_assign(an, p, e: int, name: string, m: int): int
+    if P.kind_of(p, e) == KA.VAR then
+        local n = P.child_a(p, e)
+        if P.name_text(p, n) == name and m == MD_READ then
+            return MD_MUTATE
+        end
+        return m
+    end
+    return mode_scan_expr(an, p, e, name, m)
+end
+
+-- compute_modes: one mode row per param, in param order.
+function fn_param_modes(an, p, fid: int): int[]
+    -- fid is Rust's 0-based FuncId (funcs.get(fid).param_modes there);
+    -- the analyzer's fn/loc rows are 1-based, so +1 on both reads.
+    local out: int[] = { }
+    local body = P.id_at(an.fn_body, fid + 1)
+    local params = AN.fn_params_of(an, fid + 1)
+    local i = 1
+    local n = #params
+    while i <= n do
+        local row = P.id_at(params, i)
+        local nm = sd_at(an.loc_name, row)
+        table.insert(out, mode_scan_block(an, p, body, nm, MD_READ))
+        i += 1
+    end
+    return out
+end
+
+-- ---------------------------------------------------------------------------
+-- Statement rows
+-- ---------------------------------------------------------------------------
+
+-- One row per statement; empty payload columns are 0/"" and the
+-- per-kind readers ignore the rest. st_items is the ol-chain head
+-- (Call args, Array items, Record fields).
+function push_st(m, kind: int, mf: int, blk: int, place: int, base: int, field: string, index: int, value: int, lhs: int, rhs: int, op: int, items: int, calleep: int, callee: int, file: int, lo: int, hi: int): int
+    table.insert(m.st_kind, kind)
+    table.insert(m.st_fn, mf)
+    table.insert(m.st_blk, blk)
+    table.insert(m.st_place, place)
+    table.insert(m.st_base, base)
+    table.insert(m.st_field, field)
+    table.insert(m.st_index, index)
+    table.insert(m.st_value, value)
+    table.insert(m.st_lhs, lhs)
+    table.insert(m.st_rhs, rhs)
+    table.insert(m.st_op, op)
+    table.insert(m.st_items, items)
+    table.insert(m.st_calleep, calleep)
+    table.insert(m.st_callee, callee)
+    table.insert(m.st_file, file)
+    table.insert(m.st_lo, lo)
+    table.insert(m.st_hi, hi)
+    return #m.st_kind
+end
+
+-- One block row (placeholder term Goto(self)); blocks are appended
+-- in id order per mf.
+function push_bk(m, mf: int): int
+    local row = #m.bk_fn + 1
+    table.insert(m.bk_fn, mf)
+    table.insert(m.bk_term, TM_GOTO)
+    table.insert(m.bk_goto, 0)
+    table.insert(m.bk_cond, 0)
+    table.insert(m.bk_then, 0)
+    table.insert(m.bk_else, 0)
+    table.insert(m.bk_ret, 0)
+    table.insert(m.bk_abort, "")
+    return row
+end
+
+function set_bk_goto(m, row: int, to: int)
+    m.bk_term[row] = TM_GOTO
+    m.bk_goto[row] = to
+end
+
+function set_bk_branch(m, row: int, cond: int, thenb: int, elseb: int)
+    m.bk_term[row] = TM_BRANCH
+    m.bk_cond[row] = cond
+    m.bk_then[row] = thenb
+    m.bk_else[row] = elseb
+end
+
+function set_bk_return(m, row: int, ret: int)
+    m.bk_term[row] = TM_RETURN
+    m.bk_ret[row] = ret
+end
+
+-- The by-decl slot table (Slots::by_decl — per function, keyed by
+-- the decl span). Returns the slot id or 0.
+function decl_find(m, mf: int, file: int, lo: int, hi: int): int
+    if lo + 1 <= #m.declb_head then
+        local row = P.id_at(m.declb_head, lo + 1)
+        while row ~= 0 do
+            if P.id_at(m.declb_fn, row) == mf and P.id_at(m.declb_file, row) == file and P.id_at(m.declb_hi, row) == hi then
+                return P.id_at(m.declb_slot, row)
+            end
+            row = P.id_at(m.declb_next, row)
+        end
+    end
+    return 0
+end
+
+function decl_set(m, mf: int, file: int, lo: int, hi: int, slot: int)
+    while #m.declb_head < lo + 1 do
+        table.insert(m.declb_head, 0)
+    end
+    local row = P.id_at(m.declb_head, lo + 1)
+    while row ~= 0 do
+        if P.id_at(m.declb_fn, row) == mf and P.id_at(m.declb_file, row) == file and P.id_at(m.declb_hi, row) == hi then
+            return
+        end
+        row = P.id_at(m.declb_next, row)
+    end
+    table.insert(m.declb_fn, mf)
+    table.insert(m.declb_file, file)
+    table.insert(m.declb_lo, lo)
+    table.insert(m.declb_hi, hi)
+    table.insert(m.declb_slot, slot)
+    table.insert(m.declb_next, P.id_at(m.declb_head, lo + 1))
+    m.declb_head[lo + 1] = #m.declb_fn
+end
+
+-- ---------------------------------------------------------------------------
+-- The builder (lower.rs's Builder, per current function)
+-- ---------------------------------------------------------------------------
+
+-- Scope rows for drop elaboration: (scope, slot, owning, span).
+-- Loop context rows: (cont, brk, iterated, body_scope).
+
+function b_new(c, mf: int, fname: string, is_main: int, fid: int)
+    -- b holds ONLY per-function state; m/an/p live on the context
+    -- record c (never re-stored — the moveck would otherwise move
+    -- them out of every caller)
+    local b = {
+        mf = mf,          -- the mf row
+        fid = fid,        -- HIR fid+1 (0 = main)
+        is_main = is_main,
+        -- blocks: mf_blk_* ranges; the current open block id
+        cur_blk = 0,
+        cur_start = #c.m.st_kind + 1,    -- first st row of the open block
+        sealed = { },     -- block ids (within-mf) already terminated
+        -- scopes
+        scp_scope = { }, scp_slot = { }, scp_own = { },
+        scp_file = { }, scp_lo = { }, scp_hi = { },
+        scope_stack = { 0 },
+        n_scopes = 1,
+        -- loops
+        lp_cont = { }, lp_brk = { }, lp_iterated = { }, lp_body_scope = { },
+        pending_callee = -2,  -- -2 = None, -1 = MAX sentinel, else fid
+    }
+    -- the entry block (bb0) is allocated immediately so every later
+    -- new_block id is > 0 (Rust's Builder::new)
+    push_bk(c.m, mf)
+    return b
+end
+
+function bk_row_of(c, b, id: int): int
+    return P.id_at(c.m.mf_blk_start, b.mf) + id
+end
+
+function b_block_count(c, b): int
+    return #c.m.bk_fn - P.id_at(c.m.mf_blk_start, b.mf) + 1
+end
+
+function b_is_sealed(c, b, id: int): bool
+    local i = 1
+    local n = #b.sealed
+    while i <= n do
+        if P.id_at(b.sealed, i) == id then
+            return true
+        end
+        i += 1
+    end
+    return false
+end
+
+function b_mark_sealed(c, b, id: int)
+    table.insert(b.sealed, id)
+end
+
+function b_push_stmt(c, b, kind: int, place: int, base: int, field: string, index: int, value: int, lhs: int, rhs: int, op: int, items: int, calleep: int, callee: int, file: int, lo: int, hi: int): int
+    b_continue_after_seal(c, b)
+    return push_st(c.m, kind, b.mf, b.cur_blk, place, base, field, index,
+                   value, lhs, rhs, op, items, calleep, callee,
+                   file, lo, hi)
+end
+
+-- Allocate a new (empty) block id; placeholder Goto(self).
+function b_new_block(c, b): int
+    push_bk(c.m, b.mf)
+    return b_block_count(c, b) - 1
+end
+
+-- Seal the current open statements into block `id` (within-mf id)
+-- with a term. The statements of the current block are the st rows
+-- from cur_start (they already carry st_blk = the id they were
+-- emitted under — but a seal may retarget them, so rewrite st_blk
+-- for the rows emitted into the CURRENT open block).
+function b_seal_into(c, b, id: int, term: string, a: int, cond: int, d: int, r: int)
+    local m = c.m
+    local row = bk_row_of(c, b, id)
+    -- retarget this block's statements: everything emitted since the
+    -- last seal boundary belongs to the block being sealed (Rust's
+    -- blocks[id] = Block { stmts: take(cur), .. })
+    local i = b.cur_start
+    local n = #m.st_kind
+    while i <= n do
+        if P.id_at(m.st_fn, i) == b.mf then
+            m.st_blk[i] = id
+        end
+        i += 1
+    end
+    if term == "goto" then
+        set_bk_goto(m, row, a)
+    elseif term == "branch" then
+        set_bk_branch(m, row, cond, a, d)
+    elseif term == "return" then
+        set_bk_return(m, row, r)
+    end
+    b_mark_sealed(c, b, id)
+    b.cur_start = #m.st_kind + 1
+end
+
+-- After a mid-block seal (break/continue/return), continue emitting
+-- into a fresh block.
+function b_continue_after_seal(c, b)
+    if b_is_sealed(c, b, b.cur_blk) then
+        local nb = b_new_block(c, b)
+        b_switch_to(c, b, nb)
+    end
+end
+
+-- Finish a loop: seal its exit block as a fall-through into a fresh
+-- continuation block and make that current.
+function b_loop_exit_to(c, b, exit: int)
+    local cont = b_new_block(c, b)
+    b_seal_into(c, b, exit, "goto", cont, 0, 0, 0)
+    b_switch_to(c, b, cont)
+end
+
+-- Seal the current block. Returns the sealed id.
+function b_seal(c, b, term: string, a: int, cond: int, d: int, r: int): int
+    b_seal_into(c, b, b.cur_blk, term, a, cond, d, r)
+    return b.cur_blk
+end
+
+function b_switch_to(c, b, id: int)
+    b.cur_blk = id
+end
+
+-- cur_start bookkeeping: switch_to must not reset it (statements
+-- emitted after a seal belong to the new current block from now on;
+-- the seal already advanced cur_start).
+function b_cur_scope(c, b): int
+    return P.id_at(b.scope_stack, #b.scope_stack)
+end
+
+function b_open_scope(c, b): int
+    local id = b.n_scopes
+    b.n_scopes += 1
+    table.insert(b.scope_stack, id)
+    return id
+end
+
+function b_close_scope(c, b, id: int)
+    table.remove(b.scope_stack, #b.scope_stack)
+    -- drop elaboration, in declaration order
+    local i = 1
+    local n = #b.scp_scope
+    while i <= n do
+        if P.id_at(b.scp_scope, i) == id then
+            if P.id_at(b.scp_own, i) == 1 then
+                local slot = P.id_at(b.scp_slot, i)
+                b_push_stmt(c, b, ST_DROP, pl_local(c.m, slot), 0, "", 0, 0, 0,
+                            0, 0, 0, 0, 0, P.id_at(b.scp_file, i),
+                            P.id_at(b.scp_lo, i), P.id_at(b.scp_hi, i))
+            end
+        end
+        i += 1
+    end
+end
+
+-- Slots -----------------------------------------------------------------
+
+function slots_named(c, b, name: string, file: int, lo: int, hi: int, owning: int, ty: int): int
+    local found = decl_find(c.m, b.mf, file, lo, hi)
+    if found ~= 0 then
+        return found
+    end
+    local m = c.m
+    -- slot ids are Rust's LocalId: PER-FUNCTION 0-based indices.
+    -- The arena rows are global (sl_* grows monotonically; the row
+    -- of this fn's idx is start + idx — lowering is sequential).
+    local idx = P.id_at(m.mf_slot_count, b.mf)
+    local slot = P.id_at(m.mf_slot_start, b.mf) + idx
+    m.mf_slot_count[b.mf] = idx + 1
+    table.insert(m.sl_name, name)
+    table.insert(m.sl_owning, owning)
+    table.insert(m.sl_ty, ty)
+    table.insert(m.sl_file, file)
+    table.insert(m.sl_lo, lo)
+    table.insert(m.sl_hi, hi)
+    decl_set(c.m, b.mf, file, lo, hi, idx)
+    return idx
+end
+
+function slots_temp(c, b, ty: int): int
+    local m = c.m
+    -- Rust's Slots::temp: id = names.len() — the per-function
+    -- 0-based index (returned as the place slot, like Rust's
+    -- LocalId); the arena row is start + idx.
+    local idx = P.id_at(m.mf_slot_count, b.mf)
+    local slot = P.id_at(m.mf_slot_start, b.mf) + idx
+    m.mf_slot_count[b.mf] = idx + 1
+    table.insert(m.sl_name, "t" .. tostring(idx))
+    table.insert(m.sl_owning, 0)
+    table.insert(m.sl_ty, ty)
+    table.insert(m.sl_file, 0)
+    table.insert(m.sl_lo, 0)
+    table.insert(m.sl_hi, 0)
+    return idx
+end
+
+-- Resolution -----------------------------------------------------------
+
+-- The res row at a node's span (the analyzer's rt_get_node shape).
+function res_of_node(c, b, id: int)
+    local an = c.an
+    local file = P.file_of(c.p, id)
+    local lo = P.lo_of(c.p, id)
+    local hi = P.hi_of(c.p, id)
+    if lo + 1 <= #an.bucket_head then
+        local row = P.id_at(an.bucket_head, lo + 1)
+        while row ~= 0 do
+            if P.id_at(an.rt_file, row) == file and P.id_at(an.rt_hi, row) == hi then
+                return {
+                    k = P.id_at(an.rt_k, row),
+                    a = P.id_at(an.rt_a, row),
+                    b = P.id_at(an.rt_b, row),
+                    s = sd_at(an.rt_s, row),
+                }
+            end
+            row = P.id_at(an.rt_next, row)
+        end
+    end
+    return nil
+end
+
+function ty_of_node(c, b, id: int): int
+    return AN.tt_get(c.an, P.file_of(c.p, id), P.lo_of(c.p, id),
+                     P.hi_of(c.p, id))
+end
+
+-- Builder::place_for — None becomes 0, and the result is a place
+-- ROW (Local/Global only here; callers wrap with pl_*).
+-- Returns {kind = PL_LOCAL/PL_GLOBAL/0, slot = n}.
+function place_for(c, b, id: int)
+    local res = res_of_node(c, b, id)
+    if res == nil then
+        return { kind = 0, slot = 0 }
+    end
+    if res.k == 2 then
+        -- RK_LOCAL: a = mf row (1-based), b = local row
+        return { kind = PL_LOCAL, slot = loc_idx_of_row(c.an, res.b) }
+    end
+    if res.k == 1 then
+        -- RK_GLOBAL: a = global row (1-based); slot id == global idx
+        if b.is_main == 1 then
+            return { kind = PL_LOCAL, slot = res.a - 1 }
+        end
+        return { kind = PL_GLOBAL, slot = res.a - 1 }
+    end
+    return { kind = 0, slot = 0 }
+end
+
+-- The per-mf Rust local index of a live loc row.
+function loc_idx_of_row(an, row: int): int
+    return P.id_at(an.loc_idx, row)
+end
+
+-- ---------------------------------------------------------------------------
+-- Expressions (expr_kind / expr_to_place)
+-- ---------------------------------------------------------------------------
+
+-- The HIR mf row (1-based) for a fid (0-based Rust FuncId), 0 = none.
+function hir_fn_row(an, fid: int): int
+    local i = 1
+    local n = #an.fn_name
+    while i <= n do
+        if P.id_at(an.fn_row, i) == fid then
+            return i
+        end
+        i += 1
+    end
+    return 0
+end
+
+-- The static type of a LOCAL binding: funcs[of].locals[idx].ty.
+-- loc rows are keyed by owner + idx; find the LIVE row.
+function local_binding_ty(c, b, of_fid: int, idx: int): int
+    local an = c.an
+    local i = 1
+    local n = #an.loc_owner
+    while i <= n do
+        if P.id_at(an.loc_owner, i) == of_fid + 1 and P.id_at(an.loc_idx, i) == idx and P.id_at(an.loc_dead, i) == 0 then
+            return P.id_at(an.loc_ty, i)
+        end
+        i += 1
+    end
+    return TY.T_UNKNOWN
+end
+
+-- The static type of a chunk global binding.
+function global_binding_ty(c, b, gidx: int): int
+    local an = c.an
+    if gidx + 1 <= #an.glob_name then
+        return P.id_at(an.glob_ty, gidx + 1)
+    end
+    return TY.T_UNKNOWN
+end
+
+-- expr (moving use) / expr_borrow (borrowing use).
+function b_expr(c, b, e: int): int
+    return b_expr_kind(c, b, e, 0)
+end
+
+function b_expr_borrow(c, b, e: int): int
+    return b_expr_kind(c, b, e, 1)
+end
+
+function b_expr_kind(c, b, e: int, borrow: int): int
+    local m = c.m
+    local p = c.p
+    local k = P.kind_of(p, e)
+    if k == KA.NIL then
+        return op_const_nil(m)
+    elseif k == KA.BOOL then
+        return op_const_bool(m, P.ival_of(p, e))
+    elseif k == KA.INT then
+        return op_const_int(m, P.ival_of(p, e))
+    elseif k == KA.FLOAT then
+        return op_const_float(m, P.fval_of(p, e))
+    elseif k == KA.STR then
+        return op_const_str(m, P.sval_of(p, e))
+    elseif k == KA.VAR then
+        local n = P.child_a(p, e)
+        local res = res_of_node(c, b, n)
+        -- a top-level function used as a VALUE: NsFunc("", "<fid>")
+        if res ~= nil and res.k == 4 and res.s == "" then
+            return op_const_func(m, res.a - 1)
+        end
+        -- function-typed local/global used as a value
+        if res ~= nil and res.k == 2 then
+            local ty = local_binding_ty(c, b, res.a - 1, loc_idx_of_row(c.an, res.b))
+            if ty ~= 0 and TY.ty_kind_of(c.an.t, ty) == TY.K_FUNC then
+                return op_const_func(m, TY.ty_payload(c.an.t, ty) - 1)
+            end
+        end
+        if res ~= nil and res.k == 1 then
+            local gty = global_binding_ty(c, b, res.a - 1)
+            if gty ~= 0 and TY.ty_kind_of(c.an.t, gty) == TY.K_FUNC then
+                return op_const_func(m, TY.ty_payload(c.an.t, gty) - 1)
+            end
+        end
+        local ty = ty_of_node(c, b, n)
+        local pf = place_for(c, b, n)
+        if pf.kind ~= 0 then
+            local place
+            if pf.kind == PL_LOCAL then
+                place = pl_local(m, pf.slot)
+            else
+                place = pl_global(m, pf.slot)
+            end
+            if TY.ty_is_copy(c.an.t, ty) or borrow == 1 then
+                return op_copy(m, place)
+            end
+            return op_move(m, place)
+        end
+        return op_const_nil(m)
+    end
+    -- complex expression: lower to a temp, read it as a copy
+    local place = b_expr_to_place(c, b, e)
+    return op_copy(m, place)
+end
+
+function b_expr_to_place(c, b, e: int): int
+    local m = c.m
+    local p = c.p
+    local k = P.kind_of(p, e)
+    if k == KA.NIL or k == KA.BOOL or k == KA.INT or k == KA.FLOAT or k == KA.STR or k == KA.VAR then
+        local o = b_expr(c, b, e)
+        local ok = P.id_at(m.op_kind, o)
+        if ok == OP_COPY or ok == OP_MOVE then
+            return P.id_at(m.op_place, o)
+        end
+        -- constant: materialize into a fresh temp
+        local ty = ty_of_node(c, b, e)
+        local out = slots_temp(c, b, ty)
+        local file = P.file_of(p, e)
+        local lo = P.lo_of(p, e)
+        local hi = P.hi_of(p, e)
+        b_push_stmt(c, b, ST_ASSIGN, pl_local(m, out), 0, "", 0, o, 0, 0, 0, 0, 0, 0, file, lo, hi)
+        return pl_local(m, out)
+    elseif k == KA.FIELD then
+        local base = P.child_a(p, e)
+        local fname_node = P.child_b(p, e)
+        local field = P.name_text(p, fname_node)
+        local fspan = fname_node
+        -- math.pi / math.e: namespace constants, not fields
+        local is_math = 0
+        if P.kind_of(p, base) == KA.VAR then
+            local bn = P.child_a(p, base)
+            if P.name_text(p, bn) == "math" and res_of_node(c, b, bn) == nil then
+                is_math = 1
+            end
+        end
+        if is_math == 1 then
+            local v = SF.const_value(field)
+            if v ~= nil then
+                local out = slots_temp(c, b, ty_of_node(c, b, e))
+                local file = P.file_of(p, e)
+                local lo = P.lo_of(p, e)
+                local hi = P.hi_of(p, e)
+                b_push_stmt(c, b, ST_ASSIGN, pl_local(m, out), 0, "", 0, op_const_float(m, v), 0, 0, 0, 0, 0, 0, file, lo, hi)
+                return pl_local(m, out)
+            end
+        end
+        local bp = b_expr_to_place(c, b, base)
+        local out = slots_temp(c, b, ty_of_node(c, b, e))
+        local file = P.file_of(p, fspan)
+        local lo = P.lo_of(p, fspan)
+        local hi = P.hi_of(p, fspan)
+        b_push_stmt(c, b, ST_GETFIELD, pl_local(m, out), bp, field, 0, 0, 0, 0, 0, 0, 0, 0, file, lo, hi)
+        return pl_local(m, out)
+    elseif k == KA.INDEX then
+        local base = P.child_a(p, e)
+        local index = P.child_b(p, e)
+        local bp = b_expr_to_place(c, b, base)
+        local idx = b_expr(c, b, index)
+        local out = slots_temp(c, b, ty_of_node(c, b, e))
+        local file = P.file_of(p, index)
+        local lo = P.lo_of(p, index)
+        local hi = P.hi_of(p, index)
+        b_push_stmt(c, b, ST_GETINDEX, pl_local(m, out), bp, "", idx, 0, 0, 0, 0, 0, 0, 0, file, lo, hi)
+        return pl_local(m, out)
+    elseif k == KA.CALL then
+        return b_lower_call(c, b, e)
+    elseif k == KA.METHOD_CALL then
+        return b_lower_method_call(c, b, e)
+    elseif k == KA.BIN then
+        local op = P.ival_of(p, e)
+        if op == KA.BIN_AND or op == KA.BIN_OR then
+            return b_short_circuit(c, b, e, op)
+        end
+        local lhs = P.child_a(p, e)
+        local rhs = P.child_b(p, e)
+        local borrow = 0
+        if op == KA.BIN_EQ or op == KA.BIN_NE or op == KA.BIN_LT or op == KA.BIN_GT or op == KA.BIN_LE or op == KA.BIN_GE then
+            borrow = 1
+        end
+        local l
+        local r
+        if borrow == 1 then
+            l = b_expr_borrow(c, b, lhs)
+            r = b_expr_borrow(c, b, rhs)
+        else
+            l = b_expr(c, b, lhs)
+            r = b_expr(c, b, rhs)
+        end
+        local out = slots_temp(c, b, ty_of_node(c, b, e))
+        local file = P.file_of(p, e)
+        local lo = P.lo_of(p, e)
+        local hi = P.hi_of(p, e)
+        local kind
+        if op == KA.BIN_CONCAT then
+            kind = ST_CONCAT
+        elseif borrow == 1 then
+            kind = ST_CMP
+        else
+            kind = ST_BIN
+        end
+        b_push_stmt(c, b, kind, pl_local(m, out), 0, "", 0, 0, l, r, op, 0, 0, 0, file, lo, hi)
+        return pl_local(m, out)
+    elseif k == KA.UN then
+        local op = P.ival_of(p, e)
+        local operand = P.child_a(p, e)
+        local v = b_expr_borrow(c, b, operand)
+        local out = slots_temp(c, b, ty_of_node(c, b, e))
+        local file = P.file_of(p, e)
+        local lo = P.lo_of(p, e)
+        local hi = P.hi_of(p, e)
+        if op == UN_LEN then
+            b_push_stmt(c, b, ST_LEN, pl_local(m, out), 0, "", 0, v, 0, 0, op, 0, 0, 0, file, lo, hi)
+        else
+            b_push_stmt(c, b, ST_UN, pl_local(m, out), 0, "", 0, v, 0, 0, op, 0, 0, 0, file, lo, hi)
+        end
+        return pl_local(m, out)
+    elseif k == KA.TABLE then
+        local ty = ty_of_node(c, b, e)
+        local out = slots_temp(c, b, ty)
+        local file = P.file_of(p, e)
+        local lo = P.lo_of(p, e)
+        local hi = P.hi_of(p, e)
+        -- positional and named (operand, name) chains, in source order
+        local pos_head = 0
+        local pos_tail = 0
+        local pos_count = 0
+        local named_head = 0
+        local named_tail = 0
+        local named_count = 0
+        local f = P.child_a(p, e)
+        while f ~= 0 do
+            local fk = P.kind_of(p, f)
+            if fk == KA.TABLE_POS then
+                local v = b_expr(c, b, P.child_a(p, f))
+                local row = ol_cons(m, 0, v, "")
+                if pos_head == 0 then
+                    pos_head = row
+                    pos_tail = row
+                else
+                    m.ol_next[pos_tail] = row
+                    pos_tail = row
+                end
+                pos_count += 1
+            elseif fk == KA.TABLE_NAMED then
+                local nm = P.child_a(p, f)
+                local v = b_expr(c, b, P.child_b(p, f))
+                local row = ol_cons(m, 0, v, P.name_text(p, nm))
+                if named_head == 0 then
+                    named_head = row
+                    named_tail = row
+                else
+                    m.ol_next[named_tail] = row
+                    named_tail = row
+                end
+                named_count += 1
+            elseif fk == KA.TABLE_INDEXED then
+                -- sparse literal: treated as positional (Rust's MVP)
+                local v = b_expr(c, b, P.child_b(p, f))
+                local row = ol_cons(m, 0, v, "")
+                if pos_head == 0 then
+                    pos_head = row
+                    pos_tail = row
+                else
+                    m.ol_next[pos_tail] = row
+                    pos_tail = row
+                end
+                pos_count += 1
+            end
+            f = P.next_of(p, f)
+        end
+        if TY.ty_kind_of(c.an.t, ty) == TY.K_RECORD and named_count > 0 then
+            b_push_stmt(c, b, ST_RECORD, pl_local(m, out), 0, "", 0, 0, 0, 0, 0, named_head, 0, 0, file, lo, hi)
+        else
+            b_push_stmt(c, b, ST_ARRAY, pl_local(m, out), 0, "", 0, 0, 0, 0, 0, pos_head, 0, 0, file, lo, hi)
+        end
+        return pl_local(m, out)
+    elseif k == KA.FUNCTION then
+        -- a function VALUE: the fid from the use site's type/res
+        -- (ty_func payloads are 1-based fn rows; FuncId is 0-based)
+        local fid = FID_MAX
+        local frow = 0
+        local ty = ty_of_node(c, b, e)
+        if ty ~= 0 and TY.ty_kind_of(c.an.t, ty) == TY.K_FUNC then
+            frow = TY.ty_payload(c.an.t, ty)
+            fid = frow - 1
+        else
+            local res = res_of_node(c, b, e)
+            if res ~= nil and res.k == 4 and res.s == "" then
+                fid = res.a - 1
+                frow = res.a
+            end
+        end
+        local out
+        if frow ~= 0 then
+            out = slots_temp(c, b, TY.ty_func(c.an.t, frow))
+        else
+            out = slots_temp(c, b, ty_of_node(c, b, e))
+        end
+        local file = P.file_of(p, e)
+        local lo = P.lo_of(p, e)
+        local hi = P.hi_of(p, e)
+        b_push_stmt(c, b, ST_ASSIGN, pl_local(m, out), 0, "", 0, op_const_func(m, fid), 0, 0, 0, 0, 0, 0, file, lo, hi)
+        return pl_local(m, out)
+    elseif k == KA.IS then
+        local expr = P.child_a(p, e)
+        local tyn = P.child_b(p, e)
+        local v = b_expr(c, b, expr)
+        local tag = slots_temp(c, b, TY.T_STR)
+        local file = P.file_of(p, e)
+        local lo = P.lo_of(p, e)
+        local hi = P.hi_of(p, e)
+        local argv = ol_cons(c.m, 0, v, "")
+        b_push_stmt(c, b, ST_CALL, pl_local(m, tag), 0, "", 0, 0, 0, 0, 0, argv, CL_BUILTIN, 5, file, lo, hi)
+        local out = slots_temp(c, b, TY.T_BOOL)
+        b_push_stmt(c, b, ST_CMP, pl_local(m, out), 0, "", 0, 0, op_copy(m, pl_local(m, tag)), op_const_str(m, P.name_text(p, tyn)), KA.BIN_EQ, 0, 0, 0, file, lo, hi)
+        return pl_local(m, out)
+    end
+    -- unreachable on clean HIRs (the MIR pass is gated on a clean
+    -- front end); degrade to a nil temp rather than panicking
+    local out = slots_temp(c, b, TY.T_UNKNOWN)
+    return pl_local(m, out)
+end
+
+-- ---------------------------------------------------------------------------
+-- Calls (lower.rs's Expr::Call / Expr::MethodCall arms)
+-- ---------------------------------------------------------------------------
+
+-- plain_args: args_for(pending_callee, args) — consume-mode params
+-- read as moves, everything else borrows.
+function b_plain_args(c, b, args_head: int): int
+    local m = c.m
+    local modes: int[] = { }
+    if b.pending_callee >= 0 then
+        modes = fn_param_modes(c.an, c.p, b.pending_callee)
+    end
+    local head = 0
+    local tail = 0
+    local i = 1
+    local a = args_head
+    while a ~= 0 do
+        local consume = 0
+        if i <= #modes then
+            if P.id_at(modes, i) == MD_CONSUME then
+                consume = 1
+            end
+        end
+        local o
+        if consume == 1 then
+            o = b_expr(c, b, a)
+        else
+            o = b_expr_borrow(c, b, a)
+        end
+        local row = ol_cons(m, 0, o, "")
+        if head == 0 then
+            head = row
+            tail = row
+        else
+            m.ol_next[tail] = row
+            tail = row
+        end
+        i += 1
+        a = P.next_of(c.p, a)
+    end
+    return head
+end
+
+-- The namespace-method fid for `recv:method()` — the first
+-- namespace in SORTED order defining the method (Rust iterates the
+-- BTreeMap), or the MAX sentinel.
+function ns_method_fid(c, b, method: string): int
+    local an = c.an
+    local ni = 1
+    local nn = #an.ns_name
+    while ni <= nn do
+        local ms = P.id_at(an.ns_m_start, ni)
+        local me = P.id_at(an.ns_m_end, ni)
+        local mi = ms
+        while mi < me do
+            if sd_at(an.nsm_name, mi) == method then
+                return P.id_at(an.nsm_fid, mi) - 1
+            end
+            mi += 1
+        end
+        ni += 1
+    end
+    return FID_MAX
+end
+
+-- Expr::Call → the temp place holding the result.
+function b_lower_call(c, b, e: int): int
+    local m = c.m
+    local p = c.p
+    local func = P.child_a(p, e)
+    local args = P.child_b(p, e)
+    local calleep = CL_FUNC
+    local callee = FID_MAX
+    local argv = 0
+    local fk = P.kind_of(p, func)
+    if fk == KA.FIELD then
+        -- string.upper(s) / KA.f() — the Std res wins first
+        local res = res_of_node(c, b, func)
+        if res ~= nil and res.k == 5 then
+            calleep = CL_STD
+            callee = res.a
+            argv = b_plain_args(c, b, args)
+        else
+            local base = P.child_a(p, func)
+            local fnode = P.child_b(p, func)
+            if P.kind_of(p, base) == KA.VAR then
+                local bn = P.child_a(p, base)
+                local bname = P.name_text(p, bn)
+                local mfid = ns_method_in(c, b, bname, P.name_text(p, fnode))
+                if mfid ~= -2 then
+                    callee = mfid
+                    b.pending_callee = mfid
+                    argv = b_plain_args(c, b, args)
+                    b.pending_callee = -2
+                else
+                    -- function-valued record field (module exports)
+                    local ty = ty_of_node(c, b, func)
+                    local fid = FID_MAX
+                    if ty ~= 0 and TY.ty_kind_of(c.an.t, ty) == TY.K_FUNC then
+                        fid = TY.ty_payload(c.an.t, ty) - 1
+                    end
+                    callee = fid
+                    if fid >= 0 then
+                        b.pending_callee = fid
+                    end
+                    argv = b_plain_args(c, b, args)
+                    b.pending_callee = -2
+                end
+            else
+                argv = b_plain_args(c, b, args)
+            end
+        end
+    elseif fk == KA.VAR then
+        local fnode = P.child_a(p, func)
+        local res = res_of_node(c, b, fnode)
+        if res ~= nil and res.k == 4 and res.s == "" then
+            -- top-level function: NsFunc("", "<fid>")
+            callee = res.a - 1
+            if callee >= 0 then
+                b.pending_callee = callee
+            end
+            argv = b_plain_args(c, b, args)
+            b.pending_callee = -2
+        elseif res ~= nil and res.k == 2 then
+            local ty = local_binding_ty(c, b, res.a - 1, loc_idx_of_row(c.an, res.b))
+            local fid = FID_MAX
+            if ty ~= 0 and TY.ty_kind_of(c.an.t, ty) == TY.K_FUNC then
+                fid = TY.ty_payload(c.an.t, ty) - 1
+            end
+            callee = fid
+            if fid >= 0 then
+                b.pending_callee = fid
+            end
+            argv = b_plain_args(c, b, args)
+            b.pending_callee = -2
+        elseif res ~= nil and res.k == 1 then
+            local gty = global_binding_ty(c, b, res.a - 1)
+            local fid = FID_MAX
+            if gty ~= 0 and TY.ty_kind_of(c.an.t, gty) == TY.K_FUNC then
+                fid = TY.ty_payload(c.an.t, gty) - 1
+            end
+            callee = fid
+            if fid >= 0 then
+                b.pending_callee = fid
+            end
+            argv = b_plain_args(c, b, args)
+            b.pending_callee = -2
+        elseif res ~= nil and res.k == 3 then
+            -- RK_BUILTIN: a = builtin id 1..6
+            calleep = CL_BUILTIN
+            callee = res.a
+            if res.a == 4 then
+                -- copy(x) only looks at x: borrow
+                argv = b_borrow_args(c, b, args)
+            else
+                argv = b_plain_args(c, b, args)
+            end
+        else
+            argv = b_plain_args(c, b, args)
+        end
+    else
+        argv = b_plain_args(c, b, args)
+    end
+    local out = slots_temp(c, b, ty_of_node(c, b, e))
+    local file = P.file_of(p, e)
+    local lo = P.lo_of(p, e)
+    local hi = P.hi_of(p, e)
+    b_push_stmt(c, b, ST_CALL, pl_local(m, out), 0, "", 0, 0, 0, 0, 0, argv, calleep, callee, file, lo, hi)
+    return pl_local(m, out)
+end
+
+-- copy(x)'s argument list: every arg borrows.
+function b_borrow_args(c, b, args_head: int): int
+    local m = c.m
+    local head = 0
+    local tail = 0
+    local a = args_head
+    while a ~= 0 do
+        local o = b_expr_borrow(c, b, a)
+        local row = ol_cons(m, 0, o, "")
+        if head == 0 then
+            head = row
+            tail = row
+        else
+            m.ol_next[tail] = row
+            tail = row
+        end
+        a = P.next_of(c.p, a)
+    end
+    return head
+end
+
+-- The fid of `NS.method` when NS names a namespace, -2 when the base
+-- is not a namespace (the function-valued-field path follows).
+function ns_method_in(c, b, ns: string, method: string): int
+    local an = c.an
+    local ni = 1
+    local nn = #an.ns_name
+    while ni <= nn do
+        if sd_at(an.ns_name, ni) == ns then
+            local ms = P.id_at(an.ns_m_start, ni)
+            local me = P.id_at(an.ns_m_end, ni)
+            local mi = ms
+            while mi < me do
+                if sd_at(an.nsm_name, mi) == method then
+                    return P.id_at(an.nsm_fid, mi) - 1
+                end
+                mi += 1
+            end
+            return -2
+        end
+        ni += 1
+    end
+    return -2
+end
+
+-- Expr::MethodCall → the temp place holding the result.
+function b_lower_method_call(c, b, e: int): int
+    local m = c.m
+    local p = c.p
+    local recv = P.child_a(p, e)
+    local mnode = P.child_b(p, e)
+    local args = P.child_c(p, e)
+    local method = P.name_text(p, mnode)
+    local calleep
+    local callee
+    -- the std method sugar resolves at the METHOD_CALL's own span
+    local res = res_of_node(c, b, e)
+    if res ~= nil and res.k == 5 then
+        calleep = CL_STD
+        callee = res.a
+        -- pending stays unset: plain_args borrows everything
+    else
+        local fid = ns_method_fid(c, b, method)
+        calleep = CL_FUNC
+        callee = fid
+        if fid >= 0 then
+            b.pending_callee = fid
+        end
+    end
+    local recv_op = b_expr_borrow(c, b, recv)
+    local args_head = b_plain_args(c, b, args)
+    b.pending_callee = -2
+    local argv = ol_cons(m, args_head, recv_op, "")
+    local out = slots_temp(c, b, ty_of_node(c, b, e))
+    local file = P.file_of(p, e)
+    local lo = P.lo_of(p, e)
+    local hi = P.hi_of(p, e)
+    b_push_stmt(c, b, ST_CALL, pl_local(m, out), 0, "", 0, 0, 0, 0, 0, argv, calleep, callee, file, lo, hi)
+    return pl_local(m, out)
+end
+
+-- ---------------------------------------------------------------------------
+-- Statements (lower.rs's Builder::stmt)
+-- ---------------------------------------------------------------------------
+
+function b_block(c, b, blk: int, scope: int)
+    local s = P.child_a(c.p, blk)
+    while s ~= 0 do
+        b_stmt(c, b, s)
+        s = P.next_of(c.p, s)
+    end
+    local ret = P.child_b(c.p, blk)
+    if ret ~= 0 then
+        -- the block's trailing return (Rust re-wraps it as a Stmt)
+        b_stmt(c, b, ret)
+    end
+end
+
+function b_stmt(c, b, s: int)
+    local m = c.m
+    local p = c.p
+    local k = P.kind_of(p, s)
+    if k == KA.LOCAL then
+        local names = P.child_a(p, s)
+        local init = P.child_b(p, s)
+        -- walk names and inits in lockstep (Rust's enumerate/zip)
+        local n = names
+        local iv = init
+        while n ~= 0 do
+            local nn = P.child_a(p, n)
+            local ty = ty_of_node(c, b, nn)
+            local pf = place_for(c, b, nn)
+            local slot
+            if pf.kind == PL_LOCAL then
+                slot = pf.slot
+            else
+                slot = slots_named(c, b, P.name_text(p, nn), P.file_of(p, nn),
+                                   P.lo_of(p, nn), P.hi_of(p, nn),
+                                   bool_int(TY.ty_is_copy(c.an.t, ty) == false), ty)
+            end
+            local value
+            if iv ~= 0 then
+                value = b_expr(c, b, iv)
+            else
+                value = op_const_nil(m)
+            end
+            -- `local x` (no init) still emits the nil binding (the
+            -- SPEC's possibly-nil declaration — see lower.rs)
+            b_push_stmt(c, b, ST_ASSIGN, pl_local(m, slot), 0, "", 0, value, 0, 0, 0, 0, 0, 0, P.file_of(p, nn), P.lo_of(p, nn), P.hi_of(p, nn))
+            local sc = b_cur_scope(c, b)
+            table.insert(b.scp_scope, sc)
+            table.insert(b.scp_slot, slot)
+            table.insert(b.scp_own, bool_int(TY.ty_is_copy(c.an.t, ty) == false))
+            table.insert(b.scp_file, P.file_of(p, nn))
+            table.insert(b.scp_lo, P.lo_of(p, nn))
+            table.insert(b.scp_hi, P.hi_of(p, nn))
+            n = P.next_of(p, n)
+            if iv ~= 0 then
+                iv = P.next_of(p, iv)
+            end
+        end
+    elseif k == KA.ASSIGN then
+        local t = P.child_a(p, s)
+        local v = P.child_b(p, s)
+        while t ~= 0 and v ~= 0 do
+            b_assign_one(c, b, t, v)
+            t = P.next_of(p, t)
+            v = P.next_of(p, v)
+        end
+    elseif k == KA.COMPOUND then
+        local target = P.child_a(p, s)
+        local value = P.child_b(p, s)
+        local op = P.ival_of(p, s)
+        local cur = b_expr(c, b, target)
+        local rhs = b_expr(c, b, value)
+        local tmp = slots_temp(c, b, ty_of_node(c, b, s))
+        local file = P.file_of(p, s)
+        local lo = P.lo_of(p, s)
+        local hi = P.hi_of(p, s)
+        local kind
+        if op == KA.BIN_CONCAT then
+            kind = ST_CONCAT
+        elseif op == KA.BIN_EQ or op == KA.BIN_NE or op == KA.BIN_LT or op == KA.BIN_GT or op == KA.BIN_LE or op == KA.BIN_GE then
+            kind = ST_CMP
+        else
+            kind = ST_BIN
+        end
+        b_push_stmt(c, b, kind, pl_local(m, tmp), 0, "", 0, 0, cur, rhs, op, 0, 0, 0, file, lo, hi)
+        b_store(c, b, target, op_move(m, pl_local(m, tmp)), file, lo, hi)
+    elseif k == KA.EXPR_STMT then
+        local e = P.child_a(p, s)
+        local ek = P.kind_of(p, e)
+        if ek == KA.CALL or ek == KA.METHOD_CALL then
+            local place = b_expr_to_place(c, b, e)
+            b_push_stmt(c, b, ST_USE, 0, 0, "", 0, op_copy(m, place), 0, 0, 0, 0, 0, 0, P.file_of(p, e), P.lo_of(p, e), P.hi_of(p, e))
+        else
+            local o = b_expr(c, b, e)
+            if P.id_at(m.op_kind, o) ~= OP_CONST then
+                b_push_stmt(c, b, ST_USE, 0, 0, "", 0, op_copy(m, P.id_at(m.op_place, o)), 0, 0, 0, 0, 0, 0, P.file_of(p, e), P.lo_of(p, e), P.hi_of(p, e))
+            end
+        end
+    elseif k == KA.IF then
+        b_if_chain(c, b, P.child_a(p, s), P.child_b(p, s))
+    elseif k == KA.WHILE then
+        local cond = P.child_a(p, s)
+        local body = P.child_b(p, s)
+        local header = b_new_block(c, b)
+        local body_blk = b_new_block(c, b)
+        local exit = b_new_block(c, b)
+        b_seal(c, b, "goto", header, 0, 0, 0)
+        b_switch_to(c, b, header)
+        local cnd = b_expr_borrow(c, b, cond)
+        b_seal(c, b, "branch", body_blk, cnd, exit, 0)
+        local sc = b_open_scope(c, b)
+        table.insert(b.lp_cont, header)
+        table.insert(b.lp_brk, exit)
+        table.insert(b.lp_iterated, -1)
+        table.insert(b.lp_body_scope, sc)
+        b_switch_to(c, b, body_blk)
+        b_block(c, b, body, sc)
+        b_close_scope(c, b, sc)
+        if not b_is_sealed(c, b, b.cur_blk) then
+            local cb = b.cur_blk
+            b_seal_into(c, b, cb, "goto", header, 0, 0, 0)
+        end
+        table.remove(b.lp_body_scope, #b.lp_body_scope)
+        table.remove(b.lp_iterated, #b.lp_iterated)
+        table.remove(b.lp_brk, #b.lp_brk)
+        table.remove(b.lp_cont, #b.lp_cont)
+        b_loop_exit_to(c, b, exit)
+    elseif k == KA.REPEAT then
+        local body = P.child_a(p, s)
+        local cond = P.child_b(p, s)
+        local body_blk = b_new_block(c, b)
+        local cond_blk = b_new_block(c, b)
+        local exit = b_new_block(c, b)
+        b_seal(c, b, "goto", body_blk, 0, 0, 0)
+        local sc = b_open_scope(c, b)
+        table.insert(b.lp_cont, cond_blk)
+        table.insert(b.lp_brk, exit)
+        table.insert(b.lp_iterated, -1)
+        table.insert(b.lp_body_scope, sc)
+        b_switch_to(c, b, body_blk)
+        b_block(c, b, body, sc)
+        b_close_scope(c, b, sc)
+        if not b_is_sealed(c, b, b.cur_blk) then
+            local cb = b.cur_blk
+            b_seal_into(c, b, cb, "goto", cond_blk, 0, 0, 0)
+        end
+        b_switch_to(c, b, cond_blk)
+        local cnd = b_expr_borrow(c, b, cond)
+        b_seal(c, b, "branch", body_blk, cnd, exit, 0)
+        table.remove(b.lp_body_scope, #b.lp_body_scope)
+        table.remove(b.lp_iterated, #b.lp_iterated)
+        table.remove(b.lp_brk, #b.lp_brk)
+        table.remove(b.lp_cont, #b.lp_cont)
+        b_loop_exit_to(c, b, exit)
+    elseif k == KA.NUM_FOR then
+        b_lower_num_for(c, b, s)
+    elseif k == KA.ITER_FOR then
+        b_lower_iter_for(c, b, s)
+    elseif k == KA.FUNC_DECL or k == KA.TYPE_DECL then
+        -- collected by the HIR; nothing to lower
+    elseif k == KA.RETURN then
+        local rs = P.child_a(p, s)
+        local values = P.child_a(p, rs)
+        local value = 0
+        if values ~= 0 then
+            value = b_expr(c, b, values)
+        end
+        -- drop elaboration for ALL open scopes, outermost first
+        b_drop_open_scopes(c, b, -1)
+        b_seal(c, b, "return", 0, 0, 0, value)
+    elseif k == KA.RET_STMT then
+        -- the block's trailing return, RAW (Rust's block() re-wraps
+        -- it as a Return; the values hang directly on this node)
+        local values = P.child_a(p, s)
+        local value = 0
+        if values ~= 0 then
+            value = b_expr(c, b, values)
+        end
+        b_drop_open_scopes(c, b, -1)
+        b_seal(c, b, "return", 0, 0, 0, value)
+    elseif k == KA.BREAK then
+        local cx = #b.lp_cont
+        local target = P.id_at(b.lp_brk, cx)
+        local body_scope = P.id_at(b.lp_body_scope, cx)
+        b_drop_to_scope(c, b, body_scope)
+        b_seal(c, b, "goto", target, 0, 0, 0)
+    elseif k == KA.CONTINUE then
+        local cx = #b.lp_cont
+        local target = P.id_at(b.lp_cont, cx)
+        local body_scope = P.id_at(b.lp_body_scope, cx)
+        b_drop_to_scope(c, b, body_scope)
+        b_seal(c, b, "goto", target, 0, 0, 0)
+    elseif k == KA.DROP then
+        local n = P.child_a(p, s)
+        local pf = place_for(c, b, n)
+        if pf.kind ~= 0 then
+            local place
+            if pf.kind == PL_LOCAL then
+                place = pl_local(m, pf.slot)
+            else
+                place = pl_global(m, pf.slot)
+            end
+            b_push_stmt(c, b, ST_DROP, place, 0, "", 0, 0, 0, 0, 0, 0, 0, 0, P.file_of(p, s), P.lo_of(p, s), P.hi_of(p, s))
+        end
+    end
+end
+
+function bool_int(v: bool): int
+    if v then
+        return 1
+    end
+    return 0
+end
+
+-- Drop elaboration: every owning decl of the scopes on the stack,
+-- outermost first; `stop_at` >= 0 stops AFTER that scope (break/
+-- continue), -1 = all (return).
+function b_drop_open_scopes(c, b, stop_at: int)
+    local i = 1
+    local n = #b.scope_stack
+    while i <= n do
+        local sc = P.id_at(b.scope_stack, i)
+        local j = 1
+        local dn = #b.scp_scope
+        while j <= dn do
+            if P.id_at(b.scp_scope, j) == sc then
+                if P.id_at(b.scp_own, j) == 1 then
+                    local slot = P.id_at(b.scp_slot, j)
+                    b_push_stmt(c, b, ST_DROP, pl_local(c.m, slot), 0, "", 0, 0, 0, 0, 0, 0, 0, 0, P.id_at(b.scp_file, j), P.id_at(b.scp_lo, j), P.id_at(b.scp_hi, j))
+                end
+            end
+            j += 1
+        end
+        if sc == stop_at then
+            return
+        end
+        i += 1
+    end
+end
+
+-- Break/Continue drops: only when the loop's body scope is still on
+-- the stack, and only through it.
+function b_drop_to_scope(c, b, body_scope: int)
+    local inside = false
+    local i = 1
+    local n = #b.scope_stack
+    while i <= n do
+        if P.id_at(b.scope_stack, i) == body_scope then
+            inside = true
+        end
+        i += 1
+    end
+    if inside then
+        b_drop_open_scopes(c, b, body_scope)
+    end
+end
+
+function b_assign_one(c, b, t: int, v: int)
+    local m = c.m
+    local p = c.p
+    local k = P.kind_of(p, t)
+    if k == KA.VAR then
+        local n = P.child_a(p, t)
+        local pf = place_for(c, b, n)
+        if pf.kind ~= 0 then
+            local place
+            if pf.kind == PL_LOCAL then
+                place = pl_local(m, pf.slot)
+            else
+                place = pl_global(m, pf.slot)
+            end
+            local value = b_expr(c, b, v)
+            b_push_stmt(c, b, ST_ASSIGN, place, 0, "", 0, value, 0, 0, 0, 0, 0, 0, P.file_of(p, n), P.lo_of(p, n), P.hi_of(p, n))
+        end
+    elseif k == KA.FIELD then
+        local base = P.child_a(p, t)
+        local fnode = P.child_b(p, t)
+        local bp = b_expr_to_place(c, b, base)
+        local value = b_expr(c, b, v)
+        b_push_stmt(c, b, ST_SETFIELD, 0, bp, P.name_text(p, fnode), 0, value,
+                    0, 0, 0, 0, 0, 0, P.file_of(p, fnode), P.lo_of(p, fnode),
+                    P.hi_of(p, fnode))
+    elseif k == KA.INDEX then
+        local base = P.child_a(p, t)
+        local index = P.child_b(p, t)
+        local bp = b_expr_to_place(c, b, base)
+        local idx = b_expr(c, b, index)
+        local value = b_expr(c, b, v)
+        b_push_stmt(c, b, ST_SETINDEX, 0, bp, "", idx, value, 0, 0, 0, 0, 0, 0,
+                    P.file_of(p, index), P.lo_of(p, index), P.hi_of(p, index))
+    end
+end
+
+function b_store(c, b, t: int, value: int, file: int, lo: int, hi: int)
+    local m = c.m
+    local p = c.p
+    local k = P.kind_of(p, t)
+    if k == KA.VAR then
+        local n = P.child_a(p, t)
+        local pf = place_for(c, b, n)
+        if pf.kind ~= 0 then
+            local place
+            if pf.kind == PL_LOCAL then
+                place = pl_local(m, pf.slot)
+            else
+                place = pl_global(m, pf.slot)
+            end
+            b_push_stmt(c, b, ST_ASSIGN, place, 0, "", 0, value, 0, 0, 0, 0, 0, 0, file, lo, hi)
+        end
+    elseif k == KA.FIELD then
+        local base = P.child_a(p, t)
+        local fnode = P.child_b(p, t)
+        local bp = b_expr_to_place(c, b, base)
+        b_push_stmt(c, b, ST_SETFIELD, 0, bp, P.name_text(p, fnode), 0, value,
+                    0, 0, 0, 0, 0, 0, file, lo, hi)
+    elseif k == KA.INDEX then
+        local base = P.child_a(p, t)
+        local index = P.child_b(p, t)
+        local bp = b_expr_to_place(c, b, base)
+        local idx = b_expr(c, b, index)
+        b_push_stmt(c, b, ST_SETINDEX, 0, bp, "", idx, value, 0, 0, 0, 0, 0, 0,
+                    file, lo, hi)
+    end
+end
+
+-- Short-circuit and/or: out = lhs; branch; rhs block assigns out.
+function b_short_circuit(c, b, e: int, op: int): int
+    local m = c.m
+    local p = c.p
+    local lhs = P.child_a(p, e)
+    local rhs = P.child_b(p, e)
+    local file = P.file_of(p, e)
+    local lo = P.lo_of(p, e)
+    local hi = P.hi_of(p, e)
+    local out = slots_temp(c, b, ty_of_node(c, b, e))
+    local l = b_expr(c, b, lhs)
+    b_push_stmt(c, b, ST_ASSIGN, pl_local(m, out), 0, "", 0, l, 0, 0, 0, 0, 0, 0, file, lo, hi)
+    local cur = b.cur_blk
+    local rhs_blk = b_new_block(c, b)
+    local join = b_new_block(c, b)
+    local cond = op_copy(m, pl_local(m, out))
+    local t_blk
+    local e_blk
+    if op == KA.BIN_AND then
+        t_blk = rhs_blk
+        e_blk = join
+    else
+        t_blk = join
+        e_blk = rhs_blk
+    end
+    b_seal_into(c, b, cur, "branch", t_blk, cond, e_blk, 0)
+    -- rhs block: its own lowering may seal it and leave cur wherever
+    -- the rhs evaluation really ends — continue from THERE
+    b_switch_to(c, b, rhs_blk)
+    local r = b_expr(c, b, rhs)
+    b_push_stmt(c, b, ST_ASSIGN, pl_local(m, out), 0, "", 0, r, 0, 0, 0, 0, 0, 0, file, lo, hi)
+    local end_blk = b.cur_blk
+    b_seal_into(c, b, end_blk, "goto", join, 0, 0, 0)
+    b_switch_to(c, b, join)
+    return pl_local(m, out)
+end
+
+-- If/elseif/else chains.
+function b_if_chain(c, b, arms: int, else_: int)
+    local m = c.m
+    local p = c.p
+    if arms == 0 then
+        if else_ ~= 0 then
+            b_block(c, b, else_, b_cur_scope(c, b))
+        end
+        return
+    end
+    local arm = arms
+    local cond = P.child_a(p, arm)
+    local then_b = P.child_b(p, arm)
+    local then_blk = b_new_block(c, b)
+    local else_blk = b_new_block(c, b)
+    local join = b_new_block(c, b)
+    local cnd = b_expr_borrow(c, b, cond)
+    b_seal(c, b, "branch", then_blk, cnd, else_blk, 0)
+    -- then arm (its real tail is wherever cur ends up)
+    b_switch_to(c, b, then_blk)
+    local sc = b_open_scope(c, b)
+    b_block(c, b, then_b, sc)
+    b_close_scope(c, b, sc)
+    if not b_is_sealed(c, b, b.cur_blk) then
+        local cb = b.cur_blk
+        b_seal_into(c, b, cb, "goto", join, 0, 0, 0)
+    end
+    -- else: remaining arms, or the final else block
+    b_switch_to(c, b, else_blk)
+    local sc2 = b_open_scope(c, b)
+    local rest = P.next_of(p, arm)
+    if rest == 0 then
+        if else_ ~= 0 then
+            b_block(c, b, else_, sc2)
+        end
+    else
+        b_if_chain(c, b, rest, else_)
+    end
+    b_close_scope(c, b, sc2)
+    if not b_is_sealed(c, b, b.cur_blk) then
+        local cb = b.cur_blk
+        b_seal_into(c, b, cb, "goto", join, 0, 0, 0)
+    end
+    b_switch_to(c, b, join)
+end
+
+-- Numeric for: init / header (cmp+branch) / body / step / exit.
+function b_lower_num_for(c, b, s: int)
+    local m = c.m
+    local p = c.p
+    local var = P.child_a(p, s)
+    local start = P.child_b(p, s)
+    local limit = P.child_c(p, s)
+    local step = P.child_d(p, s)
+    local body = P.child_e(p, s)
+    local init = b_new_block(c, b)
+    local header = b_new_block(c, b)
+    local body_blk = b_new_block(c, b)
+    local step_blk = b_new_block(c, b)
+    local exit = b_new_block(c, b)
+    b_seal(c, b, "goto", init, 0, 0, 0)
+    b_switch_to(c, b, init)
+    -- the loop var: a fresh function-local (place_for gives Local)
+    local pf = place_for(c, b, var)
+    local ivar
+    if pf.kind == PL_LOCAL then
+        ivar = pf.slot
+    else
+        ivar = slots_named(c, b, P.name_text(p, var), P.file_of(p, var),
+                           P.lo_of(p, var), P.hi_of(p, var), 0,
+                           ty_of_node(c, b, var))
+    end
+    local sv = b_expr(c, b, start)
+    b_push_stmt(c, b, ST_ASSIGN, pl_local(m, ivar), 0, "", 0, sv, 0, 0, 0, 0, 0, 0, P.file_of(p, var), P.lo_of(p, var), P.hi_of(p, var))
+    local limit_op = b_expr(c, b, limit)
+    local limit_ty = ty_of_node(c, b, limit)
+    local limit_slot = slots_temp(c, b, limit_ty)
+    b_push_stmt(c, b, ST_ASSIGN, pl_local(m, limit_slot), 0, "", 0, limit_op, 0, 0, 0, 0, 0, 0, P.file_of(p, var), P.lo_of(p, var), P.hi_of(p, var))
+    -- NOTE: the step temp's type comes from the LIMIT's span (Rust's
+    -- `ty_of(self.an, limit.span())` — quirk ported verbatim)
+    local step_slot = slots_temp(c, b, limit_ty)
+    local step_val
+    if step ~= 0 then
+        step_val = b_expr(c, b, step)
+    else
+        step_val = op_const_int(m, 1)
+    end
+    b_push_stmt(c, b, ST_ASSIGN, pl_local(m, step_slot), 0, "", 0, step_val, 0, 0, 0, 0, 0, 0, P.file_of(p, var), P.lo_of(p, var), P.hi_of(p, var))
+    b_seal(c, b, "goto", header, 0, 0, 0)
+    -- header: i <= limit ?
+    b_switch_to(c, b, header)
+    local cmp = slots_temp(c, b, TY.T_BOOL)
+    b_push_stmt(c, b, ST_CMP, pl_local(m, cmp), 0, "", 0, 0, op_copy(m, pl_local(m, ivar)), op_copy(m, pl_local(m, limit_slot)), KA.BIN_LE, 0, 0, 0, P.file_of(p, var), P.lo_of(p, var), P.hi_of(p, var))
+    b_seal(c, b, "branch", body_blk, op_copy(m, pl_local(m, cmp)), exit, 0)
+    -- body
+    local sc = b_open_scope(c, b)
+    table.insert(b.lp_cont, step_blk)
+    table.insert(b.lp_brk, exit)
+    table.insert(b.lp_iterated, -1)
+    table.insert(b.lp_body_scope, sc)
+    b_switch_to(c, b, body_blk)
+    b_block(c, b, body, sc)
+    b_close_scope(c, b, sc)
+    if not b_is_sealed(c, b, b.cur_blk) then
+        local cb = b.cur_blk
+        b_seal_into(c, b, cb, "goto", step_blk, 0, 0, 0)
+    end
+    -- step: i += step
+    b_switch_to(c, b, step_blk)
+    b_push_stmt(c, b, ST_BIN, pl_local(m, ivar), 0, "", 0, 0, op_copy(m, pl_local(m, ivar)), op_copy(m, pl_local(m, step_slot)), KA.BIN_ADD, 0, 0, 0, P.file_of(p, var), P.lo_of(p, var), P.hi_of(p, var))
+    b_seal(c, b, "goto", header, 0, 0, 0)
+    table.remove(b.lp_body_scope, #b.lp_body_scope)
+    table.remove(b.lp_iterated, #b.lp_iterated)
+    table.remove(b.lp_brk, #b.lp_brk)
+    table.remove(b.lp_cont, #b.lp_cont)
+    b_loop_exit_to(c, b, exit)
+end
+
+-- Iterator for (`for k, v in ipairs(xs)`): snapshot + counter loop.
+function b_lower_iter_for(c, b, s: int)
+    local m = c.m
+    local p = c.p
+    local names = P.child_a(p, s)
+    local iter = P.child_b(p, s)
+    local body = P.child_c(p, s)
+    local iterated = -1
+    local items_place = 0
+    local ik = P.kind_of(p, iter)
+    if ik == KA.CALL then
+        local func = P.child_a(p, iter)
+        local args = P.child_b(p, iter)
+        if P.kind_of(p, func) == KA.VAR then
+            local fname = P.name_text(p, P.child_a(p, func))
+            if (fname == "ipairs" or fname == "pairs") and args ~= 0 and P.next_of(p, args) == 0 then
+                local src = args
+                local pf = place_for(c, b, src)
+                if pf.kind ~= 0 then
+                    -- snapshot: items = copy(xs)
+                    local root_place
+                    if pf.kind == PL_LOCAL then
+                        root_place = pl_local(m, pf.slot)
+                        iterated = pf.slot
+                    else
+                        root_place = pl_global(m, pf.slot)
+                    end
+                    local snap_ty = ty_of_node(c, b, src)
+                    local snap = slots_temp(c, b, snap_ty)
+                    b_push_stmt(c, b, ST_DEEPCOPY, pl_local(m, snap), 0, "", 0, op_copy(m, root_place), 0, 0, 0, 0, 0, 0, P.file_of(p, src), P.lo_of(p, src), P.hi_of(p, src))
+                    items_place = pl_local(m, snap)
+                else
+                    -- expression table (ipairs({1,2})): a temp
+                    items_place = b_expr_to_place(c, b, src)
+                end
+            end
+        end
+    end
+    if items_place == 0 then
+        -- non-ipairs iterator: lower as a plain expression
+        items_place = b_expr_to_place(c, b, iter)
+    end
+    -- k = 0 counter
+    local counter = slots_temp(c, b, TY.T_INT)
+    b_push_stmt(c, b, ST_ASSIGN, pl_local(m, counter), 0, "", 0, op_const_int(m, 0), 0, 0, 0, 0, 0, 0, P.file_of(p, iter), P.lo_of(p, iter), P.hi_of(p, iter))
+    -- k/v bindings (loop-scoped function locals)
+    local kvar = -1
+    local vvar = -1
+    local n1 = names
+    if n1 ~= 0 then
+        local pf = place_for(c, b, n1)
+        if pf.kind == PL_LOCAL then
+            kvar = pf.slot
+        else
+            kvar = slots_named(c, b, P.name_text(p, n1), P.file_of(p, n1),
+                               P.lo_of(p, n1), P.hi_of(p, n1), 0,
+                               ty_of_node(c, b, n1))
+        end
+        local n2 = P.next_of(p, n1)
+        if n2 ~= 0 then
+            local pf2 = place_for(c, b, n2)
+            if pf2.kind == PL_LOCAL then
+                vvar = pf2.slot
+            else
+                vvar = slots_named(c, b, P.name_text(p, n2), P.file_of(p, n2),
+                                   P.lo_of(p, n2), P.hi_of(p, n2), 0,
+                                   ty_of_node(c, b, n2))
+            end
+        end
+    end
+    local header = b_new_block(c, b)
+    local body_blk = b_new_block(c, b)
+    local step_blk = b_new_block(c, b)
+    local exit = b_new_block(c, b)
+    b_seal(c, b, "goto", header, 0, 0, 0)
+    -- header: next_k = counter + 1; v = items[next_k]; k = next_k;
+    -- v ~= nil ?
+    b_switch_to(c, b, header)
+    local ifile = P.file_of(p, iter)
+    local ilo = P.lo_of(p, iter)
+    local ihi = P.hi_of(p, iter)
+    local next_k = slots_temp(c, b, TY.T_INT)
+    b_push_stmt(c, b, ST_BIN, pl_local(m, next_k), 0, "", 0, 0, op_copy(m, pl_local(m, counter)), op_const_int(m, 1), KA.BIN_ADD, 0, 0, 0, ifile, ilo, ihi)
+    if kvar >= 0 and vvar >= 0 then
+        b_push_stmt(c, b, ST_GETINDEX, pl_local(m, vvar), items_place, "",
+                    op_copy(m, pl_local(m, next_k)), 0, 0, 0, 0, 0, 0, 0,
+                    ifile, ilo, ihi)
+        b_push_stmt(c, b, ST_ASSIGN, pl_local(m, kvar), 0, "", 0, op_copy(m, pl_local(m, next_k)), 0, 0, 0, 0, 0, 0, ifile, ilo, ihi)
+    end
+    if vvar >= 0 then
+        local cond = slots_temp(c, b, TY.T_BOOL)
+        b_push_stmt(c, b, ST_CMP, pl_local(m, cond), 0, "", 0, 0, op_copy(m, pl_local(m, vvar)), op_const_nil(m), KA.BIN_NE, 0, 0, 0, ifile, ilo, ihi)
+        b_seal(c, b, "branch", body_blk, op_copy(m, pl_local(m, cond)), exit, 0)
+    else
+        b_seal(c, b, "goto", body_blk, 0, 0, 0)
+    end
+    -- body
+    local sc = b_open_scope(c, b)
+    table.insert(b.lp_cont, step_blk)
+    table.insert(b.lp_brk, exit)
+    table.insert(b.lp_iterated, iterated)
+    table.insert(b.lp_body_scope, sc)
+    b_switch_to(c, b, body_blk)
+    b_block(c, b, body, sc)
+    b_close_scope(c, b, sc)
+    if not b_is_sealed(c, b, b.cur_blk) then
+        local cb = b.cur_blk
+        b_seal_into(c, b, cb, "goto", step_blk, 0, 0, 0)
+    end
+    -- step: counter = next_k
+    b_switch_to(c, b, step_blk)
+    b_push_stmt(c, b, ST_ASSIGN, pl_local(m, counter), 0, "", 0, op_copy(m, pl_local(m, next_k)), 0, 0, 0, 0, 0, 0, ifile, ilo, ihi)
+    b_seal(c, b, "goto", header, 0, 0, 0)
+    table.remove(b.lp_body_scope, #b.lp_body_scope)
+    table.remove(b.lp_iterated, #b.lp_iterated)
+    table.remove(b.lp_brk, #b.lp_brk)
+    table.remove(b.lp_cont, #b.lp_cont)
+    b_loop_exit_to(c, b, exit)
+end
+
+-- ---------------------------------------------------------------------------
+-- Finish + program assembly (lower.rs's finish/lower_fn/lower_chunk/
+-- lower_program)
+-- ---------------------------------------------------------------------------
+
+-- finish(): the implicit trailing return.
+function b_finish(c, b)
+    if b_is_sealed(c, b, b.cur_blk) then
+        local tail = b_new_block(c, b)
+        b_seal_into(c, b, tail, "return", 0, 0, 0, 0)
+    else
+        b_seal_into(c, b, b.cur_blk, "return", 0, 0, 0, 0)
+    end
+    -- the mf's block range ends here (Rust's finish hands over
+    -- self.blocks; the port records the final count)
+    c.m.mf_blk_count[b.mf] = b_block_count(c, b)
+end
+
+-- One HIR function (fid 0-based). Slot ids mirror the HIR local
+-- indices (params first), then temps.
+function lower_fn(c, fid: int)
+    local m = c.m
+    local an = c.an
+    local p = c.p
+    local mf = #m.mf_name + 1
+    table.insert(m.mf_name, sd_at(an.fn_name, fid + 1))
+    table.insert(m.mf_fid, fid + 1)
+    table.insert(m.mf_nparams, 0)
+    table.insert(m.mf_slot_start, #m.sl_name + 1)
+    table.insert(m.mf_slot_count, 0)
+    table.insert(m.mf_blk_start, #m.bk_fn + 1)
+    table.insert(m.mf_blk_count, 0)
+    -- params first (known before b_new — m is not used after)
+    local params = AN.fn_params_of(an, fid + 1)
+    m.mf_nparams[mf] = #params
+    -- ALL HIR locals in HIR (loc_idx) order — the live rows
+    local i = 1
+    local n = #an.loc_owner
+    local rows: int[] = { }
+    while i <= n do
+        if P.id_at(an.loc_owner, i) == fid + 1 and P.id_at(an.loc_dead, i) == 0 then
+            local idx = P.id_at(an.loc_idx, i)
+            local j = #rows + 1
+            while j > 1 and P.id_at(an.loc_idx, rows[j - 1]) > idx do
+                rows[j] = rows[j - 1]
+                j -= 1
+            end
+            rows[j] = i
+        end
+        i += 1
+    end
+    local b = b_new(c, mf, sd_at(an.fn_name, fid + 1), 0, fid + 1)
+    local r = 1
+    local rn = #rows
+    while r <= rn do
+        local row = P.id_at(rows, r)
+        local owning = bool_int(TY.ty_is_copy(an.t, P.id_at(an.loc_ty, row)) == false)
+        slots_named(c, b, sd_at(an.loc_name, row), P.id_at(an.loc_file, row),
+                    P.id_at(an.loc_lo, row), P.id_at(an.loc_hi, row),
+                    owning, P.id_at(an.loc_ty, row))
+        r += 1
+    end
+    b_block(c, b, P.id_at(an.fn_body, fid + 1), 0)
+    b_finish(c, b)
+end
+
+-- The main chunk: globals are its locals.
+-- The moveck navigation (mir-level IR0384 is straight-line per
+-- block): a BARE read of c.m/c.an/c.p (binding or single-level call
+-- arg) moves that field out of c, and a whole-c use later in the
+-- SAME block errors. So: whole-c uses come first (b_new), the mf-row
+-- inserts go through projections (c.m.mf_name — feeds_projection,
+-- no move), the loop's block boundary isolates slots_named, and the
+-- c.p reads stay in the entry block where no whole-c use follows.
+function lower_chunk(c)
+    local mf = #c.m.mf_name + 1
+    table.insert(c.m.mf_name, "main")
+    table.insert(c.m.mf_fid, 0)
+    table.insert(c.m.mf_nparams, 0)
+    table.insert(c.m.mf_slot_start, #c.m.sl_name + 1)
+    table.insert(c.m.mf_slot_count, 0)
+    table.insert(c.m.mf_blk_start, #c.m.bk_fn + 1)
+    table.insert(c.m.mf_blk_count, 0)
+    -- whole-c use with only projection reads above (moveck-clean);
+    -- the mf rows must exist before b_new (push_bk counts on
+    -- mf_blk_start). The c.p reads come after, so their marks never
+    -- see a whole-c use in this block.
+    local b = b_new(c, mf, "main", 1, 0)
+    local body = P.child_a(c.p, c.p.chunk)
+    local g = 1
+    local gn = #c.an.glob_name
+    while g <= gn do
+        local owning = bool_int(TY.ty_is_copy(c.an.t, P.id_at(c.an.glob_ty, g)) == false)
+        slots_named(c, b, sd_at(c.an.glob_name, g), P.id_at(c.an.glob_file, g),
+                    P.id_at(c.an.glob_lo, g), P.id_at(c.an.glob_hi, g),
+                    owning, P.id_at(c.an.glob_ty, g))
+        g += 1
+    end
+    b_block(c, b, body, 0)
+    b_finish(c, b)
+    return mf
+end
+
+-- lower_program: every HIR function, then main. The context record
+-- (m, an, p) is created here and threaded as the first parameter of
+-- every builder function (an/p are the caller's last use — the moveck
+-- consumes them into c).
+function lower_program(an, p)
+    local c = {
+        m = new_mir(),
+        an = an,
+        p = p,
+    }
+    local nf = #an.fn_name
+    local fid = 1
+    while fid <= nf do
+        lower_fn(c, fid - 1)
+        fid += 1
+    end
+    local main_mf = lower_chunk(c)
+    c.m.main_fn = main_mf
+    return c.m
+end
+
+-- ---------------------------------------------------------------------------
+-- The printer (printer.rs's print_program — the byte-exact --emit=mir
+-- text). print_program fills a line array (one line per output line,
+-- no trailing newlines) and returns it; the driver reads it back
+-- through line_count / line_at (the parser.ir dlines convention —
+-- returning the array hands the caller a reference, not a move).
+-- ---------------------------------------------------------------------------
+
+-- A callee/func id as Rust prints it: usize — the FID_MAX sentinel
+-- (-1 as i64) is usize::MAX, printed unsigned.
+function fn_id_str(x: int): string
+    if x == -1 then
+        return "18446744073709551615"
+    end
+    return tostring(x)
+end
+
+-- Builtin::name() by the analyzer's RK_BUILTIN id (1..6 = ir-hir's
+-- Builtin declaration order: Print, ToString, ToNumber, Copy,
+-- TypeOf, Iter).
+BUILTIN_NAMES = { "print", "tostring", "tonumber", "copy", "type_of", "ipairs" }
+
+-- A float-array read (rows always exist; 0.0 keeps the analyzer happy).
+function fd_at(xs: float[], i: int): float
+    local v = xs[i]
+    if v ~= nil then
+        return v
+    end
+    return 0.0
+end
+
+-- f.local_names[l] with Rust's "_{l}" fallback. The mf's slot rows
+-- start at mf_slot_start; HIR local l is row mf_slot_start + l (slot
+-- ids are dense: every live HIR local gets a row, in loc_idx order).
+function pr_local_name(m, mf: int, l: int): string
+    local start = P.id_at(m.mf_slot_start, mf)
+    local nm = sd_at(m.sl_name, start + l)
+    if nm ~= "" then
+        return nm
+    end
+    return "_" .. tostring(l)
+end
+
+-- Place::show: Local by slot name, Global as g{idx} (always the
+-- global-store index, never a slot name), Field/Index by chaining.
+function pr_place(m, mf: int, row: int): string
+    local k = P.id_at(m.pl_kind, row)
+    if k == PL_LOCAL then
+        return pr_local_name(m, mf, P.id_at(m.pl_slot, row))
+    end
+    if k == PL_GLOBAL then
+        return "g" .. tostring(P.id_at(m.pl_slot, row))
+    end
+    if k == PL_FIELD then
+        return pr_place(m, mf, P.id_at(m.pl_base, row)) .. "." ..
+               sd_at(m.pl_field, row)
+    end
+    return pr_place(m, mf, P.id_at(m.pl_base, row)) .. "[" ..
+           pr_place(m, mf, P.id_at(m.pl_pl_index, row)) .. "]"
+end
+
+-- Const::show + Operand::show. Const::Float prints Rust's {f:?} —
+-- tostring is the same shape (integral values keep the ".0", the
+-- rest shortest round-trip; pinned by the Stage 2 differential).
+function pr_operand(m, mf: int, row: int): string
+    local k = P.id_at(m.op_kind, row)
+    if k == OP_COPY then
+        return pr_place(m, mf, P.id_at(m.op_place, row))
+    end
+    if k == OP_MOVE then
+        return "move " .. pr_place(m, mf, P.id_at(m.op_place, row))
+    end
+    local ck = P.id_at(m.op_ck, row)
+    if ck == CK_NIL then
+        return "nil"
+    end
+    if ck == CK_BOOL then
+        if P.id_at(m.op_cb, row) == 1 then
+            return "true"
+        end
+        return "false"
+    end
+    if ck == CK_INT then
+        return tostring(P.id_at(m.op_ci, row))
+    end
+    if ck == CK_FLOAT then
+        -- Const::Float prints Rust's {f:?} — dbg_float (tostring in
+        -- the middle range, exponential at the extremes)
+        return dbg_float(fd_at(m.op_cf, row))
+    end
+    if ck == CK_STR then
+        return dbg_str(sd_at(m.op_cs, row))
+    end
+    -- CK_FUNC: "<fn {fid}>" — the payload is Rust's 0-based FuncId
+    -- (usize; the -1 sentinel prints as usize::MAX)
+    return "<fn " .. fn_id_str(P.id_at(m.op_ci, row)) .. ">"
+end
+
+-- One operand list as "a, b, c" (Call args / Array items; the ol
+-- chain preserves source order).
+function pr_oplist(m, mf: int, head: int): string
+    local out = ""
+    local r = head
+    while r ~= 0 do
+        if out ~= "" then
+            out ..= ", "
+        end
+        out ..= pr_operand(m, mf, P.id_at(m.ol_op, r))
+        r = P.id_at(m.ol_next, r)
+    end
+    return out
+end
+
+-- Stmt::show (lib.rs), one line without the trailing ';'.
+function pr_stmt(m, mf: int, row: int): string
+    local k = P.id_at(m.st_kind, row)
+    if k == ST_ASSIGN then
+        return pr_place(m, mf, P.id_at(m.st_place, row)) .. " = " ..
+               pr_operand(m, mf, P.id_at(m.st_value, row))
+    end
+    if k == ST_GETFIELD then
+        return pr_place(m, mf, P.id_at(m.st_place, row)) .. " = " ..
+               pr_place(m, mf, P.id_at(m.st_base, row)) .. "." ..
+               sd_at(m.st_field, row)
+    end
+    if k == ST_GETINDEX then
+        return pr_place(m, mf, P.id_at(m.st_place, row)) .. " = " ..
+               pr_place(m, mf, P.id_at(m.st_base, row)) .. "[" ..
+               pr_operand(m, mf, P.id_at(m.st_index, row)) .. "]"
+    end
+    if k == ST_SETFIELD then
+        return pr_place(m, mf, P.id_at(m.st_base, row)) .. "." ..
+               sd_at(m.st_field, row) .. " = " ..
+               pr_operand(m, mf, P.id_at(m.st_value, row))
+    end
+    if k == ST_SETINDEX then
+        return pr_place(m, mf, P.id_at(m.st_base, row)) .. "[" ..
+               pr_operand(m, mf, P.id_at(m.st_index, row)) .. "] = " ..
+               pr_operand(m, mf, P.id_at(m.st_value, row))
+    end
+    if k == ST_BIN or k == ST_CMP then
+        local bt = sd_at(BIN_TEXT, P.id_at(m.st_op, row))
+        if bt == "" then
+            bt = "?"
+        end
+        return pr_place(m, mf, P.id_at(m.st_place, row)) .. " = " ..
+               pr_operand(m, mf, P.id_at(m.st_lhs, row)) .. " " .. bt .. " " ..
+               pr_operand(m, mf, P.id_at(m.st_rhs, row))
+    end
+    if k == ST_UN then
+        local op = P.id_at(m.st_op, row)
+        local t = "-"
+        if op == UN_NOT then
+            t = "not "
+        elseif op == UN_LEN then
+            t = "#"
+        end
+        return pr_place(m, mf, P.id_at(m.st_place, row)) .. " = " .. t ..
+               pr_operand(m, mf, P.id_at(m.st_value, row))
+    end
+    if k == ST_CONCAT then
+        return pr_place(m, mf, P.id_at(m.st_place, row)) .. " = " ..
+               pr_operand(m, mf, P.id_at(m.st_lhs, row)) .. " .. " ..
+               pr_operand(m, mf, P.id_at(m.st_rhs, row))
+    end
+    if k == ST_DEEPCOPY then
+        return pr_place(m, mf, P.id_at(m.st_place, row)) .. " = copy(" ..
+               pr_operand(m, mf, P.id_at(m.st_value, row)) .. ")"
+    end
+    if k == ST_ARRAY then
+        return pr_place(m, mf, P.id_at(m.st_place, row)) .. " = [" ..
+               pr_oplist(m, mf, P.id_at(m.st_items, row)) .. "]"
+    end
+    if k == ST_RECORD then
+        local out = pr_place(m, mf, P.id_at(m.st_place, row)) .. " = { "
+        local r = P.id_at(m.st_items, row)
+        local first = 1
+        while r ~= 0 do
+            if first == 0 then
+                out ..= ", "
+            end
+            out ..= sd_at(m.ol_name, r) .. " = " ..
+                    pr_operand(m, mf, P.id_at(m.ol_op, r))
+            first = 0
+            r = P.id_at(m.ol_next, r)
+        end
+        return out .. " }"
+    end
+    if k == ST_LEN then
+        return pr_place(m, mf, P.id_at(m.st_place, row)) .. " = len(" ..
+               pr_operand(m, mf, P.id_at(m.st_value, row)) .. ")"
+    end
+    if k == ST_DROP then
+        return "drop(" .. pr_place(m, mf, P.id_at(m.st_place, row)) .. ")"
+    end
+    if k == ST_CALL then
+        local cp = P.id_at(m.st_calleep, row)
+        local cn = P.id_at(m.st_callee, row)
+        local cs = ""
+        if cp == CL_FUNC then
+            cs = "fn" .. fn_id_str(cn)
+        elseif cp == CL_BUILTIN then
+            local nm = BUILTIN_NAMES[cn]
+            if nm ~= nil then
+                cs = nm
+            else
+                cs = "?" .. tostring(cn)
+            end
+        else
+            cs = SF.full_name(cn)
+        end
+        return pr_place(m, mf, P.id_at(m.st_place, row)) .. " = " .. cs ..
+               "(" .. pr_oplist(m, mf, P.id_at(m.st_items, row)) .. ")"
+    end
+    -- ST_USE
+    return "use(" .. pr_operand(m, mf, P.id_at(m.st_value, row)) .. ")"
+end
+
+-- One block's terminator (Term rendered, no trailing ';').
+function pr_term(m, mf: int, row: int): string
+    local t = P.id_at(m.bk_term, row)
+    if t == TM_GOTO then
+        return "goto bb" .. tostring(P.id_at(m.bk_goto, row))
+    end
+    if t == TM_BRANCH then
+        return "branch " .. pr_operand(m, mf, P.id_at(m.bk_cond, row)) ..
+               " -> bb" .. tostring(P.id_at(m.bk_then, row)) ..
+               " | bb" .. tostring(P.id_at(m.bk_else, row))
+    end
+    if t == TM_RETURN then
+        local r = P.id_at(m.bk_ret, row)
+        if r == 0 then
+            return "return"
+        end
+        return "return " .. pr_operand(m, mf, r)
+    end
+    -- TM_ABORT
+    return "abort(\"" .. sd_at(m.bk_abort, row) .. "\")"
+end
+
+-- print_fn: the mf's lines (fn header, params, blocks, closing brace).
+-- Statements are grouped per block through a one-pass chain (rows
+-- carry st_fn/st_blk; the chains preserve row order).
+function pr_fn_lines(m, f: int, lines: string[])
+    local start_blk = P.id_at(m.mf_blk_start, f)
+    local nblk = P.id_at(m.mf_blk_count, f)
+    local nparams = P.id_at(m.mf_nparams, f)
+    table.insert(lines, "fn " .. sd_at(m.mf_name, f) .. " {")
+    if nparams > 0 then
+        local ps: string[] = { }
+        local i = 0
+        while i < nparams do
+            table.insert(ps, pr_local_name(m, f, i))
+            i += 1
+        end
+        table.insert(lines, "  params: " .. table.concat(ps, ", "))
+    end
+    -- group this mf's stmt rows by block (single pass; the chains
+    -- preserve row order). nxt is sized to the stmt count and
+    -- heads/tails grown before writing — direct index writes need an
+    -- existing row (the declb bucket-table idiom).
+    local nxt: int[] = { }
+    local heads: int[] = { }
+    local tails: int[] = { }
+    local i = 1
+    local n = #m.st_kind
+    while i <= n do
+        table.insert(nxt, 0)
+        i += 1
+    end
+    i = 1
+    while i <= n do
+        if P.id_at(m.st_fn, i) == f then
+            local b = P.id_at(m.st_blk, i) + 1
+            while #heads < b do
+                table.insert(heads, 0)
+            end
+            while #tails < b do
+                table.insert(tails, 0)
+            end
+            if P.id_at(heads, b) == 0 then
+                heads[b] = i
+            else
+                nxt[P.id_at(tails, b)] = i
+            end
+            tails[b] = i
+        end
+        i += 1
+    end
+    local b = 0
+    while b < nblk do
+        table.insert(lines, "  bb" .. tostring(b) .. " {")
+        local s = P.id_at(heads, b + 1)
+        while s ~= 0 do
+            table.insert(lines, "    " .. pr_stmt(m, f, s) .. ";")
+            s = P.id_at(nxt, s)
+        end
+        table.insert(lines, "    " .. pr_term(m, f, start_blk + b) .. ";")
+        table.insert(lines, "  }")
+        b += 1
+    end
+    table.insert(lines, "}")
+end
+
+-- printer.rs's print_program: every fn in order (the program-level
+-- '\n' after each print_fn is the line break the driver's print adds).
+function print_program(m)
+    local lines: string[] = { }
+    local f = 1
+    local nf = #m.mf_name
+    while f <= nf do
+        pr_fn_lines(m, f, lines)
+        f += 1
+    end
+    return lines
+end
+
+-- The number of output lines produced by print_program.
+function line_count(lines: string[]): int
+    return #lines
+end
+
+-- Output line i (1-based); "" on a hole (never happens).
+function line_at(lines: string[], i: int): string
+    local v = lines[i]
+    if v ~= nil then
+        return v
+    end
+    return ""
+end

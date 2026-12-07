@@ -101,18 +101,29 @@ function new_types()
     return t
 end
 
--- The kind of a type row (0 on a hole).
+-- The kind of a type row (0 on a hole). id 0 = Rust's Ty::Unknown
+-- (absent — tt_get's absent-span answer): reads as K_UNKNOWN so
+-- is_copy(Unknown) and friends work exactly like Rust's value.
 function ty_kind_of(t, id: int): int
+    if id == 0 then
+        return K_UNKNOWN
+    end
     return id_at(t.tk, id)
 end
 
 -- The payload (Opt/Array inner id, or the function id).
 function ty_payload(t, id: int): int
+    if id == 0 then
+        return 0
+    end
     return id_at(t.ta, id)
 end
 
 -- The Enum type name.
 function ty_sval(t, id: int): string
+    if id == 0 then
+        return ""
+    end
     return sd_at(t.ts, id)
 end
 

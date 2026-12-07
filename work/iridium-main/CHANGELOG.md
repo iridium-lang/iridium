@@ -1,3 +1,36 @@
+## [Unreleased] — Stage 4, slice 4e-1: the MIR lowering + --emit=mir printer, self-hosted
+
+compiler/mir.ir (2,727 lines) is complete for this slice: the HIR→MIR
+CFG builder with drop elaboration and the param-mode scan, the MIR
+arena, and printer.rs's print_program ported byte-exactly — mir.ir
+now lowers itself (38.9k MIR lines through the self-hosted front
+end). mir-driver.ir (tests/selfhost) is the differential driver, and
+stage4.rs gains six tests: the UI corpus + examples on all three
+tiers, a 15-case battery (every statement/callee kind, Rust Debug's
+float and str boundary shapes, temp numbering, globals, loops,
+move-vs-copy, function values), the 11 compiler sources + the driver
+native-only, grammar-soup and byte-mutation fuzz (120 cases), and a
+mutation check on the harness itself. The comparison skips the MIR
+text only when the oracle's sole errors are the handed-over 4e/4f
+codes (it refuses to lower; the .ir front end cannot see them and
+must). First-run testing fixed the dead-session draft: duplicate
+params, builder/context field confusion, a shadowed context in the
+loop lowerers, the missing printer, cur_start/fn_body/fid row
+conventions, per-function slot ids, the TABLE_POS mode-scan crash,
+string-array reads through the int helper (native-boxed strings),
+the usize::MAX callee sentinel, NUL escaping, and a rebuilt
+exponential branch for Rust Debug's shortest-round-trip scientific
+floats (|x| >= 1e16 searches k=1..17 rounded digits over tostring's
+exact expansion; 0 < |x| < 1e-4 normalizes Display's shortest digits
+directly). Two structural lessons pinned in SELFHOST_NOTES: module-
+level locals share one namespace when inlined (mir.ir's `local A`
+collided with the ast alias — renamed KA), and the MIR partial-move
+check is straight-line per block (bare field reads move, projections
+never, marks stop at block boundaries). ty.ir's readers are 0-safe
+(id 0 = Ty::Unknown); stdfn.ir gains const_value/full_name for the
+math.pi and Callee::Std paths. Slice 4e-2 (the four MIR analyses)
+stays Rust-side per the milestone handover.
+
 ## [Unreleased] — Stage 4, STEP 2: profiling and cleanup (1.73x self-check)
 
 Four accidental quadratics found by profiling the self-hosted
