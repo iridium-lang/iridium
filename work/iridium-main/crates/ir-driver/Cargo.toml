@@ -10,6 +10,13 @@ description = "the ir CLI"
 name = "ir"
 path = "src/main.rs"
 
+# The front-end-milestone wrapper (docs/SELFHOST_NOTES.md): `irc
+# check` = the natively built self-hosted front end + the Rust binary
+# for the MIR-level analyses. std-only, opt-in, never the default.
+[[bin]]
+name = "irc"
+path = "src/irc.rs"
+
 [dependencies]
 ir-span = { path = "../ir-span" }
 ir-diag = { path = "../ir-diag" }

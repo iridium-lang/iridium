@@ -28,7 +28,7 @@ and the `.ir` side must run on **all three tiers**:
 | 1.5 | hardening: module memoization, value-field copies, nil-narrowing after early exit, record-shape reassign is an error | done |
 | 2 | `compiler/lexer.ir` (port of crates/ir-lexer) + `ir lex` stable dump + three-tier differential (`tests/stage2.rs`) | done |
 | 3 | `compiler/ast.ir` + `compiler/parser.ir` (port of crates/ir-parser lib.rs + ast.rs) + `ir parse` stable AST dump + differential (`tests/stage3.rs`) | done (6 commits + 2 prep) |
-| 4 | HIR + semantic analysis (`compiler/ty.ir`, `compiler/analyze.ir`, `compiler/modules.ir`, `compiler/stdfn.ir`, `compiler/mir.ir`), `ir check --emit=resolve-stable/types-stable` dumps, differential (`tests/stage4.rs`) | plan approved with amendments (docs/STAGE4_PLAN.md). **4a done**: name resolution, scopes and module expansion. **4b done**: types and inference — `compiler/ty.ir` (the type arena) + the 4b analyzer surface + `ir check --emit=types-stable` + the 4b differential (both dumps, three tiers, 74-case battery, the self-check). **4c done**: flow narrowing (SPEC §2.5), the narrowing-region filter deleted. **4d done**: stdlib call validation (check_std_args, IR0383, the ipairs misuse), the std-shape carve-out deleted — every diagnostic the plan assigns to 4a–4d is now compared in full on all three tiers. **NEXT: the decision gate** (docs/STAGE4_GATE.md) on 4e (MIR lowering + the four analyses) vs stopping at the front-end milestone; 4f (moveck/modes) only after that decision. The Rust analyzer stays the default everywhere; the .ir analysis runs only behind the harness and drivers |
+| 4 | HIR + semantic analysis (`compiler/ty.ir`, `compiler/analyze.ir`, `compiler/modules.ir`, `compiler/stdfn.ir`, `compiler/mir.ir`), `ir check --emit=resolve-stable/types-stable` dumps, differential (`tests/stage4.rs`) | plan approved with amendments (docs/STAGE4_PLAN.md). **4a done**: name resolution, scopes and module expansion. **4b done**: types and inference — `compiler/ty.ir` (the type arena) + the 4b analyzer surface + `ir check --emit=types-stable` + the 4b differential (both dumps, three tiers, 74-case battery, the self-check). **4c done**: flow narrowing (SPEC §2.5), the narrowing-region filter deleted. **4d done**: stdlib call validation (check_std_args, IR0383, the ipairs misuse), the std-shape carve-out deleted — every diagnostic the plan assigns to 4a–4d is now compared in full on all three tiers. **NEXT: the decision gate** (docs/STAGE4_GATE.md) on 4e (MIR lowering + the four analyses) vs stopping at the front-end milestone; 4f (moveck/modes) only after that decision. The Rust analyzer stays the default everywhere; the .ir analysis runs only behind the harness and drivers. **GATE DECIDED**: the front-end milestone is banked first — `irc check` (crates/ir-driver/src/irc.rs, tests/stage4_milestone.rs, tag `selfhost-frontend-milestone`) runs the self-hosted front end and delegates only the MIR-level analyses to Rust, byte-identical to `ir check` — then one profiling/cleanup unit, then slice 4e-1 (mir.ir + lowering + the --emit=mir byte-diff), stopping after each |
 
 Approvals so far: Stage 1.5 approved Stage 2; Stage 2 approved Stage 3;
 Stage 3 approved Stage 4 scoping; the Stage 4 plan was approved with
@@ -49,6 +49,7 @@ cargo test -p ir-driver --test stage4 # just the Stage 4 differential
 cargo test -p ir-driver --test stage3 diff_ui_corpus -- --nocapture
 cargo test -p ir-driver --test stage4 diff_4a_battery -- --nocapture
 cargo test -p ir-driver --test ui     # the UI snapshot suite
+cargo test -p ir-driver --test stage4_milestone  # the irc front-end milestone
 cargo test -p ir-driver --test fuzz_smoke
 ```
 
@@ -747,3 +748,95 @@ Stage 4: plan 4a-4d ~6,200 lines, measured 2,927 + 2,519 + 352 +
 compiler/ totals 11,056 lines (token 162, span 339, diag 490,
 stdfn 330, ast 286, ty 547, modules 1,001, lexer 1,275, parser
 2,382, analyze 4,244).
+
+## The front-end milestone: `irc check` (the decision gate, banked)
+
+The gate's section (e) delivered: a usable `irc check` whose output is
+byte-identical to `ir check`, with the front end (lexer, parser,
+modules, the 4a–4d analysis) running from the self-hosted compiler
+and only the MIR-level analyses (IR0382/IR0384/IR0390/IR0502/IR0503/
+IR0510 — literally the stage4 harness's filter set) delegated to the
+Rust binary. The Rust analyzer stays the default everywhere; `irc` is
+opt-in and std-only.
+
+### How to build and run it (the tagged recipe)
+
+```bash
+git checkout selfhost-frontend-milestone
+cargo build --release                    # builds target/release/ir AND irc
+
+# stage the self-hosted compiler (requires resolve ./compiler/X
+# relative to the driver, so the build happens inside a tree):
+mkdir -p irc-dist/compiler && cd irc-dist
+cp ../compiler/*.ir compiler/
+cp ../crates/ir-driver/tests/selfhost/check-driver.ir .
+NO_COLOR=1 ../target/release/ir build check-driver.ir --out=irc-frontend
+
+# the documented layout: everything side by side
+cp ../target/release/ir ../target/release/irc .
+
+# now it works exactly like ir check:
+./irc check FILE                         # merged diagnostics, exit code
+./irc check FILE --emit=resolve-stable   # the .ir front end's dump
+./irc check FILE --emit=types-stable
+```
+
+Environment knobs: `IRC_FRONTEND` (front-end executable; with
+`IRC_FRONTEND_TIER=tree|mir` it is a check-driver.ir path run through
+the interpreters instead), `IRC_IR` (the Rust binary), `IRR_MAX_DEPTH`
+(defaulted to 16384 — the analyzer needs ~660+ frames on its own
+source). Unsupported `ir check` surfaces (--json/--color/
+--deny-warnings/--show-modes/--emit=mir|tokens|ast) exit 2 rather
+than pretend.
+
+### How the merge works (and why it is safe)
+
+`ir check`'s stderr is its front-end blocks interleaved with the
+4e/4f blocks (HIR moveck inside the final analysis rounds, the MIR
+analyses appended after a clean HIR) plus a summary line. The wrapper
+takes the 4e/4f blocks from the Rust side and requires every other
+block to match the .ir front end's next block byte-for-byte — the
+4a–4d differential guarantee, now enforced per-invocation. Any
+mismatch (altered, dropped, extra, or self-inconsistent) is a loud
+`irc: internal error` and exit 2, never a silently-wrong merge. The
+merged block sequence is by construction the Rust side's, so the
+summary counts must agree with the Rust side's own — a final
+cross-check. `--emit=resolve-stable|types-stable` pass through from
+the .ir side directly (byte-identical by construction).
+
+### What is tested (tests/stage4_milestone.rs)
+
+- A dedicated battery (10 cases × 3 tiers + both emits): clean,
+  front-end-only, delegated-only, interleaved HIR/IR0382, IR0502,
+  IR0384-partial-move, branch scoping (the front-end gate), module
+  clean/load-fail, std+move ordering. The delegated-only case asserts
+  the handover itself: the front end exits 0, `irc` exits 1 with the
+  IR0382 block.
+- The whole UI corpus + examples (≥50 cases): native always, the
+  interpreter tiers through the same wrapper (IRC_FRONTEND_TIER) for
+  small inputs; the module trees on all three tiers.
+- The analyzer's own source (full module graph, native-only, <120 s
+  budget; ~24 s measured) with the same non-vacuity assertion as
+  stage4's self-check (>14k RES rows).
+- CLI edges: unreadable file byte-identical (exit 2), every
+  unsupported option rejected with exit 2, bogus tier = loud failure.
+- Mutation checks: the merge's divergence shapes are unit-tested in
+  irc.rs; end-to-end stub front ends (Unix) that drop/alter/fabricate
+  a block or lie about their exit code must each produce exit 2 +
+  `irc: internal error`.
+- Non-vacuity: the corpus run asserts the merged stderr exercises
+  IR0382/IR0384/IR0502/IR0503 (the memory/ corpus provides each).
+  IR0390 and IR0510 are delegated but not currently reachable through
+  `ir check` (IR0510 is registered, never emitted; every IR0390 shape
+  is blocked earlier: a branch-scoped use after the join is IR0101,
+  which gates the MIR pass, and a top-level `local x` always
+  nil-initializes). Both sides agree on them vacuously today; the
+  delegation keeps them correct when 4e changes that.
+
+### What this is and is not
+
+It is the front-end milestone: every front-end diagnostic the 4a–4d
+slices ported, self-hosted, with the ownership half borrowed. It is
+not honest bootstrap (the Rust binary stays load-bearing for
+IR0382-onward), and `irc` is a wrapper around two processes, not a
+pure-.ir CLI (that needs os.exec — a new feature — or 4e+4f ported).

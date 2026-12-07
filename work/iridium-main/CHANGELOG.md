@@ -1,3 +1,40 @@
+## [Unreleased] — Stage 4, the front-end milestone: `irc check`
+
+The decision gate (docs/STAGE4_GATE.md) resolved: the front-end
+milestone is banked first. New `irc` binary (crates/ir-driver/src/
+irc.rs, std-only, opt-in — the Rust `ir` stays the default
+everywhere): `irc check FILE` runs the self-hosted front end (lexer,
+parser, module expansion, the 4a–4d analysis — the natively built
+tests/selfhost/check-driver.ir) and merges in the MIR-level analyses
+(IR0382/IR0384/IR0390/IR0502/IR0503/IR0510 — exactly the stage4
+harness's filter set) from the Rust `ir` binary, producing output
+byte-identical to `ir check`: the wrapper takes 4e/4f blocks from
+Rust and requires every other block to match the .ir front end's
+next block byte-for-byte, recomputing the summary line; any
+mismatch (altered/dropped/extra/self-inconsistent) is a loud
+`irc: internal error` + exit 2, never a silently-wrong merge.
+`--emit=resolve-stable|types-stable` pass through from the .ir side.
+IRC_FRONTEND_TIER=tree|mir runs the front end through the
+interpreters inside the same wrapper (no shell-script glue), so the
+milestone differential drives all three tiers through one CLI.
+tests/stage4_milestone.rs: a 10-case battery × 3 tiers × both emits
+(every merge shape, including a delegated-only case that asserts the
+handover itself: front end exits 0, irc exits 1 with the IR0382),
+the whole UI corpus + examples (native always, interpreter tiers for
+small inputs), the module trees on all three tiers, the analyzer's
+own source through the wrapper (native-only, ~24 s, the same
+>14k-RES-rows non-vacuity assertion), CLI edges (unreadable file
+byte-identical, unsupported options exit 2), and mutation checks
+(merge-level unit tests in irc.rs + end-to-end stub front ends).
+Corpus non-vacuity: IR0382/IR0384/IR0502/IR0503 each asserted
+present in the merged stderr. IR0390 and IR0510 are delegated but
+not currently reachable through `ir check` (verified: every IR0390
+shape is blocked by an earlier front-end error that gates the MIR
+pass; IR0510 is registered, never emitted) — both sides agree on
+them vacuously today, and the delegation keeps them correct when 4e
+changes that. Tag: `selfhost-frontend-milestone`. Docs: build/run
+recipe + the merge's correctness argument in SELFHOST_NOTES.md.
+
 ## [Unreleased] — Stage 4, slice 4d: the self-hosted stdlib call validation
 
 Slice 4d ports stdlib call validation (the plan's docs/
