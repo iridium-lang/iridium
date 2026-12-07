@@ -495,3 +495,114 @@ Line counts vs the plan's estimate: the plan said ~2,400 .ir lines
 for 4b (ty.ir ~400 + analyze.ir growth); measured 2,519 new .ir lines
 (ty.ir 547 + analyze.ir +1,930 + stdfn.ir +42) — 5% over, well
 inside the 50% stop-and-report threshold.
+
+## Stage 4 slice 4c: what exists and how it fits together
+
+Files: analyze.ir grown 3,713 -> 4,060 lines (the narrow-frame
+machinery: nf_new/nf_add/clear_narrow/narrow_lookup/
+narrow_from_cond/stmt_unconditionally_exits/block_unconditionally_
+exits/early_exit_narrowing + rt_get_node, the res-row reader the
+early-exit test needs; the check_block/check_stmt-if/check_var/
+check_assign/bind_global_res/check_iterfor_body integration). No new
+oracle: narrowing is fully visible through the EXISTING types-stable
+rows — a narrowed use's TY row shows the inner type while the slot's
+GLOBAL/LOC row keeps the declared optional type. Four dump.rs goldens
+pin that visibility (arm/else-arm with the condition's own use left
+un-narrowed; the rest-of-block frame including the trailing return
+value and the user-`exit`-is-not-os.exit case; the ipairs `int??`
+slot narrowing to the element type).
+
+The 4a+4b+4c surface, precisely: both dumps IN FULL — the 4a/4b
+harness's narrowing-region filter (the AST pre-pass that guessed
+where Rust narrows) is DELETED; narrowing inputs compare like
+everything else. stderr: IR00xx/IR01xx always; the 4b/4c type codes
+except the slice-4d std shapes (std IR0303s, the IR0304 ipairs
+misuse) — the ONE remaining carve-out, documented in stage4.rs — and
+the 4e/4f drops (IR038x/IR05xx) as before. Exit codes: per-side
+self-consistency only (a 4d/4e/4f-only error legitimately exits 0 on
+the .ir side).
+
+The rules ported, exactly as Rust (SPEC §2.5):
+- One frame stack, two frame kinds: scope frames (if-arm-0 direct,
+  else arm inverse-of-FIRST-condition, ipairs value variables) and
+  rest-of-block frames (check_block pushes after an early-exit guard
+  whose arm 0 cannot fall through; the frame covers the trailing
+  return's values too, and pops at block end).
+- narrow_from_cond: only `x ~= nil`/`x == nil` on a plain VAR (either
+  side, one `not` unwrap by double inversion), only Opt-declared
+  slots, one variable per condition, narrows iff `is_eq == neg` — so
+  `x == nil` narrows the ELSE arm and the guard's rest-of-block, and
+  `not (x == nil)` narrows the then-arm.
+- Invalidation: every Var assign target and a top-level plain `local`
+  re-binding a used global slot (the local-FUNCTION binding does not
+  clear — Rust quirk); the entry leaves EVERY frame.
+- The early-exit test reads the callee's RESOLUTION row: only Std
+  os.exit counts — a user record field named `exit` (or a local
+  function named `exit`) is an ordinary call.
+- elseif arms, while/repeat bodies, fields and index expressions,
+  and calls between guard and use never narrow (calls do not
+  invalidate — Rust clears on assignment/redeclaration only).
+
+Corpus additions: a 48-case 4c battery (every shape above, both
+polarities — the suppressed IR0604s are pinned as tightly as the kept
+ones) + the narrowing mutation check (un-narrowing the narrowed TY
+row, narrowing the declared slot row, inventing the suppressed IR0604,
+and end-to-end flipping a guard's sense). The self-check and the big
+file now compare the types dump IN FULL (the self-check input narrows
+— its funnel helpers guard `if v ~= nil`).
+
+Rust-side fix this slice (standing rule, regression-tested): the
+arm-nested `local function` ICE — never hoisted, so the final rounds'
+globals truncation dropped its round-1 row, and the re-declare path's
+`Global(globals.len())` fallback indexed one past the end at the call
+site (four-line repro, exit 101). The fix pushes a fresh global row
+(the local path already did); the .ir port mirrors the FIXED path.
+
+Traps met this slice (all resolved, tests pin them):
+- .ir tables are 1-based DENSE arrays: a keyed map (Rust's
+  BTreeMap<(fn, idx), Ty>) would need pre-growth writes. Narrow
+  frames are parallel-array records (kd/row/ty) — O(entries) frames,
+  linear scans on frames that hold one or two slots. A negative key
+  (`-global_row`) is legal in the SOURCE but the runtime rejects
+  out-of-range writes — the arrays dodge the whole question.
+- The ret-type inference keeps the FIRST collected arm when
+  unification fails: a record-or-nil function must return the RECORD
+  first (lookup's shape), or every caller's `res.k` collapses to nil
+  (rt_get_node's first draft ICE'd the self-check this way — as an
+  IR0410, not a panic).
+- A fresh `local t = { }` is an EMPTY ARRAY at runtime: `t[3] = v`
+  panics IR0603. Only pre-grown writes (the bucket tables) or append
+  writes are safe.
+- The harness's old depth cap: `ir run` defaults to --max-depth 512,
+  and the analyzer needs ~660+ frames on the big file — measurement
+  runs MUST pass the flag explicitly (IRR_MAX_DEPTH alone is not read
+  by `ir run`, only by native binaries).
+
+## Stage 4c performance numbers (this container)
+
+`crates/ir-hir/src/analyze.rs` as input (106 KB, 557 resolution rows,
+1,014 type rows, 1,732 diagnostics — the count moved from 4b's 1,711
+because the input exercises the fixed re-declare path):
+
+| tier | time | steps |
+|---|---|---|
+| `ir check --emit=types-stable` (Rust oracle) | 0.020 s | - |
+| .ir full pipeline (lex+parse+4a+4b+4c+both dumps+render), native | 3.00 s (best of 5) | - |
+| same, tree interpreter | 12.8 s | ~29.7M |
+| same, MIR interpreter | 3.9 s | ~28.0M |
+
+(Narrowing's cost over 4b: +0.02 s native (noise), +1.5M tree steps
+(+5%) — the frames are tiny and the stack balanced. Depth needed:
+~661 frames. Mid-sized compiler/lexer.ir: tree 5.1 s, MIR 1.2 s —
+unchanged from 4b; its narrowing regions are few.)
+
+The self-check input (compiler/analyze.ir, now 4,060 lines, 8-module
+graph): 5.6 s native, 14,912 res rows + 12,399 ty rows compared in
+full (narrowing included), byte-identical.
+
+Line counts vs the plan's estimate: the plan said ~500 .ir lines for
+4c; measured 382 insertions / 30 deletions in analyze.ir (net +352,
+~380 new lines) — 24% UNDER the estimate, well inside the 50%
+stop-and-report threshold. The under-shoot is structural: the slice
+reused the existing scope machinery, the res table (rt_get_node), and
+the dump paths; only the frame machinery itself was new.

@@ -1,3 +1,85 @@
+## [Unreleased] — Stage 4, slice 4c: the self-hosted flow narrowing
+
+Slice 4c ports flow narrowing (SPEC §2.5, the plan's docs/
+STAGE4_PLAN.md): the narrow-frame machinery in compiler/analyze.ir —
+cond-derived if-arm-0 and else-arm frames, rest-of-block frames after
+early-exit guards (return, break, continue, a trailing return value,
+or a call resolving to Std os.exit), ipairs value-variable frames, and
+the clear-on-assign / clear-on-redeclare invalidation. The 4a/4b
+differential harness's narrowing-region filter is DELETED: both dumps
+and the filtered stderr are now compared in full for everything
+implemented (4a, 4b, 4c), narrowing inputs included — the self-check
+(the .ir analyzer on its own 4,060-line source, which narrows) and the
+106 KB big file both byte-identical. No dump extension was needed:
+narrowing is visible through the existing TY rows of narrowed uses
+(pinned by four new dump.rs goldens). The one remaining carve-out is
+the slice-4d std shapes (std parameter/arity IR0303s, the IR0304
+ipairs misuse), documented in the harness. The Rust analyzer remains
+the default everywhere.
+
+### Fixed (Rust side)
+- **Arm-nested `local function` ICE.** A `local function` declared
+  inside a block (an if arm) is not hoisted, so the final analysis
+  rounds' globals truncation dropped its round-1 global row; the
+  re-declare path's fallback then produced `Global(globals.len())` —
+  one past the end — and the call site's `globals[idx]` panicked
+  (exit 101, no diagnostic; four-line repro). Found by the slice-4c
+  battery (`local-fn-in-arm-boundary`). The fix re-declares the
+  binding as a fresh global row carrying the function type, the same
+  fresh-row push the local path already did; the .ir port mirrors the
+  fixed path. Regression tests cover the clean shape (every Global
+  resolution in range), the empty-scope shape (the body's outer names
+  are undefined — IR0101), and the function-nested shape.
+
+### Added (4c)
+- **The narrow-frame machinery in compiler/analyze.ir** — one frame
+  stack, two frame kinds, Rust's exact push/pop points: scope frames
+  (arm 0's direct `x ~= nil` condition — either operand side, one
+  `not` unwrap; the else arm on the INVERSE of the FIRST condition;
+  ipairs value variables narrowing to the element type when concrete)
+  and rest-of-block frames (check_block pushes after an early-exit
+  guard whose arm 0 cannot fall through; the frame covers the block's
+  trailing return values and pops at block end). narrow_from_cond
+  takes only plain-VAR-vs-nil-literal conditions on Opt-declared
+  slots, one variable each; `x == nil` narrows the else arm and the
+  guard's rest-of-block. Invalidation clears every frame on
+  assignment and on top-level `local` re-binding a used global slot
+  (the local-function binding never clears). The early-exit test
+  reads the callee's resolution row — only Std os.exit counts, so a
+  user record field named `exit` (IR0304) and a local function named
+  `exit` are ordinary calls. Frames are parallel-array records
+  (kd/row/ty): .ir tables are dense 1-based arrays, so a keyed map
+  would need pre-growth writes.
+- **Narrowing visibility pinned in the oracle** — four dump.rs goldens
+  documenting that the existing types-stable dump needs no extension:
+  a narrowed use's TY row shows the inner type while the slot's
+  GLOBAL/LOC row keeps the declared optional type (arms, else arms,
+  the condition's own use left un-narrowed, the rest-of-block frame
+  covering the trailing return value, the user-`exit` non-exit, the
+  ipairs `int??` slot).
+- **The 4c battery and the narrowing mutation check** — 48 cases:
+  every narrowing shape that works (arms, else arms, every early-exit
+  kind, nested frames, guards inside arms, chained guards, ipairs
+  with int/int?/unknown elements, narrowing inside module-level and
+  local functions, narrowed args propagating into Unknown params, a
+  narrowed string? receiver taking method sugar, an Opt record from
+  indexing) and every shape that must not narrow (or/and chains,
+  elseif arms, while/repeat bodies, fields and index expressions,
+  non-Opt slots, calls between guard and use, function boundaries,
+  user `exit` fields, the inverse guard) — the suppressed IR0604s
+  pinned as tightly as the kept ones. The mutation check tampers with
+  exactly the rows narrowing produces (un-narrowing the narrowed TY
+  row, narrowing the declared slot row, inventing the suppressed
+  IR0604) and flips a guard's sense end-to-end.
+
+### Performance (this container, 106 KB analyze.rs through the whole
+.ir check pipeline)
+- native 3.00 s (best of 5; 4b was 2.98 s); tree 12.8 s / ~29.7M
+  steps (+5% over 4b); MIR 3.9 s / ~28.0M steps; ~661 call frames.
+- Measured ~380 new .ir lines vs the plan's ~500 estimate (-24%,
+  inside the 50% threshold): the slice reused the scope machinery,
+  the res table, and the dump paths.
+
 ## [Unreleased] — Stage 4, slice 4b: the self-hosted type inference
 
 Slice 4b ports the type system and inference (the plan's docs/
