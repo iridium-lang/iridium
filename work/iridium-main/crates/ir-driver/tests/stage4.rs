@@ -71,18 +71,34 @@
 //!     IR0303 (user-call, builtin, std arity/param/mutating shapes
 //!     alike), IR0304 (including the ipairs misuse), IR0305,
 //!     IR0306, IR0383, IR0410, IR0440, IR0604.
-//!   - What remains filtered (slices 4e/4f, and nothing else):
-//!     IR0382 and IR0384 (the moveck pass — 4f; note IR0384 has a
-//!     HIR and a MIR half, both unported), IR0390 (definite-init,
-//!     4e), IR0502 and IR0503 (iterator invalidation and borrow
-//!     conflicts, 4e), and IR0510 (never emitted by either side).
-//!     The never-emitted codes (IR0420/IR0421, IRW01xx, the
-//!     runtime-only IR06xx) are dropped by the same default.
+//!   - Slice 4e-2's codes, compared IN FULL: IR0390 (definite
+//!     initialization) and the MIR half of IR0384 (partial moves —
+//!     split by message: "`x` is missing ... because a field was
+//!     moved out of it" is 4e-2's; the HIR half "was already moved"
+//!     is 4f's moveck and stays filtered).
+//!   - What remains filtered, and nothing else: IR0382 and the HIR
+//!     half of IR0384 (the moveck pass — 4f), IR0502 and IR0503
+//!     (iterator invalidation and borrow conflicts — 4e-3), and
+//!     IR0510 (registered, never emitted by either side). The
+//!     never-emitted codes (IR0420/IR0421, IRW01xx, the runtime-only
+//!     IR06xx) are dropped by the same default.
 //!   The trailing summary line is recomputed from the surviving
 //!   blocks.
+//! * **the phantom rule** — when the ORACLE's front end was unclean
+//!   (it holds an error block that is not one of the four MIR
+//!   analyses' codes), it never lowered, so its stderr holds no
+//!   IR0390/IR0384-MIR blocks at all; the .ir side (which does not
+//!   implement the 4f moveck) may see a clean front end, lower
+//!   anyway, and emit IR0390/IR0384-MIR diagnostics the real
+//!   pipeline never reaches. In that case the two codes are dropped
+//!   from BOTH sides' kept stderr before comparing (they are
+//!   unobservable in `ir check`'s output by construction — the same
+//!   rule `irc` applies when merging). On a clean oracle front end
+//!   nothing is dropped and the two codes are compared byte for
+//!   byte.
 //! * **exit code** — each side must exit 1 exactly when its own
 //!   unfiltered stderr holds an error (the sides can still disagree
-//!   when a 4e/4f error is the ONLY error: the .ir side
+//!   when a 4f/4e-3 error is the ONLY error: the .ir side
 //!   legitimately exits 0 there — both self-consistency assertions
 //!   stay).
 //!
@@ -387,12 +403,23 @@ fn native_driver() -> PathBuf {
 
 // --- the stderr filter ---
 
+/// Is this block the MIR half of IR0384 (partial moves, 4e-2)? The
+/// HIR half (the 4f moveck) says "was already moved"; the MIR half
+/// says "`x` is missing ... because a field was moved out of it".
+fn block_is_mir_0384(text: &str, code: &str) -> bool {
+    code == "IR0384" && text.split('\n').next().unwrap_or("").contains(" is missing ")
+}
+
 /// Keep only the implemented surface's stderr blocks (see the module
 /// doc): IR00xx/IR01xx always; the 4b/4c/4d codes in full (IR0383
-/// included); IR0382/IR0384/IR0390/IR05xx (the moveck pass and the
-/// MIR analyses — slices 4e/4f) dropped. Returns the filtered stderr
-/// with a recomputed summary line.
-fn keep_implemented_stderr(err: &str) -> (String, usize, usize) {
+/// included); slice 4e-2's IR0390 and MIR-IR0384 in full — unless
+/// `drop_mir_analyses` (the phantom rule: the oracle's front end was
+/// unclean, it never ran the MIR analyses, so the .ir side's blocks
+/// in those codes are unjudgeable and both sides drop them);
+/// IR0382/IR0384-HIR (the moveck pass, 4f) and IR05xx (4e-3) stay
+/// dropped. Returns the filtered stderr with a recomputed summary
+/// line.
+fn keep_implemented_stderr(err: &str, drop_mir_analyses: bool) -> (String, usize, usize) {
     // split into (block text, code, is_error)
     let mut blocks: Vec<(String, String, bool)> = Vec::new();
     for line in err.lines() {
@@ -423,14 +450,17 @@ fn keep_implemented_stderr(err: &str) -> (String, usize, usize) {
     let mut warnings = 0usize;
     for (text, code, is_error) in &blocks {
         let is_00_01 = code.starts_with("IR00") || code.starts_with("IR01");
+        let is_4e2 = (code == "IR0390" || block_is_mir_0384(text, code))
+            && !drop_mir_analyses;
         let keep = is_00_01
+            || is_4e2
             || matches!(
                 code.as_str(),
                 "IR0001" | "IR0301" | "IR0302" | "IR0303" | "IR0304" | "IR0305" | "IR0306"
                     | "IR0383" | "IR0410" | "IR0440" | "IR0604"
             );
         if !keep {
-            continue; // 4e/4f: the moveck pass and the MIR analyses
+            continue; // 4f/4e-3: the moveck pass and the two MIR analyses still Rust-side
         }
         if *is_error {
             errors += 1;
@@ -450,6 +480,29 @@ fn keep_implemented_stderr(err: &str) -> (String, usize, usize) {
         out.push_str(&format!("warning: `{warnings}` warning{plural} emitted\n"));
     }
     (out, errors, warnings)
+}
+
+/// Did the ORACLE's front end stay clean — did it lower? Any error
+/// block that is not one of the four MIR analyses' shapes (IR0390,
+/// MIR-IR0384, IR0502, IR0503) means it stopped before the MIR half.
+/// Warnings never gate the pipeline. This drives the phantom rule.
+fn oracle_front_end_clean(err: &str) -> bool {
+    for line in err.lines() {
+        if !line.starts_with("error[") || !line.contains("]: ") {
+            continue;
+        }
+        let code = line
+            .split('[')
+            .nth(1)
+            .and_then(|rest| rest.split(']').next())
+            .unwrap_or("");
+        let mir_analysis = matches!(code, "IR0390" | "IR0502" | "IR0503")
+            || block_is_mir_0384(line, code);
+        if !mir_analysis {
+            return false;
+        }
+    }
+    true
 }
 
 /// One case: the input is written to `case.ir`; the oracle runs both
@@ -479,14 +532,19 @@ fn diff_case(dir: &Dir, tag: &str, src: &str) {
         "{tag}: the two oracle runs disagree on stderr"
     );
 
-    let (oracle_err_kept, o_errors, o_warnings) = keep_implemented_stderr(&o_res.stderr);
+    // the phantom rule: an unclean oracle front end never lowered, so
+    // its stderr holds no 4e-2 blocks to compare the .ir side's
+    // (phantom) blocks against — drop the two codes from both sides
+    let drop_mir = !oracle_front_end_clean(&o_res.stderr);
+    let (oracle_err_kept, o_errors, o_warnings) =
+        keep_implemented_stderr(&o_res.stderr, drop_mir);
     let _ = (o_errors, o_warnings);
 
     let t = driver_tree(dir, "check-driver.ir");
     let m = driver_mir(dir, "check-driver.ir");
     let n = driver_native(&native_driver(), dir);
     for (tier, out) in [("tree", &t), ("mir", &m), ("native", &n)] {
-        compare_one_tier(tag, tier, out, &o_res, &o_typ, &oracle_err_kept);
+        compare_one_tier(tag, tier, out, &o_res, &o_typ, &oracle_err_kept, drop_mir);
     }
 }
 
@@ -500,10 +558,14 @@ fn compare_one_tier(
     o_res: &RunOut,
     o_typ: &RunOut,
     oracle_err_kept: &str,
+    drop_mir: bool,
 ) {
-    // the .ir side's stderr goes through the SAME filter (it never
-    // emits the 4e/4f shapes at all)
-    let (self_err_kept, s_errors, s_warnings) = keep_implemented_stderr(&out.stderr);
+    // the .ir side's stderr goes through the SAME filter (it emits
+    // the 4e-2 shapes only when its front end was clean; the drop
+    // flag suppresses the phantoms exactly when the oracle never
+    // lowered)
+    let (self_err_kept, s_errors, s_warnings) =
+        keep_implemented_stderr(&out.stderr, drop_mir);
     let _ = (s_errors, s_warnings);
     // the driver prints resolve-dump then types-dump; split at the
     // types header
@@ -2042,7 +2104,8 @@ fn diff_analyzer_on_itself() {
         "the self-check lost its module graph ({} res rows)",
         o_res.stdout.lines().filter(|l| l.starts_with("RES ")).count()
     );
-    let (oracle_err_kept, _, _) = keep_implemented_stderr(&o_res.stderr);
+    let drop_mir = !oracle_front_end_clean(&o_res.stderr);
+    let (oracle_err_kept, _, _) = keep_implemented_stderr(&o_res.stderr, drop_mir);
     let n = {
         let mut c = Command::new(native_driver());
         c.arg("compiler/selfcheck-case.ir")
@@ -2050,7 +2113,7 @@ fn diff_analyzer_on_itself() {
             .env("IRR_MAX_DEPTH", "16384");
         run(&mut c)
     };
-    compare_one_tier("selfcheck", "native", &n, &o_res, &o_typ, &oracle_err_kept);
+    compare_one_tier("selfcheck", "native", &n, &o_res, &o_typ, &oracle_err_kept, drop_mir);
     eprintln!(
         "stage4/self-check: compiler/analyze.ir ({} lines + its module graph, {} res rows, {} ty rows — narrowing and std validation included) byte-identical on native",
         src.lines().count(),
@@ -2577,7 +2640,10 @@ fn native_mir_driver() -> PathBuf {
 ///     not implement them, lowers and prints. There the stdout
 ///     comparison is skipped and the driver is required to have
 ///     lowered.
-///   * diagnostics — the filtered (implemented) surface, always.
+///   * diagnostics — the filtered (implemented) surface, always
+///     (4e-2's IR0390 + MIR-IR0384 included, subject to the phantom
+///     rule: an unclean oracle front end never lowered, so both sides
+///     drop the two codes).
 ///   * exit — each side self-consistent with its own diagnostics.
 fn diff_mir_case_at(dir: &Dir, tag: &str, path: &str) {
     let o = mir_oracle_at(dir, path);
@@ -2588,7 +2654,12 @@ fn diff_mir_case_at(dir: &Dir, tag: &str, path: &str) {
         "{tag}: oracle exit code disagrees with its own diagnostics:\n{}",
         o.stderr
     );
-    let (_, o_err_count, _) = keep_implemented_stderr(&o.stderr);
+    // the phantom rule, same as diff_case: an unclean oracle front end
+    // never lowered and holds no 4e-2 blocks
+    let drop_mir = !oracle_front_end_clean(&o.stderr);
+    let (_, o_err_count, _) = keep_implemented_stderr(&o.stderr, drop_mir);
+    // "all handover" now means: the oracle's only errors are the
+    // 4f/4e-3 codes (IR0390/IR0384-MIR are kept, so they disqualify)
     let oracle_all_handover = o_err_count == 0 && oracle_should_fail;
 
     let t = mir_driver_tree(dir, path);
@@ -2610,8 +2681,8 @@ fn diff_mir_case_at(dir: &Dir, tag: &str, path: &str) {
                 out.stderr
             );
         }
-        let (o_kept, _, _) = keep_implemented_stderr(&o.stderr);
-        let (s_kept, _, _) = keep_implemented_stderr(&out.stderr);
+        let (o_kept, _, _) = keep_implemented_stderr(&o.stderr, drop_mir);
+        let (s_kept, _, _) = keep_implemented_stderr(&out.stderr, drop_mir);
         assert_eq!(
             o_kept, s_kept,
             "{tag}: diagnostics differ oracle/{tier}:\n--oracle kept--\n{}\n--{tier} kept--\n{}",
@@ -2665,8 +2736,47 @@ fn diff_mir_ui_corpus() {
         dir.write("case.ir", &body);
         diff_mir_case_at(&dir, &format!("modules/{main}"), "case.ir");
     }
+    // non-triviality (the 4d lesson): the corpus itself must exercise
+    // the IR0384 message split — the memory cases hold both halves
+    let mut mir_0384 = 0usize;
+    let mut hir_0384 = 0usize;
+    let mut phantom_cases = 0usize;
+    for (name, body) in &cases {
+        dir.write("case.ir", body);
+        let o = mir_oracle_at(&dir, "case.ir");
+        mir_0384 += o
+            .stderr
+            .lines()
+            .filter(|l| l.starts_with("error[IR0384]") && l.contains(" is missing "))
+            .count();
+        hir_0384 += o
+            .stderr
+            .lines()
+            .filter(|l| l.starts_with("error[IR0384]") && l.contains(" was already moved"))
+            .count();
+        // the phantom shape: oracle front end unclean, .ir side clean
+        // enough to lower (its stderr then holds 4e-2 blocks the
+        // oracle cannot have)
+        if !oracle_front_end_clean(&o.stderr) {
+            let t = mir_driver_tree(&dir, "case.ir");
+            if t.stderr.contains("error[IR0390]")
+                || t.stderr.contains(" is missing ")
+            {
+                phantom_cases += 1;
+            }
+        }
+        let _ = name;
+    }
+    assert!(
+        mir_0384 >= 2,
+        "the corpus lost its MIR-half IR0384 cases ({mir_0384})"
+    );
+    assert!(
+        hir_0384 >= 1,
+        "the corpus lost its HIR-half IR0384 case ({hir_0384})"
+    );
     eprintln!(
-        "stage4/mir-ui: {} single cases + modules ok (3 tiers each)",
+        "stage4/mir-ui: {} single cases + modules ok (3 tiers each); IR0384 split: {mir_0384} MIR + {hir_0384} HIR blocks, {phantom_cases} phantom cases",
         cases.len()
     );
 }
@@ -2953,6 +3063,362 @@ fn harness_detects_mir_divergence() {
         assert_ne!(
             *text, t.stdout,
             "mir mutation check: a tampered dump ({what}) still matched"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Slice 4e-2: the MIR ownership analyses (compiler/miran.ir against
+// analysis.rs's definite-init + partial-moves)
+// ---------------------------------------------------------------------------
+
+/// One 4e-2 battery case with its expected codes: the oracle's stderr
+/// must contain every `must` code (non-triviality — the case really
+/// exercises the surface) and must NOT contain any `must_not` code,
+/// before the usual three-tier byte comparison runs.
+fn diff_miran_case(dir: &Dir, tag: &str, src: &str, must: &[&str], must_not: &[&str]) {
+    dir.write("case.ir", src);
+    let o = mir_oracle_at(dir, "case.ir");
+    for code in must {
+        assert!(
+            o.stderr.contains(&format!("error[{code}]")),
+            "{tag}: the oracle does not report {code} (the case is vacuous):\n{}",
+            o.stderr
+        );
+    }
+    for code in must_not {
+        assert!(
+            !o.stderr.contains(&format!("error[{code}]")),
+            "{tag}: the oracle unexpectedly reports {code}:\n{}",
+            o.stderr
+        );
+    }
+    diff_mir_case_at(dir, tag, "case.ir");
+}
+
+/// The 4e-2 battery: every shape the two analyses own — the
+/// must-report and the must-not-report side of each rule, on all
+/// three tiers through the full mir-driver differential.
+#[test]
+fn diff_miran_battery() {
+    let dir = Dir::new("miran_battery");
+    install_driver(&dir, "mir-driver.ir");
+    let cases: Vec<(&str, String, Vec<&str>, Vec<&str>)> = vec![
+        // ---- IR0390: must report ----
+        (
+            "390-global-before-assign",
+            "print(g)\ng = 1\n".into(),
+            vec!["IR0390"],
+            vec![],
+        ),
+        (
+            "390-branch-read-before-assign",
+            "local c = true\nif c then\n    print(g)\nend\ng = 1\n".into(),
+            vec!["IR0390"],
+            vec![],
+        ),
+        (
+            "390-loop-header-and-body",
+            "while g < 3 do\n    g = g + 1\nend\ng = 0\n".into(),
+            vec!["IR0390"],
+            vec![],
+        ),
+        (
+            "390-iterfor-snapshot",
+            "for k, v in ipairs(g) do\n    print(v)\nend\ng = { 1 }\n".into(),
+            vec!["IR0390"],
+            vec![],
+        ),
+        (
+            "390-short-circuit-rhs",
+            "local c = true\nif c and g then\n    print(1)\nend\ng = 1\n".into(),
+            vec!["IR0390"],
+            vec![],
+        ),
+        (
+            "390-first-read-per-stmt",
+            // one statement reading g AND h reports only g (the first
+            // offending read); h reports in its own later statement
+            "print(g, h)\nprint(h)\ng = 1\nh = 2\n".into(),
+            vec!["IR0390"],
+            vec![],
+        ),
+        // ---- IR0390: must NOT report ----
+        (
+            "390-ok-nil-local",
+            "local x\nprint(x)\n".into(),
+            vec![],
+            vec!["IR0390"],
+        ),
+        (
+            "390-ok-branch-local-used-inside",
+            "local n = 1\nif n > 0 then\n    local msg = \"pos\"\n    print(msg)\nend\n".into(),
+            vec![],
+            vec!["IR0390"],
+        ),
+        (
+            "390-ok-global-init-before-branch",
+            "g = 0\nlocal c = true\nif c then\n    g = 1\nend\nprint(g)\n".into(),
+            vec![],
+            vec!["IR0390"],
+        ),
+        (
+            "390-ok-unreachable-after-break",
+            // the block after the mid-block break has no predecessors:
+            // its read of the later-assigned global is skipped
+            "while true do\n    break\n    print(g)\nend\ng = 1\n".into(),
+            vec![],
+            vec!["IR0390"],
+        ),
+        (
+            "390-ok-terminator-reads",
+            // a bare truthiness test is a TERMINATOR operand, not a
+            // statement read — never reported
+            "if g then\n    print(1)\nend\nwhile g do\n    break\nend\nrepeat\n    print(1)\nuntil g\ng = 1\n".into(),
+            vec![],
+            vec!["IR0390"],
+        ),
+        (
+            "390-ok-global-read-in-function",
+            // a bare Global read in a function body is skipped
+            "function f(): int\n    return g\nend\ng = 1\nprint(f())\n".into(),
+            vec![],
+            vec!["IR0390"],
+        ),
+        (
+            "390-ok-params",
+            // parameters are initialized at entry, never reported
+            "function f(a: int, b: int[]): int\n    print(a, #b)\n    return a\nend\nprint(f(1, { 2 }))\n".into(),
+            vec![],
+            vec!["IR0390"],
+        ),
+        (
+            "390-ok-scope-drop-reads",
+            // drop elaboration reads every owning local at scope exit
+            // — all initialized before
+            "local outer = { 1 }\nif true then\n    local inner = { 2, 3 }\n    print(#inner)\nend\nprint(#outer)\n".into(),
+            vec![],
+            vec!["IR0390"],
+        ),
+        // ---- IR0384-MIR: must report ----
+        (
+            "384-call-arg",
+            "local r = { tags = { 1 }, n = 5 }\nlocal t = r.tags\ntake(r)\nfunction take(x)\n    print(x.n)\nend\n".into(),
+            vec!["IR0384"],
+            vec![],
+        ),
+        (
+            "384-assign",
+            "local r = { tags = { 1 }, n = 5 }\nlocal t = r.tags\nlocal s = r\n".into(),
+            vec!["IR0384"],
+            vec![],
+        ),
+        (
+            "384-drop",
+            "local r = { tags = { 1 }, n = 5 }\nlocal t = r.tags\ndrop r\n".into(),
+            vec!["IR0384"],
+            vec![],
+        ),
+        (
+            "384-copy-builtin-arg",
+            // copy(r) is a builtin CALL: its argument is a whole use
+            "local r = { tags = { 1 }, n = 5 }\nlocal t = r.tags\nlocal q = copy(r)\nprint(q.n)\n".into(),
+            vec!["IR0384"],
+            vec![],
+        ),
+        (
+            "384-two-fields-sorted",
+            "local r = { owner = \"Ada\", tags = { \"a\" }, prof = { name = \"x\" } }\nlocal a = r.tags\nlocal b = r.prof\ntake(r)\nfunction take(x)\n    print(x.owner)\nend\n".into(),
+            vec!["IR0384"],
+            vec![],
+        ),
+        (
+            "384-double-whole-use",
+            // the moved set survives an emission: two uses, two blocks
+            "local r = { tags = { 1 }, n = 5 }\nlocal t = r.tags\ntake(r)\ntake(r)\nfunction take(x)\n    print(x.n)\nend\n".into(),
+            vec!["IR0384"],
+            vec![],
+        ),
+        (
+            "384-param-record",
+            "local c = true\nfunction f(x)\n    local t = x.tags\n    take(x)\nend\nfunction take(y)\n    print(y.n)\nend\nlocal r = { tags = { 1 }, n = 5 }\nf(r)\n".into(),
+            vec!["IR0384"],
+            vec![],
+        ),
+        (
+            "384-global-slot-aliasing",
+            // the pinned aliasing artifact: a GetField on a bare
+            // Global roots into the local slot space, so in a
+            // function whose slot 0 is an owning param, reading
+            // global #0's field records a move keyed on that param
+            "g = { tags = { 1 }, own = \"o\" }\nfunction f(a: int[]): int\n    local t = g.tags\n    take(a)\n    return 1\nend\nfunction take(x)\n    print(#x)\nend\nf({ 2 })\n".into(),
+            vec!["IR0384"],
+            vec![],
+        ),
+        (
+            "384-move-again-after-reinit-latest-site",
+            // SetField re-initializes; a second move re-records with
+            // the LATEST site
+            "local r = { tags = { 1 }, n = 5 }\nlocal t = r.tags\nr.tags = { 2 }\nlocal u = r.tags\ntake(r)\nfunction take(x)\n    print(x.n)\nend\n".into(),
+            vec!["IR0384"],
+            vec![],
+        ),
+        // ---- IR0384-MIR: must NOT report ----
+        (
+            "384-ok-value-field-copies",
+            // SPEC 3.2: int/float/bool/str fields copy on read
+            "local r = { owner = \"Ada\", balance = 0 }\nlocal o = r.owner\nlocal b = r.balance\ntake(r)\nfunction take(x)\n    print(x.owner)\nend\n".into(),
+            vec![],
+            vec!["IR0384"],
+        ),
+        (
+            "384-ok-setfield-reinit",
+            "local r = { tags = { 1 }, n = 5 }\nlocal t = r.tags\nr.tags = { 2 }\ntake(r)\nfunction take(x)\n    print(x.n)\nend\n".into(),
+            vec![],
+            vec!["IR0384"],
+        ),
+        (
+            "384-ok-move-in-other-block",
+            // the moved set resets at every block boundary
+            "local c = true\nlocal r = { tags = { 1 }, n = 5 }\nif c then\n    local t = r.tags\nend\ntake(r)\nfunction take(x)\n    print(x.n)\nend\n".into(),
+            vec![],
+            vec!["IR0384"],
+        ),
+        (
+            "384-ok-projection-chain",
+            // r.prof.name: the intermediate feeds the projection, the
+            // leaf's base is a temp — nothing moves out of r
+            "local r = { owner = \"Ada\", prof = { name = \"x\" } }\nprint(r.prof.name)\ntake(r)\nfunction take(x)\n    print(x.owner)\nend\n".into(),
+            vec![],
+            vec!["IR0384"],
+        ),
+        (
+            "384-ok-deep-projection",
+            "local r = { owner = \"Ada\", prof = { name = \"x\", deep = { 9 } } }\nlocal d = r.prof.deep\ntake(r)\nfunction take(x)\n    print(x.owner)\nend\n".into(),
+            vec![],
+            vec!["IR0384"],
+        ),
+        (
+            "384-ok-non-whole-uses",
+            // a remaining field read is not a whole use
+            "local r = { tags = { 1 }, n = 5 }\nlocal t = r.tags\nprint(r.n)\nlocal u = r.n\ntake(r)\nfunction take(x)\n    print(x.n)\nend\n".into(),
+            vec!["IR0384" ],
+            vec![],
+        ),
+        (
+            "384-ok-shadowing",
+            // the inner r is a different slot; its move dies with the
+            // branch
+            "local r = { tags = { 1 }, n = 5 }\nlocal c = true\nif c then\n    local r2 = r\nend\ntake(r)\nfunction take(x)\n    print(x.n)\nend\n".into(),
+            vec![],
+            vec!["IR0384"],
+        ),
+        // ---- ordering across functions ----
+        (
+            "order-fn-before-main",
+            // f's IR0384 (fid order) precedes main's IR0390
+            "function f(x)\n    local t = x.tags\n    take(x)\nend\nfunction take(y)\n    print(y.n)\nend\nlocal r = { tags = { 1 }, n = 5 }\nprint(g)\ng = 1\nf(r)\n".into(),
+            vec!["IR0384", "IR0390"],
+            vec![],
+        ),
+    ];
+    for (name, body, must, must_not) in &cases {
+        diff_miran_case(&dir, &format!("miran/{name}"), body, must, must_not);
+    }
+    eprintln!(
+        "stage4/miran-battery: {} cases ok (3 tiers each)",
+        cases.len()
+    );
+}
+
+/// Mutation check: the 4e-2 comparison has no blind spot a one-byte
+/// divergence in the analyses' own output could slip through. Every
+/// tampered variant of the oracle's stderr must UNEQUAL the real
+/// mir-driver's kept stderr.
+#[test]
+fn harness_detects_miran_divergence() {
+    let dir = Dir::new("miran_mutation_check");
+    install_driver(&dir, "mir-driver.ir");
+    // both codes at once, with a move site and a decl label
+    let src = "local r = { tags = { 1 }, prof = { z = 2 }, n = 5 }\nlocal a = r.tags\nlocal b = r.prof\nprint(g)\ng = 1\ntake(r)\nfunction take(x)\n    print(x.n)\nend\n";
+    dir.write("case.ir", src);
+    let o = mir_oracle_at(&dir, "case.ir");
+    let t = mir_driver_tree(&dir, "case.ir");
+    // sanity: the untampered case passes the real comparison
+    let drop_mir = !oracle_front_end_clean(&o.stderr);
+    let (o_kept, _, _) = keep_implemented_stderr(&o.stderr, drop_mir);
+    let (t_kept, _, _) = keep_implemented_stderr(&t.stderr, drop_mir);
+    assert_eq!(o_kept, t_kept, "sanity: the untampered case must pass");
+    assert!(o.stderr.contains("error[IR0390]") && o.stderr.contains(" is missing "));
+    let mut tampered: Vec<(&str, String)> = Vec::new();
+    // an IR0390 message word altered
+    tampered.push((
+        "0390 message",
+        o.stderr.replacen("might not have a value", "may not have a value", 1),
+    ));
+    // the IR0384 field-list order swapped (sorted order matters)
+    tampered.push((
+        "0384 field order",
+        o.stderr.replacen("`r.prof`, `r.tags`", "`r.tags`, `r.prof`", 1),
+    ));
+    // a move-site underline shifted (the span width)
+    tampered.push((
+        "move-site span",
+        o.stderr.replacen("----- `r.prof` was moved here", "---- `r.prof` was moved here", 1),
+    ));
+    // a help text field name altered
+    tampered.push((
+        "help field",
+        o.stderr.replacen("copy(r.prof)", "copy(r.tags)", 1),
+    ));
+    // one whole 4e-2 block dropped (the summary recomputes, so the
+    // kept counts change too)
+    {
+        let without = o
+            .stderr
+            .find("error[IR0390]")
+            .map(|i| {
+                let mut s = String::from(&o.stderr[..i]);
+                if let Some(j) = o.stderr[i..].find("\nerror") {
+                    s.push_str(&o.stderr[i + j + 1..]);
+                } else if let Some(j) = o.stderr[i..].find("error: could not compile") {
+                    s.push_str(&o.stderr[i + j..]);
+                }
+                s
+            })
+            .unwrap_or_default();
+        tampered.push(("0390 block dropped", without));
+    }
+    for (what, text) in &tampered {
+        if text.is_empty() {
+            panic!("miran mutation check: could not build the {what} variant");
+        }
+        let (kept, _, _) = keep_implemented_stderr(text, drop_mir);
+        assert_ne!(
+            kept, t_kept,
+            "miran mutation check: a tampered stderr ({what}) still matched"
+        );
+    }
+    // and the phantom rule must not hide a REAL divergence: an oracle
+    // with an unclean front end plus an extra front-end error the .ir
+    // side cannot have must still fire
+    {
+        let phantom_src = "local f = { 1 }\ndrop(f)\ndrop(f)\n";
+        dir.write("case.ir", phantom_src);
+        let po = mir_oracle_at(&dir, "case.ir");
+        let pt = mir_driver_tree(&dir, "case.ir");
+        assert!(!oracle_front_end_clean(&po.stderr), "the phantom case shape");
+        let pd = !oracle_front_end_clean(&po.stderr);
+        let (po_kept, _, _) = keep_implemented_stderr(&po.stderr, pd);
+        let (pt_kept, _, _) = keep_implemented_stderr(&pt.stderr, pd);
+        assert_eq!(po_kept, pt_kept, "the untampered phantom case must pass");
+        // a phantom-eligible oracle whose .ir side reports an EXTRA
+        // non-4e-2 block is a divergence the filter cannot drop
+        let doctored = format!("{}{}", pt.stderr, "error[IR0101]: `zzz` is not defined\n  --> case.ir:9:9\n");
+        let (d_kept, _, _) = keep_implemented_stderr(&doctored, pd);
+        assert_ne!(
+            d_kept, po_kept,
+            "the phantom rule hid a real non-4e-2 divergence"
         );
     }
 }

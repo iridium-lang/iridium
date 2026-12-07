@@ -22,14 +22,21 @@ use-after-move only the NATIVE RUNTIME's move check catches, exit
 IR0390/IR0384-MIR blocks trailing an UNCLEAN Rust front end are
 dropped (Rust never lowered, so nothing observable contradicts them
 — e.g. a double drop(f): Rust stops at the 4f moveck, the front end
-lowers and flags the second drop as uninitialized). Verified on a
-40-case probe corpus: every must/must-not shape (branches, loops,
-unreachable code after break, globals read before their first
-top-level write, captured/global slot aliasing, nested projection
-chains, re-init after move, moves in other blocks, copy-vs-move,
-multi-field sorted lists) byte-identical to `ir check --emit=mir`
-on stdout, stderr and exit code, native tier. The harness filter
-change, battery and mutation checks land next.
+lowers and flags the second drop as uninitialized). The harness filter keeps
+IR0390 + MIR-IR0384 in full (IR0384 split by message; what remains
+filtered: IR0382 + IR0384-HIR — 4f's moveck — IR0502/IR0503 — 4e-3 —
+and never-emitted IR0510), with the phantom rule: when the oracle's
+front end was unclean it never lowered, so both sides drop the two
+codes (the .ir side, lacking the moveck, may lower anyway and emit
+diagnostics the real pipeline never reaches). stage4.rs gains the
+31-case 4e-2 battery (per-case must/must-not assertions — a vacuous
+case fails before the comparison), a corpus counter pinning the
+IR0384 split on the real UI files (2 MIR + 1 HIR blocks) plus the
+phantom-case count, and a mutation check over five tampered-stderr
+shapes plus the phantom rule's blind spot. Verified: the whole probe
+corpus, the UI corpus, examples, modules, fuzz and the compiler's
+own sources byte-identical on stdout, stderr and exit code — small
+inputs on all three tiers, big ones native-only.
 
 ## [Unreleased] — Stage 4, slice 4e-1: the MIR lowering + --emit=mir printer, self-hosted
 

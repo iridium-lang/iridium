@@ -1079,3 +1079,23 @@ differential: mf rows with ZERO statement rows broke the chain
 scan (index-0 read — the guard is `i ~= 0`), and the four stmt
 spans above (every partial-move site label was the field NAME's
 span, not the expr's).
+
+The harness widening (C3): keep_implemented_stderr keeps IR0390 and
+the MIR half of IR0384 (split by first-line message: "is missing" is
+4e-2's, "was already moved" is 4f's) unless the phantom flag is set —
+set exactly when the ORACLE's front end was unclean (any error block
+that is not one of the four MIR-analysis shapes), in which case both
+sides drop the two codes before comparing: the oracle never lowered,
+so its output holds nothing to compare the .ir side's phantom blocks
+against. The `oracle_all_handover` rule narrows with it (IR0390 and
+MIR-IR0384 now count as implemented errors, so an oracle whose only
+errors are those does NOT get its stdout comparison skipped — both
+sides produced MIR text). The battery is 31 cases with per-case
+must/must-not code assertions (non-triviality: a vacuous case fails
+before the comparison runs), the UI corpus counter pins the IR0384
+split on real corpus files (2 MIR + 1 HIR blocks) and counts phantom
+cases, and the mutation check tampers five shapes of the oracle's
+stderr (an IR0390 message word, the sorted field order, a move-site
+underline, the help's field name, a whole block dropped) plus the
+phantom rule's blind spot (a phantom-eligible .ir stderr with an
+extra NON-4e-2 block must still diverge).
