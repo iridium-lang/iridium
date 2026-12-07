@@ -1,6 +1,6 @@
 -- compiler/analyze.ir — Stage 4 self-hosted port of the HIR analysis
--- (crates/ir-hir/src/analyze.rs), slices 4a+4b: NAME RESOLUTION,
--- SCOPES, and TYPE INFERENCE.
+-- (crates/ir-hir/src/analyze.rs), slices 4a+4b+4c: NAME RESOLUTION,
+-- SCOPES, TYPE INFERENCE, and FLOW NARROWING.
 --
 -- Slice 4a ported (see git history): hoisting, scope frames, the
 -- resolution table, the IR0101/IR0008/IR0009 family, module expansion
@@ -48,14 +48,32 @@
 --     method), IR0604 static (bad operation: operators, indexing,
 --     heterogeneous array literals, concat), IR0001 (closures),
 --   * the types dump (`ir check --emit=types-stable`).
+-- Slice 4c adds, exactly as in Rust (SPEC §2.5):
+--   * the narrow-frame STACK (one stack, two frame kinds): scope
+--     frames pushed by `check_stmt`'s if-arm-0 / else arm (the
+--     condition's inverse) and by the ipairs/pairs body (value
+--     variables narrow to the element type), popped when the arm
+--     ends; rest-of-block frames pushed by `check_block` after an
+--     early-exit guard (`if x == nil then return/break/continue/
+--     os.exit(...) end` — the FIRST arm must not fall through),
+--     popped when the enclosing block ends (AFTER the trailing
+--     return's values are checked — they are narrowed too),
+--   * `narrow_from_cond`: ONLY the direct `x ~= nil` / `x == nil`
+--     shapes on a plain VAR (either operand side, one `not` unwrap
+--     via double inversion), ONLY Opt-declared slots (nothing to
+--     narrow otherwise), a single variable per condition (and/or
+--     chains narrow nothing),
+--   * reads in `check_var`: the innermost frame holding the slot
+--     wins; assignments and top-level `local` re-binding a used
+--     global slot clear the entry from EVERY frame (the new value
+--     may be nil again),
+--   * a user record field named `exit` is NOT os.exit: the early-
+--     exit test reads the callee's RESOLUTION row (Std os.exit),
+--     and a record field never resolves there,
+--   * `while`/`repeat` conditions and elseif arms never narrow.
 --
 -- Deliberately NOT here (later slices; the differential harness
 -- filters them from the oracle side until they land):
---   * flow narrowing (4c): no `if x ~= nil` frames, no early-exit
---     rest-of-block frames, no iterfor body narrowing, no
---     clear-on-assign/redeclare. The harness drops type-dependent
---     rows and diagnostics inside narrowing regions from BOTH
---     sides until 4c lands,
 --   * stdfn validation (4d): std parameter shapes, min/max arity,
 --     mutating-fn-on-temporary, IR0383 copy-of-copy, the IR0304
 --     ipairs-misuse shape. Builtin arity errors (tostring/
@@ -346,6 +364,19 @@ function new_analyzer(p)
         -- the collect_ret_ty accumulator (Option<Ty>; no closures in
         -- .ir, so it lives here between the helper calls)
         ret_acc = 0,
+
+        -- the flow-narrowing frame stack (4c, SPEC §2.5): frames of
+        -- narrowed slots, innermost last. Each frame is a record of
+        -- three parallel arrays (kd: 1 = local by row, 2 = global by
+        -- row; row; ty — 0 marks an entry cleared by clear_narrow).
+        -- The stack is balanced by construction (every push is
+        -- paired with a pop before the enclosing block ends), so —
+        -- exactly like Rust's Cx::narrow — the rounds never reset it.
+        narrow = { },
+
+        -- the stdfn row of os.exit (the only never-returning callee
+        -- the early-exit guard recognizes; computed once)
+        std_os_exit = S.std_id("os", "exit"),
     }
 end
 
@@ -389,6 +420,33 @@ end
 -- Set the resolution for a NAME-bearing node (its own file and span).
 function set_res_node(an, p, id: int, res)
     rt_set(an, P.file_of(p, id), P.lo_of(p, id), P.hi_of(p, id), res)
+end
+
+-- Read the resolution row at a node's own span, nil when absent
+-- (the res-table twin of tt_get; used by the 4c early-exit test to
+-- see whether a call's callee resolved to Std os.exit). The record
+-- return must be collected BEFORE the nil (the ret-type inference
+-- keeps the first arm's type when unification fails — lookup's
+-- shape, not an early `return nil`).
+function rt_get_node(an, p, id: int)
+    local file = P.file_of(p, id)
+    local lo = P.lo_of(p, id)
+    local hi = P.hi_of(p, id)
+    if lo + 1 <= #an.bucket_head then
+        local row = P.id_at(an.bucket_head, lo + 1)
+        while row ~= 0 do
+            if P.id_at(an.rt_file, row) == file and P.id_at(an.rt_hi, row) == hi then
+                return {
+                    k = P.id_at(an.rt_k, row),
+                    a = P.id_at(an.rt_a, row),
+                    b = P.id_at(an.rt_b, row),
+                    s = sd_at(an.rt_s, row),
+                }
+            end
+            row = P.id_at(an.rt_next, row)
+        end
+    end
+    return nil
 end
 
 -- ---------------------------------------------------------------------------
@@ -1607,16 +1665,229 @@ function quoted_list(names: string[]): string
 end
 
 -- ---------------------------------------------------------------------------
+-- Flow narrowing (4c, SPEC §2.5) — the narrow-frame machinery
+-- ---------------------------------------------------------------------------
+
+-- One narrow frame: three parallel arrays. kd is the resolution
+-- kind of the narrowed slot (RK_LOCAL: row is the local row, the
+-- shared store's 1-based id — unique per function+index; RK_GLOBAL:
+-- row is the global row); ty holds the narrowed type id, or 0 after
+-- clear_narrow dropped the entry (a slot appears at most once per
+-- frame — narrow_from_cond inserts a single entry, the iterfor frame
+-- inserts one per DISTINCT value variable — so the within-frame scan
+-- order is irrelevant, like Rust's BTreeMap get).
+function nf_new()
+    return { kd = { }, row = { }, ty = { } }
+end
+
+function nf_add(fr, kd: int, row: int, ty: int)
+    table.insert(fr.kd, kd)
+    table.insert(fr.row, row)
+    table.insert(fr.ty, ty)
+end
+
+-- The slot row of a local/global res record (locals: b; globals: a).
+function res_row_of(res): int
+    if res.k == RK_LOCAL then
+        return res.b
+    end
+    return res.a
+end
+
+-- Drop all narrowing for the binding `res` (Cx::clear_narrow):
+-- assigning to a variable, or re-declaring its slot, replaces the
+-- value — the old "not nil here" fact no longer holds. The entry
+-- leaves EVERY frame (an outer arm's fact is about the same old
+-- value), marked by the 0 sentinel.
+function clear_narrow(an, res)
+    if res.k ~= RK_LOCAL and res.k ~= RK_GLOBAL then
+        return
+    end
+    local row = res_row_of(res)
+    local i = #an.narrow
+    while i >= 1 do
+        local fr = an.narrow[i]
+        local j = #fr.kd
+        while j >= 1 do
+            if P.id_at(fr.kd, j) == res.k and P.id_at(fr.row, j) == row then
+                fr.ty[j] = 0
+            end
+            j -= 1
+        end
+        i -= 1
+    end
+end
+
+-- The narrowed type of a binding (0 when no frame narrows it): scan
+-- the frame stack innermost-first; within a frame any live entry for
+-- the slot (a cleared 0 entry counts as absent — clear_narrow zeroes
+-- every frame together, so a 0 is never shadowed by a live outer
+-- entry).
+function narrow_lookup(an, res): int
+    if res.k ~= RK_LOCAL and res.k ~= RK_GLOBAL then
+        return 0
+    end
+    local row = res_row_of(res)
+    local i = #an.narrow
+    while i >= 1 do
+        local fr = an.narrow[i]
+        local j = #fr.kd
+        while j >= 1 do
+            if P.id_at(fr.kd, j) == res.k and P.id_at(fr.row, j) == row then
+                return P.id_at(fr.ty, j)
+            end
+            j -= 1
+        end
+        i -= 1
+    end
+    return 0
+end
+
+-- Extract `x ~= nil` / `x == nil` narrowing from a condition
+-- (narrow_from_cond). `inv` flips the sense (else arms, early-exit
+-- guards). Returns a frame record, or nil when the condition is not
+-- the shape: only a plain VAR against a nil LITERAL (either side,
+-- `not`-wrapped once via double inversion), only Opt-declared slots,
+-- and only when the arm's truth implies non-nil (Rust's
+-- `is_eq == neg`).
+function narrow_from_cond(an, p, cond: int, inv: int)
+    local c = cond
+    local neg = inv
+    if P.kind_of(p, c) == A.UN and P.ival_of(p, c) == A.UN_NOT then
+        c = P.child_a(p, c)
+        if neg == 0 then
+            neg = 1
+        else
+            neg = 0
+        end
+    end
+    if P.kind_of(p, c) == A.BIN then
+        local op = P.ival_of(p, c)
+        local lhs = P.child_a(p, c)
+        local rhs = P.child_b(p, c)
+        local v = 0
+        local is_eq = 0
+        if op == A.BIN_NE and P.kind_of(p, rhs) == A.NIL then
+            v = lhs
+        elseif op == A.BIN_EQ and P.kind_of(p, rhs) == A.NIL then
+            v = lhs
+            is_eq = 1
+        elseif op == A.BIN_NE and P.kind_of(p, lhs) == A.NIL then
+            v = rhs
+        elseif op == A.BIN_EQ and P.kind_of(p, lhs) == A.NIL then
+            v = rhs
+            is_eq = 1
+        else
+            return nil
+        end
+        if P.kind_of(p, v) == A.VAR then
+            local nm = P.child_a(p, v)
+            local res = lookup(an, P.name_text(p, nm))
+            if res == nil then
+                return nil
+            end
+            if res.k ~= RK_LOCAL and res.k ~= RK_GLOBAL then
+                return nil
+            end
+            local base = 0
+            if res.k == RK_LOCAL then
+                base = P.id_at(an.loc_ty, res.b)
+            else
+                base = P.id_at(an.glob_ty, res.a)
+            end
+            if TY.ty_kind_of(an.t, base) ~= TY.K_OPT then
+                return nil
+            end
+            if is_eq ~= neg then
+                return nil
+            end
+            local fr = nf_new()
+            nf_add(fr, res.k, res_row_of(res), TY.ty_payload(an.t, base))
+            return fr
+        end
+    end
+    return nil
+end
+
+-- Does executing this statement never fall through to the next one?
+-- `return`, `break` and `continue` leave the enclosing construct;
+-- `os.exit(code)` terminates the process (SPEC §13). Only the REAL
+-- std function counts: the callee's resolution row must be Std
+-- os.exit — a user record field or local named `os.exit` is an
+-- ordinary call that may return.
+function stmt_unconditionally_exits(an, p, s: int)
+    local k = P.kind_of(p, s)
+    if k == A.RETURN or k == A.BREAK or k == A.CONTINUE then
+        return true
+    end
+    if k == A.EXPR_STMT then
+        local e = P.child_a(p, s)
+        if P.kind_of(p, e) == A.CALL then
+            local res = rt_get_node(an, p, P.child_a(p, e))
+            if res ~= nil then
+                if res.k == RK_STD and res.a == an.std_os_exit then
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
+-- Can this block complete and fall through to whatever follows it?
+-- False when any top-level statement (or the trailing return, kept
+-- in the block's child_b) unconditionally exits.
+function block_unconditionally_exits(an, p, block: int)
+    if P.child_b(p, block) ~= 0 then
+        return true
+    end
+    local s = P.child_a(p, block)
+    while s ~= 0 do
+        if stmt_unconditionally_exits(an, p, s) then
+            return true
+        end
+        s = P.next_of(p, s)
+    end
+    return false
+end
+
+-- SPEC §2.5 flow narrowing after an early-exit guard: an `if` whose
+-- first arm tests `x == nil` (or `not (x ~= nil)`) and whose first
+-- arm cannot fall through proves `x ~= nil` for the rest of the
+-- enclosing block — control only reaches past the `end` when the
+-- condition was false. Returns the frame, or nil.
+function early_exit_narrowing(an, p, s: int)
+    if P.kind_of(p, s) == A.IF then
+        local arm = P.child_a(p, s)
+        if arm ~= 0 then
+            if block_unconditionally_exits(an, p, P.child_b(p, arm)) then
+                return narrow_from_cond(an, p, P.child_a(p, arm), 1)
+            end
+        end
+    end
+    return nil
+end
+
+-- ---------------------------------------------------------------------------
 -- The checking walk (typing)
 -- ---------------------------------------------------------------------------
 
--- check_block: one frame per block; statements, then the trailing
--- return's values. (Narrowing frames — 4c — are not pushed here yet.)
+-- check_block: one SCOPE frame per block; statements, then the
+-- trailing return's values. Narrowing frames pushed by early-exit
+-- guards stay live for the REST of this block (reaching past the
+-- guard means the condition was false), covering the trailing
+-- return's values too; popped when the block ends.
 function check_block(an, p, block: int)
     sc_push(an)
+    local held = 0
     local stmt = P.child_a(p, block)
     while stmt ~= 0 do
         check_stmt(an, p, stmt)
+        local n = early_exit_narrowing(an, p, stmt)
+        if n ~= nil then
+            table.insert(an.narrow, n)
+            held += 1
+        end
         stmt = P.next_of(p, stmt)
     end
     local ret = P.child_b(p, block)
@@ -1626,6 +1897,10 @@ function check_block(an, p, block: int)
             check_expr(an, p, v)
             v = P.next_of(p, v)
         end
+    end
+    while held > 0 do
+        table.remove(an.narrow, #an.narrow)
+        held -= 1
     end
     sc_pop(an)
 end
@@ -1642,17 +1917,40 @@ function check_stmt(an, p, stmt: int)
     elseif k == A.EXPR_STMT then
         check_expr(an, p, P.child_a(p, stmt))
     elseif k == A.IF then
+        -- Flow narrowing (SPEC §2.5): arm 0's DIRECT condition
+        -- (`x ~= nil` sees x as T inside the arm; `x == nil` narrows
+        -- nothing there — it IS nil); only arm 0, never an elseif;
+        -- the else arm narrows on the INVERSE of the FIRST condition
+        -- (documented limitation — see SYNTAX.md).
         local arm = P.child_a(p, stmt)
+        local i = 0
         while arm ~= 0 do
             check_expr(an, p, P.child_a(p, arm))
-            -- the first arm's cond-derived narrow frame is 4c's
-            check_block(an, p, P.child_b(p, arm))
+            if i == 0 then
+                local n = narrow_from_cond(an, p, P.child_a(p, arm), 0)
+                if n ~= nil then
+                    table.insert(an.narrow, n)
+                    check_block(an, p, P.child_b(p, arm))
+                    table.remove(an.narrow, #an.narrow)
+                else
+                    check_block(an, p, P.child_b(p, arm))
+                end
+            else
+                check_block(an, p, P.child_b(p, arm))
+            end
             arm = P.next_of(p, arm)
+            i += 1
         end
         local els = P.child_b(p, stmt)
         if els ~= 0 then
-            -- the else arm's inverse-cond narrow frame is 4c's
-            check_block(an, p, els)
+            local inv = narrow_from_cond(an, p, P.child_a(p, P.child_a(p, stmt)), 1)
+            if inv ~= nil then
+                table.insert(an.narrow, inv)
+                check_block(an, p, els)
+                table.remove(an.narrow, #an.narrow)
+            else
+                check_block(an, p, els)
+            end
         end
     elseif k == A.WHILE then
         check_expr(an, p, P.child_a(p, stmt))
@@ -1745,12 +2043,19 @@ end
 -- The binding res for a declared name in the main chunk: REUSE the
 -- hoisted global slot when the top scope holds a plain global for
 -- the name (Rust's `if let Some(Res::Global(idx)) = lookup_global`),
--- else a fresh global row.
-function bind_global_res(an, p, nm: int, ty: int)
+-- else a fresh global row. `clr` (plain locals only) drops any flow
+-- narrowing on the old value first — the re-bound slot's new value
+-- may be nil again. The `local function` first-visit path passes 0:
+-- Rust's local-function binding does NOT clear (its slot holds a
+-- function value, never nil-able).
+function bind_global_res(an, p, nm: int, ty: int, clr: int)
     local name = P.name_text(p, nm)
     local g = lookup_global(an, name)
     if g ~= nil then
         if g.k == RK_GLOBAL then
+            if clr ~= 0 then
+                clear_narrow(an, g)
+            end
             an.glob_ty[g.a] = ty
             return res_global(g.a)
         end
@@ -1760,19 +2065,18 @@ function bind_global_res(an, p, nm: int, ty: int)
 end
 
 -- The binding for one declared name, with its type.
-function bind_name(an, p, nm: int, ty: int)
+function bind_name(an, p, nm: int, ty: int, clr: int)
     if an.cur_fn ~= 0 then
         return bind_local_res(an, p, nm, ty)
     end
-    return bind_global_res(an, p, nm, ty)
+    return bind_global_res(an, p, nm, ty, clr)
 end
 
 -- `for k, v in ipairs(xs)` / `pairs(xs)`: only the argument is
 -- checked, the iterator name resolves to the Iter builtin and the
 -- iter CALL node is typed unknown; the value variables are Opt(elem)
 -- (the loop protocol can assign nil on the exiting iteration). Any
--- other iterator expression is checked as an expression. The body's
--- value-variable narrowing is 4c's.
+-- other iterator expression is checked as an expression.
 function check_iterfor(an, p, stmt: int)
     local names_head = P.child_a(p, stmt)
     local iter = P.child_b(p, stmt)
@@ -1804,6 +2108,11 @@ end
 
 -- Declare the loop variables and check the body. `iter_call` is the
 -- ipairs/pairs CALL node (0 for generic iterators: elem is unknown).
+-- Inside the body the value variables are guaranteed non-nil (the
+-- exit branch skips the body), so with a CONCRETE element type they
+-- narrow Opt(elem) -> elem (a separate narrow frame around the body
+-- check; Unknown elements narrow nothing, exactly like Rust's
+-- `elem != Ty::Unknown` filter).
 function check_iterfor_body(an, p, names_head: int, iter_call: int, body: int)
     local elem = TY.T_UNKNOWN
     if iter_call ~= 0 then
@@ -1830,7 +2139,32 @@ function check_iterfor_body(an, p, names_head: int, iter_call: int, body: int)
         nm = P.next_of(p, nm)
     end
     an.loop_depth += 1
+    local narrowed = false
+    if TY.ty_kind_of(an.t, elem) ~= TY.K_UNKNOWN then
+        local fr = nf_new()
+        local j = 0
+        local vn = names_head
+        while vn ~= 0 do
+            if j > 0 then
+                local res = lookup(an, P.name_text(p, vn))
+                if res ~= nil then
+                    if res.k == RK_LOCAL or res.k == RK_GLOBAL then
+                        nf_add(fr, res.k, res_row_of(res), elem)
+                    end
+                end
+            end
+            j += 1
+            vn = P.next_of(p, vn)
+        end
+        if #fr.kd > 0 then
+            table.insert(an.narrow, fr)
+            narrowed = true
+        end
+    end
     check_block(an, p, body)
+    if narrowed then
+        table.remove(an.narrow, #an.narrow)
+    end
     an.loop_depth -= 1
 end
 
@@ -1923,7 +2257,7 @@ function check_local(an, p, stmt: int)
             if an.cur_fn ~= 0 then
                 res = bind_local_res(an, p, nm, fty)
             else
-                res = bind_global_res(an, p, nm, fty)
+                res = bind_global_res(an, p, nm, fty, 0)
             end
             set_res_node(an, p, nm, res)
             set_ty_node(an, p, nm, fty)
@@ -1972,7 +2306,7 @@ function check_local(an, p, stmt: int)
             -- declared without init: the annotation is the type
             ty = resolve_type_ann(an, p, annty)
         end
-        local res = bind_name(an, p, nm, ty)
+        local res = bind_name(an, p, nm, ty, 1)
         set_res_node(an, p, nm, res)
         declare(an, name, res)
         i += 1
@@ -1981,10 +2315,11 @@ function check_local(an, p, stmt: int)
 end
 
 -- Assignments: values first, then targets. A Var target re-binding
--- updates an Unknown local's type from the FIRST value (type flow),
--- and a record-typed binding cannot be reassigned a record of a
--- different shape (IR0306, SPEC §4). (clear_narrow — the 4c
--- invalidation — has no effect while no narrow frames exist.)
+-- invalidates any flow narrowing on the old value (clear_narrow —
+-- the new value may be nil again), updates an Unknown local's type
+-- from the FIRST value (type flow), and a record-typed binding
+-- cannot be reassigned a record of a different shape (IR0306,
+-- SPEC §4).
 function check_assign(an, p, stmt: int)
     local values_head = P.child_b(p, stmt)
     local v = values_head
@@ -2001,6 +2336,9 @@ function check_assign(an, p, stmt: int)
             local name = P.name_text(p, nm)
             local res = lookup(an, name)
             if res ~= nil then
+                -- assignment replaces the value: any flow narrowing
+                -- ("x is not nil here") on the old value is gone
+                clear_narrow(an, res)
                 -- the declared type + decl span for the shape check
                 local declared = TY.T_UNKNOWN
                 local dlo = P.lo_of(p, nm)
@@ -2130,8 +2468,9 @@ function check_expr(an, p, e: int): int
     return ty
 end
 
--- A Var use: resolve, record, type from the binding's slot (narrow
--- frames — 4c — do not exist yet), and diagnose when undefined.
+-- A Var use: resolve, record, type from the binding's slot — with
+-- the 4c flow-narrowing frames consulted first (the innermost frame
+-- holding the slot wins) — and diagnose when undefined.
 function check_var(an, p, e: int): int
     local nm = P.child_a(p, e)
     local name = P.name_text(p, nm)
@@ -2139,10 +2478,18 @@ function check_var(an, p, e: int): int
     if res ~= nil then
         if res.k == RK_LOCAL then
             set_res_node(an, p, nm, res)
+            local nt = narrow_lookup(an, res)
+            if nt ~= 0 then
+                return nt
+            end
             return P.id_at(an.loc_ty, res.b)
         end
         if res.k == RK_GLOBAL then
             set_res_node(an, p, nm, res)
+            local nt = narrow_lookup(an, res)
+            if nt ~= 0 then
+                return nt
+            end
             return P.id_at(an.glob_ty, res.a)
         end
         if res.k == RK_NSFN then
