@@ -45,6 +45,13 @@
 //! through the TY rows of narrowed uses; the oracle's behavior is
 //! pinned by the dump.rs goldens).
 //!
+//! Slice 4d adds STDLIB VALIDATION: every dotted and method-sugar
+//! std call is arity- and parameter-checked against the pinned
+//! stdfn tables (check_std_args), the four mutating table functions
+//! reject temporaries, and the two builtin misuse shapes land
+//! (IR0383 copy-of-copy with its suggestion, the IR0304
+//! ipairs/pairs misuse). The 4d std-shape carve-out is GONE.
+//!
 //! The oracles are `ir check FILE --emit=resolve-stable` AND
 //! `ir check FILE --emit=types-stable` (ir-hir's `dump` module — see
 //! docs/USAGE.md). The check-driver prints BOTH dumps in one run; the
@@ -52,30 +59,30 @@
 //! runs on the Rust compiler AND on the .ir analyzer on ALL THREE
 //! TIERS — tree interpreter, MIR interpreter, native build.
 //!
-//! What the 4a+4b+4c comparison covers, precisely (everything the .ir
-//! side implements; later slices widen it):
+//! What the 4a+4b+4c+4d comparison covers, precisely (everything
+//! the .ir side implements; later slices widen it):
 //!
 //! * **stdout** — BOTH dumps in full, byte for byte.
 //! * **stderr** — the rendered diagnostics, filtered to the
 //!   implemented surface:
 //!   - IR00xx (lex/parse — Stages 2/3 pin them) and IR01xx
 //!     (IR0101/IR0102/IR0008/IR0009): always kept.
-//!   - the 4b/4c type codes (IR0001, IR0301, IR0302, IR0303, IR0304,
-//!     IR0305, IR0306, IR0410, IR0440, IR0604): kept EXCEPT the
-//!     slice-4d shapes — IR0303 blocks whose message names a std
-//!     function (dotted `string.`/`math.`/`table.`/`io.`/`os.`
-//!     prefixes, "expects ... for argument", "needs a variable to
-//!     modify") and the IR0304 ipairs-misuse block — the stdfn
-//!     parameter/arity tables are 4d's. This is the ONE remaining
-//!     carve-out, documented here.
-//!   - IR0382/IR0383/IR0384/IR0390/IR05xx (moves, definite-init,
-//!     copy-of-copy, MIR analyses — slices 4e/4f): dropped from the
-//!     oracle side; the .ir side does not emit them.
+//!   - the 4b/4c/4d codes, ALL shapes: IR0001, IR0301, IR0302,
+//!     IR0303 (user-call, builtin, std arity/param/mutating shapes
+//!     alike), IR0304 (including the ipairs misuse), IR0305,
+//!     IR0306, IR0383, IR0410, IR0440, IR0604.
+//!   - What remains filtered (slices 4e/4f, and nothing else):
+//!     IR0382 and IR0384 (the moveck pass — 4f; note IR0384 has a
+//!     HIR and a MIR half, both unported), IR0390 (definite-init,
+//!     4e), IR0502 and IR0503 (iterator invalidation and borrow
+//!     conflicts, 4e), and IR0510 (never emitted by either side).
+//!     The never-emitted codes (IR0420/IR0421, IRW01xx, the
+//!     runtime-only IR06xx) are dropped by the same default.
 //!   The trailing summary line is recomputed from the surviving
 //!   blocks.
 //! * **exit code** — each side must exit 1 exactly when its own
 //!   unfiltered stderr holds an error (the sides can still disagree
-//!   when a 4d/4e/4f error is the ONLY error: the .ir side
+//!   when a 4e/4f error is the ONLY error: the .ir side
 //!   legitimately exits 0 there — both self-consistency assertions
 //!   stay).
 //!
@@ -371,25 +378,11 @@ fn native_driver() -> PathBuf {
 
 // --- the stderr filter ---
 
-/// Is this IR0303 message one of the slice-4d std shapes? (std
-/// parameter shapes, std min/max arity, mutating-fn-on-temporary —
-/// the stdfn Param/arity tables are 4d's; the dotted-name test
-/// distinguishes std arity from the user-call and builtin arity
-/// shapes, which 4b owns.)
-fn is_4d_ir0303(msg: &str) -> bool {
-    msg.contains("expects ") && msg.contains(" for argument ")
-        || msg.contains("needs a variable to modify")
-        || msg.starts_with("`string.")
-        || msg.starts_with("`math.")
-        || msg.starts_with("`table.")
-        || msg.starts_with("`io.")
-        || msg.starts_with("`os.")
-}
-
 /// Keep only the implemented surface's stderr blocks (see the module
-/// doc): IR00xx/IR01xx always; the 4b/4c type codes unless they are
-/// 4d std shapes; IR038x/IR05xx (moves, MIR) dropped. Returns the
-/// filtered stderr with a recomputed summary line.
+/// doc): IR00xx/IR01xx always; the 4b/4c/4d codes in full (IR0383
+/// included); IR0382/IR0384/IR0390/IR05xx (the moveck pass and the
+/// MIR analyses — slices 4e/4f) dropped. Returns the filtered stderr
+/// with a recomputed summary line.
 fn keep_implemented_stderr(err: &str) -> (String, usize, usize) {
     // split into (block text, code, is_error)
     let mut blocks: Vec<(String, String, bool)> = Vec::new();
@@ -421,24 +414,14 @@ fn keep_implemented_stderr(err: &str) -> (String, usize, usize) {
     let mut warnings = 0usize;
     for (text, code, is_error) in &blocks {
         let is_00_01 = code.starts_with("IR00") || code.starts_with("IR01");
-        let keep = if is_00_01 {
-            true
-        } else {
-            let type_code = matches!(
+        let keep = is_00_01
+            || matches!(
                 code.as_str(),
                 "IR0001" | "IR0301" | "IR0302" | "IR0303" | "IR0304" | "IR0305" | "IR0306"
-                    | "IR0410" | "IR0440" | "IR0604"
+                    | "IR0383" | "IR0410" | "IR0440" | "IR0604"
             );
-            if !type_code {
-                false // 4e/4f: moves, definite-init, MIR analyses
-            } else if code == "IR0304" && text.contains("`ipairs` can only be used") {
-                false // the 4d ipairs-misuse shape
-            } else {
-                !(code == "IR0303" && is_4d_ir0303(&primary_msg(text)))
-            }
-        };
         if !keep {
-            continue;
+            continue; // 4e/4f: the moveck pass and the MIR analyses
         }
         if *is_error {
             errors += 1;
@@ -458,15 +441,6 @@ fn keep_implemented_stderr(err: &str) -> (String, usize, usize) {
         out.push_str(&format!("warning: `{warnings}` warning{plural} emitted\n"));
     }
     (out, errors, warnings)
-}
-
-/// The message text of a block (its first line, after "code]: ").
-fn primary_msg(block: &str) -> String {
-    block
-        .lines()
-        .next()
-        .map(|l| l.split("]: ").nth(1).unwrap_or("").to_string())
-        .unwrap_or_default()
 }
 
 /// One case: the input is written to `case.ir`; the oracle runs both
@@ -519,7 +493,7 @@ fn compare_one_tier(
     oracle_err_kept: &str,
 ) {
     // the .ir side's stderr goes through the SAME filter (it never
-    // emits the 4d/4e/4f shapes at all)
+    // emits the 4e/4f shapes at all)
     let (self_err_kept, s_errors, s_warnings) = keep_implemented_stderr(&out.stderr);
     let _ = (s_errors, s_warnings);
     // the driver prints resolve-dump then types-dump; split at the
@@ -552,7 +526,7 @@ fn compare_one_tier(
         oracle_err_kept, self_err_kept
     );
     // exit: self-consistency (the .ir side may legitimately exit 0
-    // where the oracle exits 1 when the only error is a 4d/4e/4f
+    // where the oracle exits 1 when the only error is a 4e/4f
     // shape it does not implement)
     let self_should_fail = out.stderr.contains("error[");
     assert_eq!(
@@ -1134,8 +1108,7 @@ fn diff_4a_battery() {
         ),
         // namespaces: methods (implicit self on the BASE span), dotted
         // declarations, two namespaces with the same method (the first
-        // in sorted order wins), an unknown method (IR0440 filtered,
-        // but the visits and rows must agree)
+        // in sorted order wins), an unknown method (IR0440)
         (
             "ns-methods",
             "local Account = {}\nfunction Account:new(o)\n    return { owner = o }\nend\nfunction Account:hi()\n    return self.owner\nend\nlocal a = Account:new(\"x\")\nprint(a:hi())\n".into(),
@@ -1151,14 +1124,14 @@ fn diff_4a_battery() {
         ("method-unknown", "local a = {}\nprint(a:nope())\n".into()),
         // std namespaces: dotted calls resolve; a local shadowing the
         // namespace name suppresses the std path (falls to the field
-        // path with its IR0410 — filtered, but the row set must agree)
+        // path with its IR0410)
         ("dotted-std", "local s = string.upper(\"a\")\nprint(s)\n".into()),
         ("std-shadowed-by-local", "local string = 1\nprint(string.upper(\"a\"))\n".into()),
         // math.pi / math.e short-circuit before the base is checked
         ("math-pi", "local x = math.pi\nprint(x)\n".into()),
         ("math-pi-shadowed", "local math = 1\nlocal x = math.pi\n".into()),
         // builtins, including ipairs referenced as a value (the Iter
-        // misuse diagnostic IR0304 is 4b's — filtered)
+        // misuse diagnostic IR0304 is compared since 4d)
         (
             "builtins",
             "print(1)\nlocal s = tostring(1)\nlocal n = tonumber(\"1\")\nlocal c = copy(s)\nlocal t = type_of(s)\n".into(),
@@ -1413,10 +1386,9 @@ fn diff_4b_battery() {
         ("sugar-opt-recv", "local xs = { 1 }\nlocal v = xs[1]\nprint(v:abs())\n".into()),
         ("dotted-std-typing", "local n = math.sqrt(2.0)\nlocal s = string.upper(\"x\")\nlocal b = io.write_file(\"/tmp/none\", \"x\")\nprint(n, s, b)\n".into()),
         (
-            // std arity/param validation is 4d's: no diagnostics here
-            // on the compared surface (the harness filters the
-            // oracle's std-shape blocks)
-            "dotted-std-unvalidated",
+            // string.format's minimum is one argument — legal, no
+            // diagnostics (the variadic extras are 4d-tested too)
+            "dotted-std-format-min",
             "local s = string.format(\"x\")\nprint(s)\n".into(),
         ),
         ("tonumber-refine-str", "local n = tonumber(\"1\")\nprint(n)\n".into()),
@@ -1752,8 +1724,8 @@ fn diff_4c_battery() {
             "function add(a, b)\n    return a + b\nend\nlocal x: int? = nil\nif x == nil then\n    return\nend\nprint(add(x, 2))\n".into(),
         ),
         // a narrowed string? receiver gets the string method sugar
-        // inside the arm (the UNGUARDED call after it is the 4d std
-        // shape — filtered by the harness on the oracle side)
+        // inside the arm — the sugar itself is arity-checked like any
+        // dotted call since 4d (this call is well-formed)
         (
             "narrowed-string-method",
             "local s: string? = nil\nif s ~= nil then\n    local t = s:upper()\n    print(t)\nend\n".into(),
@@ -1782,6 +1754,246 @@ fn diff_4c_battery() {
         diff_case(&dir, &format!("battery4c/{name}"), body);
     }
     eprintln!("stage4/battery4c: {} cases ok (3 tiers each)", cases.len());
+}
+
+/// The slice-4d battery: every std function's validation edges. The
+/// GENERATED half walks ir_hir::stdfn::ALL (the same pinned tables
+/// the .ir side reads) and builds, per function: the right call at
+/// min arity, at declared arity when that differs, one past the
+/// declared shapes (variadic extras are silently un-param-checked),
+/// too-few (min-1) and too-many (max+1) calls, and a wrong-typed
+/// argument in every non-Any slot. The HAND-WRITTEN half covers what
+/// generation cannot: method-sugar receivers as argument 1 (arity and
+/// param checks through `s:upper(1)` / `xs:remove("x")`), the
+/// append→insert alias, temporary receivers of the mutating table
+/// functions, optional (Opt/nil) values against non-optional slots
+/// and the optional-int slot, narrowed and unnarrowed optional
+/// receivers, io.*/os.* including os.exit, results fed into further
+/// expressions (checked_add's int? narrowed, read_file's string?
+/// narrowed then method-sugared), copy() of every copy type (the
+/// IR0383 family, Unknown and Opt included), the ipairs/pairs misuse
+/// and its legal for-in uses, and namespace misuse (unknown methods,
+/// constants called). Each case runs through diff_case (both dumps +
+/// filtered stderr + exit codes, three tiers).
+#[test]
+fn diff_4d_battery() {
+    let dir = Dir::new("battery4d");
+    install_driver(&dir, "check-driver.ir");
+    let mut cases: Vec<(String, String)> = Vec::new();
+
+    // ---- generated: every std function, from the pinned tables ----
+    {
+        use ir_hir::stdfn::Param;
+        fn param_char(p: &Param) -> char {
+            use ir_hir::stdfn::Param::*;
+            match p {
+                Str => 's',
+                Int => 'i',
+                OptInt => 'o',
+                Num => 'n',
+                Arr => 'a',
+                Any => 'y',
+            }
+        }
+        let lit = |c: char| -> &'static str {
+            match c {
+                's' => "\"x\"",
+                'i' => "7",
+                'o' => "nil",
+                'n' => "2.5",
+                'a' => "xs",
+                _ => "1",
+            }
+        };
+        let wrong = |c: char| -> &'static str {
+            if c == 's' {
+                "42" // a string slot wants a non-string
+            } else {
+                "\"s\"" // every other shape rejects a string
+            }
+        };
+        for f in ir_hir::stdfn::ALL.iter() {
+            let ns = f.ns();
+            let name = f.name();
+            let shapes: Vec<char> = f.params().iter().map(|p| param_char(p)).collect();
+            let min = f.min_arity();
+            let arity = f.arity();
+            let max = f.max_arity();
+            // n literal arguments, shaped where declared
+            let args_of = |n: usize| -> String {
+                (0..n)
+                    .map(|i| if i < shapes.len() { lit(shapes[i]) } else { "1" })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let mut lines: Vec<String> = vec!["local xs = { 1, 2 }".into()];
+            let mut push_call = |args: &str, lines: &mut Vec<String>| {
+                lines.push(format!("local v = {ns}.{name}({args})"));
+            };
+            push_call(&args_of(min), &mut lines); // the minimum call
+            if arity != usize::MAX && arity > min {
+                push_call(&args_of(arity), &mut lines); // full shape
+            }
+            if max == usize::MAX {
+                // one past every declared shape: no arity ceiling, and
+                // the extra argument is never parameter-checked
+                push_call(&args_of(shapes.len() + 1), &mut lines);
+            }
+            if min >= 1 {
+                push_call(&args_of(min - 1), &mut lines); // too few
+            }
+            if max != usize::MAX {
+                push_call(&args_of(max + 1), &mut lines); // too many
+            }
+            for (i, &c) in shapes.iter().enumerate() {
+                if c == 'y' {
+                    continue; // Any accepts everything
+                }
+                let n = std::cmp::max(min, i + 1);
+                let mut a: Vec<&str> = (0..n)
+                    .map(|j| if j < shapes.len() { lit(shapes[j]) } else { "1" })
+                    .collect();
+                a[i] = wrong(c);
+                push_call(&a.join(", "), &mut lines);
+            }
+            lines.push("print(v)".into());
+            cases.push((format!("gen/{ns}.{name}"), lines.join("\n") + "\n"));
+        }
+    }
+
+    // ---- hand-written: the shapes generation cannot reach ----
+    let hand: Vec<(&str, &str)> = vec![
+        // method sugar: the receiver is argument 1 of the same shape
+        ("sugar-upper-ok", "local s = \"hi\"\nlocal t = s:upper()\nprint(t)\n"),
+        ("sugar-upper-arity", "local s = \"hi\"\nlocal t = s:upper(1)\n"),
+        ("sugar-rep-too-few", "local s = \"hi\"\nlocal t = s:rep()\n"),
+        (
+            "sugar-sub-optional-slot",
+            "local s = \"abc\"\nlocal a = s:sub(1)\nlocal b = s:sub(1, 2)\nlocal c = s:sub(1, nil)\nlocal d = s:sub()\n",
+        ),
+        ("sugar-sub-wrong-slot", "local s = \"abc\"\nlocal t = s:sub(\"x\")\n"),
+        (
+            "sugar-insert-append-alias",
+            "local xs = { 1 }\nxs:append(2)\nxs:insert(2)\nprint(#xs)\n",
+        ),
+        ("sugar-remove-wrong", "local xs = { 1 }\nxs:remove(\"x\")\n"),
+        ("sugar-remove-too-few", "local xs = { 1 }\nxs:remove()\n"),
+        (
+            // temporary receivers of the mutating table functions
+            "sugar-temp-recv",
+            "local function mk()\n    return { 1 }\nend\nmk():sort()\nmk():insert(1)\nmk():remove(1)\nmk():reverse()\n",
+        ),
+        (
+            // dotted temporaries of the same four
+            "dotted-temp-first-arg",
+            "local function mk()\n    return { 1 }\nend\ntable.sort(mk())\ntable.insert(mk(), 1)\n",
+        ),
+        // an Opt receiver keeps the sugar (method_for unwraps one
+        // layer) — no diagnostic, narrowed or not
+        ("sugar-opt-recv-ok", "local s: string? = nil\nlocal t = s:upper()\nprint(t)\n"),
+        (
+            "sugar-narrowed-recv-arity",
+            "local s: string? = nil\nif s ~= nil then\n    local t = s:upper(1)\nend\n",
+        ),
+        // math sugar on int and float receivers; bool has no namespace
+        ("sugar-math-abs-ok", "local n = 2.5\nlocal a = n:abs()\nlocal i = 3\nlocal b = i:abs()\nprint(a, b)\n"),
+        ("sugar-math-abs-arity", "local n = 2.5\nlocal a = n:abs(1)\n"),
+        ("sugar-bool-recv", "local b = true\nb:abs()\n"),
+        ("sugar-int-wrong-method", "local n = 5\nn:upper()\n"),
+        // io.* and os.* end to end
+        (
+            "io-os-right",
+            "local c = io.read_file(\"f\")\nlocal ok = io.write_file(\"f\", \"data\")\nio.stderr(\"msg\")\nlocal a = os.args()\nlocal e = os.exit(0)\nprint(c, ok, a, e)\n",
+        ),
+        (
+            "io-os-wrong",
+            "local a = io.read_file(42)\nlocal b = io.read_file(\"a\", \"b\")\nlocal c = io.write_file(\"f\")\nlocal d = io.stderr()\nlocal e = io.stderr(1)\nlocal f = os.exit(\"x\")\nlocal g = os.args(1)\n",
+        ),
+        ("os-args-index-use", "local a = os.args()\nlocal first = a[1]\nprint(first)\n"),
+        // namespace misuse: no such std function, constants as callees
+        ("ns-unknown-method", "string.nope(1)\n"),
+        ("ns-wrong-namespace", "math.upper(\"a\")\ntable.len({ 1 })\n"),
+        ("ns-constant-called", "local x = math.pi(1)\n"),
+        // results used in further expressions
+        (
+            "results-used",
+            "local n = string.len(\"abc\") + 1\nif string.starts(\"ab\", \"a\") then\n    print(\"y\")\nend\nlocal ys = string.split(\"a,b\", \",\")\nprint(#ys)\nlocal m = math.max(1.5, 2.5) + 0.5\nprint(m)\n",
+        ),
+        (
+            // checked_add's int? narrowed before use (4c x 4d)
+            "checked-add-narrowed",
+            "local c = math.checked_add(1, 2)\nif c ~= nil then\n    print(c + 1)\nend\n",
+        ),
+        (
+            // read_file's string? narrowed, then method-sugared
+            "read-file-narrowed-sugar",
+            "local t = io.read_file(\"f\")\nif t ~= nil then\n    print(t:upper())\nend\n",
+        ),
+        (
+            // nested std results as arguments
+            "std-results-as-args",
+            "local s = string.rep(string.trim(\"  a  \"), 2)\nlocal b = table.contains(string.split(\"a,b\", \",\"), \"a\")\nprint(s, b)\n",
+        ),
+        (
+            "format-variadic",
+            "local s = string.format(\"%d-%d\", 1, 2)\nprint(s)\n",
+        ),
+        // optional-typed values against non-optional slots
+        (
+            "opt-value-against-int-slot",
+            "local xs = { 1 }\nlocal v = xs[1]\nstring.rep(\"a\", v)\n",
+        ),
+        (
+            // ...and the narrowed form passes
+            "narrowed-value-against-int-slot",
+            "local xs = { 1 }\nlocal v = xs[1]\nif v ~= nil then\n    string.rep(\"a\", v)\nend\n",
+        ),
+        (
+            // explicit nil against Int/Num/Arr slots (fine in the
+            // optional-int slot only)
+            "nil-slots",
+            "string.rep(\"a\", nil)\nmath.sqrt(nil)\ntable.sort(nil)\nstring.sub(\"a\", 1, nil)\n",
+        ),
+        // the IR0383 family: every copy type names its plural
+        (
+            "copy-of-copy-types",
+            "local a = copy(1)\nlocal b = copy(\"s\")\nlocal c = copy(1.5)\nlocal d = copy(true)\nlocal e = copy(nil)\n",
+        ),
+        (
+            // Unknown is a copy type too — the parameter of an
+            // unannotated function
+            "copy-of-unknown",
+            "function f(x)\n    return copy(x)\nend\n",
+        ),
+        (
+            // Opt of a copy type is still copy ("int?s are always
+            // copied"); arrays are not
+            "copy-of-opt-and-array",
+            "local xs = { 1 }\nlocal v = xs[1]\nlocal w = copy(v)\nlocal ys = copy(xs)\nprint(ys[1])\n",
+        ),
+        // ipairs/pairs misuse and the legal forms
+        ("ipairs-as-value", "local it = ipairs({ 1 })\n"),
+        ("ipairs-called", "ipairs()\n"),
+        ("pairs-as-value", "print(pairs({ 1 }))\n"),
+        (
+            "iterfor-legal",
+            "for i, v in ipairs({ 1 }) do\n    print(i)\nend\nfor k, v in pairs({ 1 }) do\n    print(k)\nend\n",
+        ),
+        (
+            // the ipairs argument is only EXPRESSION-checked in the
+            // for-in position — no std validation there
+            "iterfor-arg-not-validated",
+            "for i, v in ipairs(42) do\n    print(i)\nend\n",
+        ),
+    ];
+    for (name, body) in &hand {
+        cases.push((format!("hand/{name}"), body.to_string()));
+    }
+
+    for (name, body) in &cases {
+        diff_case(&dir, name, body);
+    }
+    eprintln!("stage4/battery4d: {} cases ok (3 tiers each)", cases.len());
 }
 
 /// The self-referential check: the .ir analyzer analyzing ITS OWN
@@ -2027,6 +2239,101 @@ fn harness_detects_single_row_divergence() {
         "sanity: the flipped guard must error (v is the nil side now)"
     );
     assert_ne!(f_res.stderr, no_res.stderr, "the flipped guard's diagnostics moved");
+
+    // ---- the 4d mutation check: a std-validation input, tampered in
+    // exactly the rows std validation produces ----
+    let dsrc = "local a = string.codepoints(42)\nlocal b = copy(1)\n";
+    dir.write("case.ir", dsrc);
+    let do_res = oracle(&dir, "resolve-stable");
+    let do_typ = oracle(&dir, "types-stable");
+    let dt = driver_tree(&dir, "check-driver.ir");
+    let dsplit = dt.stdout.find("\ntypes ").map(|i| i + 1).expect("types header");
+    assert_eq!(&dt.stdout[..dsplit], do_res.stdout, "4d sanity: resolve");
+    assert_eq!(&dt.stdout[dsplit..], do_typ.stdout, "4d sanity: types");
+    assert_eq!(dt.stderr, do_res.stderr, "4d sanity: stderr");
+    // the input must hit both new shapes: the std param check and the
+    // IR0383 with its suggestion line
+    assert!(
+        dt.stderr.contains("expects string for argument 1, found int"),
+        "the 4d case lost its param-shape error:\n{}",
+        dt.stderr
+    );
+    assert!(
+        dt.stderr.contains("= help: remove the `copy(...)`"),
+        "the 4d case lost its IR0383 suggestion:\n{}",
+        dt.stderr
+    );
+    let mut dtampered: Vec<(&str, String, bool)> = Vec::new();
+    {
+        // the param shape renamed (string -> int): a mis-tabled port
+        // would emit exactly this
+        let e = dt.stderr.replacen(
+            "expects string for argument 1, found int",
+            "expects int for argument 1, found int",
+            1,
+        );
+        dtampered.push(("std param shape renamed", e, true));
+    }
+    {
+        // the IR0383 suggestion line dropped (a port that skips
+        // .suggest() renders exactly this)
+        let mut e = String::new();
+        for line in dt.stderr.lines() {
+            if line != "   = help: remove the `copy(...)`" {
+                e.push_str(line);
+                e.push('\n');
+            }
+        }
+        dtampered.push(("IR0383 suggestion dropped", e, true));
+    }
+    {
+        // the copy-type plural wrong ("ints" -> "int"): the message
+        // template without the plural
+        let e = dt.stderr.replacen(
+            "`copy` is not needed: ints are always copied",
+            "`copy` is not needed: int are always copied",
+            1,
+        );
+        dtampered.push(("copy plural dropped", e, true));
+    }
+    {
+        // the whole IR0383 block dropped
+        let mut e = String::new();
+        let mut skipping = false;
+        for line in dt.stderr.lines() {
+            if line.starts_with("error[IR0383]") {
+                skipping = true;
+                continue;
+            }
+            if skipping && (line.starts_with("error[") || line.starts_with("warning[")) {
+                skipping = false;
+            }
+            if !skipping {
+                e.push_str(line);
+                e.push('\n');
+            }
+        }
+        dtampered.push(("IR0383 block dropped", e, true));
+    }
+    for (what, fake, is_stderr) in &dtampered {
+        let caught = if *is_stderr {
+            fake != &dt.stderr
+        } else {
+            fake != &do_res.stdout && fake != &do_typ.stdout
+        };
+        assert!(caught, "harness blind spot (4d): {what} was NOT detected");
+    }
+    // end-to-end: a one-byte input change must move the diagnostics
+    let dflip = dsrc.replacen("codepoints(42)", "codepoints(\"x\")", 1);
+    dir.write("case.ir", &dflip);
+    let df_res = oracle(&dir, "resolve-stable");
+    let df_tree = driver_tree(&dir, "check-driver.ir");
+    let dfs = df_tree.stdout.find("\ntypes ").map(|i| i + 1).expect("types header");
+    assert_eq!(&df_tree.stdout[..dfs], df_res.stdout, "the fixed call must still pass");
+    assert_ne!(
+        df_res.stderr, do_res.stderr,
+        "fixing the argument type produced identical diagnostics"
+    );
 }
 
 // ---------------------------------------------------------------------------
