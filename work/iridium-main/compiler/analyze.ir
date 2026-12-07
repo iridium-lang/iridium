@@ -1,6 +1,6 @@
 -- compiler/analyze.ir — Stage 4 self-hosted port of the HIR analysis
--- (crates/ir-hir/src/analyze.rs), slices 4a+4b+4c: NAME RESOLUTION,
--- SCOPES, TYPE INFERENCE, and FLOW NARROWING.
+-- (crates/ir-hir/src/analyze.rs), slices 4a+4b+4c+4d: NAME RESOLUTION,
+-- SCOPES, TYPE INFERENCE, FLOW NARROWING, and STDLIB VALIDATION.
 --
 -- Slice 4a ported (see git history): hoisting, scope frames, the
 -- resolution table, the IR0101/IR0008/IR0009 family, module expansion
@@ -72,14 +72,26 @@
 --     and a record field never resolves there,
 --   * `while`/`repeat` conditions and elseif arms never narrow.
 --
+-- Slice 4d adds, exactly as in Rust (check_std_args and the builtin
+-- misuse shapes):
+--   * std call VALIDATION on every dotted and method-sugar call:
+--     min/max arity ("`string.sub` takes 2 arguments, but 1 was
+--     given" — want is min when too few, max when too many, no
+--     ceiling for the variadic format/char/byte/min/max), parameter
+--     shapes ("`io.read_file` expects string for argument 1, found
+--     int"; Unknown passes everything; only the optional-int slot
+--     admits Opt/nil), and the mutating-table temporary check
+--     ("`table.sort` needs a variable to modify"),
+--   * IR0383 copy-of-copy (with Rust's suggestion — the analyzer's
+--     only .suggest(), rendered after the helps),
+--   * the IR0304 ipairs/pairs misuse shape (only `for ... in` may
+--     call it).
+--
 -- Deliberately NOT here (later slices; the differential harness
 -- filters them from the oracle side until they land):
---   * stdfn validation (4d): std parameter shapes, min/max arity,
---     mutating-fn-on-temporary, IR0383 copy-of-copy, the IR0304
---     ipairs-misuse shape. Builtin arity errors (tostring/
---     tonumber/copy) ARE here — they are fixed-arity builtins, and
---     the .ir side emits them byte-identically,
---   * move/mode checks (4f) and the MIR analyses (4e).
+--   * move/mode checks (4f: IR0382, IR0384-HIR, consume-mode call
+--     sites) and the MIR analyses (4e: IR0390, IR0384-MIR, IR0502,
+--     IR0503).
 --
 -- Fidelity notes (quirks of the Rust analyzer this port preserves):
 --   * Local functions start from an EMPTY scope (Rust's
@@ -356,6 +368,16 @@ function new_analyzer(p)
         dhelps = { },
         dhelp2s = { },
         dnotes = { },
+        -- the (single) suggestion slot (4d): Rust's analyzer attaches a
+        -- Suggestion to exactly one diagnostic (IR0383); rows default
+        -- to "no suggestion" (dsg_msg empty) and attach_suggest fills
+        -- the last row
+        dsg_file = { },
+        dsg_lo = { },
+        dsg_hi = { },
+        dsg_ins = { },
+        dsg_app = { },
+        dsg_msg = { },
 
         -- the stable dump lines (filled by resolve_lines / types_lines)
         lines = { },
@@ -1423,10 +1445,11 @@ end
 -- Diagnostics
 -- ---------------------------------------------------------------------------
 
--- One diagnostic with up to two secondary labels, two helps and a
--- note (the 4b codes need them all). Empty strings mean "absent".
--- Rust's renderer prints: primary snippet (labels in order), then
--- helps in push order, then notes — make_diags wires that order.
+-- One diagnostic with up to two secondary labels, two helps, a
+-- note and a suggestion (the 4b codes need the first four; IR0383
+-- needs the fifth). Empty strings mean "absent". Rust's renderer
+-- prints: primary snippet (labels in order), then helps in push
+-- order, then suggestions, then notes — make_diags wires that order.
 function push_diag(an, code: string, msg: string, file: int, lo: int, hi: int, label: string, secfile: int, seclo: int, sechi: int, sectext: string, sec2file: int, sec2lo: int, sec2hi: int, sec2text: string, help: string, help2: string, note: string)
     table.insert(an.dcodes, code)
     table.insert(an.dmsgs, msg)
@@ -1445,6 +1468,30 @@ function push_diag(an, code: string, msg: string, file: int, lo: int, hi: int, l
     table.insert(an.dhelps, help)
     table.insert(an.dhelp2s, help2)
     table.insert(an.dnotes, note)
+    table.insert(an.dsg_file, 0)
+    table.insert(an.dsg_lo, 0)
+    table.insert(an.dsg_hi, 0)
+    table.insert(an.dsg_ins, "")
+    table.insert(an.dsg_app, 0)
+    table.insert(an.dsg_msg, "")
+end
+
+-- Attach a suggestion to the LAST pushed diagnostic (Rust's
+-- Diagnostic::suggest — the analyzer's only user is IR0383). The
+-- terminal renderer prints just the message ("= help: <msg>", after
+-- the helps); the span, insertion and applicability ride along for
+-- the JSON renderer Stage 5 will need.
+function attach_suggest(an, file: int, lo: int, hi: int, insertion: string, app: int, msg: string)
+    local n = #an.dcodes
+    if n == 0 then
+        return
+    end
+    an.dsg_file[n] = file
+    an.dsg_lo[n] = lo
+    an.dsg_hi[n] = hi
+    an.dsg_ins[n] = insertion
+    an.dsg_app[n] = app
+    an.dsg_msg[n] = msg
 end
 
 -- Count funnel.
@@ -1472,6 +1519,12 @@ function clear_diags(an)
     an.dhelps = { }
     an.dhelp2s = { }
     an.dnotes = { }
+    an.dsg_file = { }
+    an.dsg_lo = { }
+    an.dsg_hi = { }
+    an.dsg_ins = { }
+    an.dsg_app = { }
+    an.dsg_msg = { }
 end
 
 -- Convert to diag.ir records (the parser's make_diags shape, with
@@ -1515,6 +1568,10 @@ function make_diags(an)
         if h2 ~= "" then
             diag.help(d, h2)
         end
+        local sg = sd_at(an.dsg_msg, i)
+        if sg ~= "" then
+            diag.suggest(d, P.id_at(an.dsg_file, i), P.id_at(an.dsg_lo, i), P.id_at(an.dsg_hi, i), sd_at(an.dsg_ins, i), P.id_at(an.dsg_app, i), sg)
+        end
         if nt ~= "" then
             diag.note(d, nt)
         end
@@ -1525,7 +1582,7 @@ function make_diags(an)
 end
 
 -- ---------------------------------------------------------------------------
--- Std call helpers (typing only — validation is 4d)
+-- Std call helpers (typing 4b; VALIDATION 4d)
 -- ---------------------------------------------------------------------------
 
 -- StdFn::method_for: the std function behind `recv:name()`, or 0.
@@ -1612,6 +1669,106 @@ function rec_keys_equal(an, a: int, b: int): bool
         rb = TY.ty_rf_next(an.t, rb)
     end
     return ra == 0 and rb == 0
+end
+
+-- ---------------------------------------------------------------------------
+-- Std call VALIDATION (slice 4d, check_std_args' port)
+-- ---------------------------------------------------------------------------
+
+-- Param::accepts: does the parameter shape pk admit the type t? (The
+-- Unknown type passes every shape — Rust's matches! arms; Opt passes
+-- only the optional-int slot.)
+function std_param_accepts(an, pk: int, t: int): bool
+    if pk == S.P_ANY then
+        return true
+    end
+    local k = TY.ty_kind_of(an.t, t)
+    if pk == S.P_STR then
+        return k == TY.K_STR or k == TY.K_UNKNOWN
+    end
+    if pk == S.P_INT then
+        return k == TY.K_INT or k == TY.K_UNKNOWN
+    end
+    if pk == S.P_OPTINT then
+        return k == TY.K_INT or k == TY.K_NIL or k == TY.K_OPT or k == TY.K_UNKNOWN
+    end
+    if pk == S.P_NUM then
+        return k == TY.K_INT or k == TY.K_FLOAT or k == TY.K_UNKNOWN
+    end
+    -- S.P_ARR
+    return k == TY.K_ARRAY or k == TY.K_UNKNOWN
+end
+
+-- Check one argument against its declared parameter shape (the
+-- IR0303 "expects T for argument N, found U" arm of check_std_args).
+-- The argument's type is READ, not re-checked — callers have already
+-- visited every argument expression.
+function std_check_param(an, p, sid: int, arg: int, i: int, full: string)
+    local pk = S.std_param(sid, i)
+    if pk == 0 then
+        -- past the declared shapes: Rust's params().get(i) is None and
+        -- the else-branch is empty (extra arguments of variadic calls
+        -- are accepted silently; fixed-arity calls already errored on
+        -- the max-arity test above)
+        return
+    end
+    local t = expr_ty(an, p, arg)
+    if t == 0 then
+        t = TY.T_UNKNOWN
+    end
+    if not std_param_accepts(an, pk, t) then
+        push_diag(an, "IR0303", "`" .. full .. "` expects " .. S.param_show(pk) .. " for argument " .. tostring(i) .. ", found " .. TY.ty_show(an.t, t), P.file_of(p, arg), P.lo_of(p, arg), P.hi_of(p, arg), "this is a " .. TY.ty_show(an.t, t), 0, 0, 0, "", 0, 0, 0, "", "", "", "")
+    end
+end
+
+-- check_std_args, the shared arity + parameter-shape validation.
+-- `call` is the whole call expression (arity errors point at it);
+-- `recv` is the method-sugar receiver node (0 for dotted calls —
+-- then the argument list is just the args chain, and the receiver
+-- IS argument 1 when nonzero, exactly like Rust's check_std_call_recv
+-- building [recv] + args). Arity: want = min when too few, want = max
+-- when too many (max = -1 means no ceiling). The four MUTATING table
+-- functions reject a temporary (call-expression) first argument.
+function std_check_args(an, p, sid: int, call: int, recv: int, args_head: int)
+    local full = S.std_full(sid)
+    local min = S.std_min(sid)
+    local max = S.std_max(sid)
+    local n = 0
+    if recv ~= 0 then
+        n = 1
+    end
+    local a = args_head
+    while a ~= 0 do
+        n += 1
+        a = P.next_of(p, a)
+    end
+    if n < min then
+        arity_err(an, full, min, n, P.file_of(p, call), P.lo_of(p, call), P.hi_of(p, call))
+    elseif max ~= -1 and n > max then
+        arity_err(an, full, max, n, P.file_of(p, call), P.lo_of(p, call), P.hi_of(p, call))
+    end
+    local i = 0
+    if recv ~= 0 then
+        i = 1
+        std_check_param(an, p, sid, recv, 1, full)
+    end
+    a = args_head
+    while a ~= 0 do
+        i += 1
+        std_check_param(an, p, sid, a, i, full)
+        a = P.next_of(p, a)
+    end
+    -- mutating table functions need an assignable array: a Call node
+    -- in the first-argument slot is a temporary
+    if S.std_mutates(sid) then
+        local first = recv
+        if first == 0 then
+            first = args_head
+        end
+        if first ~= 0 and P.kind_of(p, first) == A.CALL then
+            push_diag(an, "IR0303", "`" .. full .. "` needs a variable to modify; this argument is a temporary", P.file_of(p, first), P.lo_of(p, first), P.hi_of(p, first), "", 0, 0, 0, "", 0, 0, 0, "", "store it first: `local xs = ...` then `" .. full .. "(xs, ...)`", "", "")
+        end
+    end
 end
 
 -- The union of all namespace method names, sorted and deduped (for
@@ -2852,6 +3009,9 @@ function check_call(an, p, e: int): int
                 local sid = S.std_id(bname, P.name_text(p, fld))
                 if sid ~= 0 then
                     set_res_node(an, p, func, res_std(sid))
+                    -- the arguments were all checked above; validation
+                    -- only READS their types (check_std_call)
+                    std_check_args(an, p, sid, e, 0, P.child_b(p, e))
                     return std_ret_ty(an, sid)
                 end
             end
@@ -2911,6 +3071,9 @@ function check_method_call(an, p, e: int): int
         local sid = std_method_for(an, rt, mname)
         if sid ~= 0 then
             set_res_node(an, p, e, res_std(sid))
+            -- the receiver is argument 1 of the same total shape
+            -- (check_std_call_recv)
+            std_check_args(an, p, sid, e, recv, P.child_c(p, e))
             local ty = std_ret_ty(an, sid)
             set_ty_node(an, p, e, ty)
             return ty
@@ -3035,11 +3198,12 @@ function check_user_call(an, p, fid: int, call: int): int
 end
 
 -- A builtin call. Arity errors for the fixed-arity tostring /
--- tonumber / copy are part of 4b's surface (byte-identical); the
--- IR0383 copy-of-copy check and the IR0304 ipairs-misuse shape are
--- 4d's. The TYPING is complete: print is nil, tostring string,
--- tonumber int?/float?/float? refined by its argument, copy its
--- argument's type, type_of string, ipairs unknown.
+-- tonumber / copy, the IR0383 copy-of-copy check (with its
+-- suggestion) and the IR0304 ipairs-misuse shape are all part of
+-- the surface now (4d made the last two byte-compared). The TYPING
+-- is complete: print is nil, tostring string, tonumber int?/float?/
+-- float? refined by its argument, copy its argument's type, type_of
+-- string, ipairs unknown.
 function check_builtin_call(an, p, b: int, call: int, name_node: int): int
     if b == B_PRINT then
         return TY.T_NIL
@@ -3101,18 +3265,33 @@ function check_builtin_call(an, p, b: int, call: int, name_node: int): int
             arity_err(an, "copy", 1, got, P.file_of(p, call), P.lo_of(p, call), P.hi_of(p, call))
             return TY.T_UNKNOWN
         end
+        local t = TY.T_UNKNOWN
         if first ~= 0 then
             local ft = expr_ty(an, p, first)
             if ft ~= 0 then
-                return ft
+                t = ft
             end
         end
-        return TY.T_UNKNOWN
+        if TY.ty_is_copy(an.t, t) then
+            push_diag(an, "IR0383", "`copy` is not needed: " .. TY.ty_show(an.t, t) .. "s are always copied", P.file_of(p, first), P.lo_of(p, first), P.hi_of(p, first), "this is a " .. TY.ty_show(an.t, t), P.file_of(p, name_node), P.lo_of(p, name_node), P.hi_of(p, name_node), "`copy` here", 0, 0, 0, "", "assignment already copies it; write the value directly", "", "")
+            -- Rust's suggestion: replace the covering span of `copy` and
+            -- the argument with the argument's lo byte offset AS TEXT
+            -- (the argument's source text was surely meant — ported
+            -- verbatim; the terminal renderer prints only the message)
+            local sghi = P.hi_of(p, first)
+            if P.hi_of(p, name_node) > sghi then
+                sghi = P.hi_of(p, name_node)
+            end
+            attach_suggest(an, P.file_of(p, name_node), P.lo_of(p, name_node), sghi, tostring(P.lo_of(p, first)), diag.MAYBE_INCORRECT, "remove the `copy(...)`")
+        end
+        return t
     end
     if b == B_TYPEOF then
         return TY.T_STR
     end
-    -- B_ITER: the IR0304 misuse diagnostic is 4d's
+    -- B_ITER (ipairs/pairs): only meaningful in `for ... in` — a
+    -- direct call is the IR0304 misuse shape
+    push_diag(an, "IR0304", "`ipairs` can only be used in `for ... in ipairs(xs) do`", P.file_of(p, call), P.lo_of(p, call), P.hi_of(p, call), "", 0, 0, 0, "", 0, 0, 0, "", "write `for i, v in ipairs(xs) do ... end`", "", "")
     return TY.T_UNKNOWN
 end
 
