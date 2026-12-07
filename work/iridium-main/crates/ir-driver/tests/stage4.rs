@@ -645,6 +645,76 @@ fn res_and_builtin_tables_match_rust() {
     for (i, f) in ir_hir::stdfn::ALL.iter().enumerate() {
         writeln!(expected, "stdret\u{1f}{}\u{1f}{}", i, f.ret_ty().show()).unwrap();
     }
+    // (slice 4d) the arity triple and the parameter shapes. The
+    // Param encoding is pinned by an exhaustive match on the enum;
+    // usize::MAX (variadic arity / no max ceiling) prints as -1.
+    fn param_char(p: &ir_hir::stdfn::Param) -> char {
+        use ir_hir::stdfn::Param::*;
+        match p {
+            Str => 's',
+            Int => 'i',
+            OptInt => 'o',
+            Num => 'n',
+            Arr => 'a',
+            Any => 'y',
+        }
+    }
+    fn arity_i64(n: usize) -> i64 {
+        if n == usize::MAX {
+            -1
+        } else {
+            n as i64
+        }
+    }
+    fn mutates(f: &ir_hir::stdfn::StdFn) -> bool {
+        use ir_hir::stdfn::StdFn::*;
+        matches!(f, TableInsert | TableRemove | TableSort | TableReverse)
+    }
+    for (i, f) in ir_hir::stdfn::ALL.iter().enumerate() {
+        writeln!(
+            expected,
+            "stdarity\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
+            i,
+            arity_i64(f.arity()),
+            arity_i64(f.min_arity()),
+            arity_i64(f.max_arity()),
+        )
+        .unwrap();
+    }
+    for (i, f) in ir_hir::stdfn::ALL.iter().enumerate() {
+        let shapes: String = f.params().iter().map(|p| param_char(p)).collect();
+        writeln!(expected, "stdparams\u{1f}{i}\u{1f}{shapes}").unwrap();
+    }
+    for (i, f) in ir_hir::stdfn::ALL.iter().enumerate() {
+        for (j, p) in f.params().iter().enumerate() {
+            // stdfn.ir's kind ids are the Param discriminant order + 1
+            let id = match p {
+                ir_hir::stdfn::Param::Str => 1,
+                ir_hir::stdfn::Param::Int => 2,
+                ir_hir::stdfn::Param::OptInt => 3,
+                ir_hir::stdfn::Param::Num => 4,
+                ir_hir::stdfn::Param::Arr => 5,
+                ir_hir::stdfn::Param::Any => 6,
+            };
+            writeln!(
+                expected,
+                "stdparam\u{1f}{i}\u{1f}{}\u{1f}{id}\u{1f}{}",
+                j + 1,
+                p.show(),
+            )
+            .unwrap();
+        }
+        let n = f.params().len();
+        writeln!(expected, "stdparam\u{1f}{i}\u{1f}{}\u{1f}0\u{1f}none", n + 1).unwrap();
+    }
+    for (i, f) in ir_hir::stdfn::ALL.iter().enumerate() {
+        writeln!(
+            expected,
+            "stdmut\u{1f}{i}\u{1f}{}",
+            if mutates(f) { 1 } else { 0 }
+        )
+        .unwrap();
+    }
 
     let dir = Dir::new("tables");
     install_driver(&dir, "stage4-tables.ir");

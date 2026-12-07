@@ -30,4 +30,47 @@ while i <= n do
     print("stdret" .. "\u{1f}" .. tostring(S.std_disc(i)) .. "\u{1f}" .. S.std_ret(i))
     i += 1
 end
+
+-- stdfn arity triple (slice 4d): stdarity<US>DISCRIMINANT<US>ARITY<US>MIN<US>MAX
+-- with -1 for Rust's usize::MAX (variadic arity / no max ceiling)
+i = 1
+while i <= n do
+    print("stdarity" .. "\u{1f}" .. tostring(S.std_disc(i)) .. "\u{1f}" .. tostring(S.std_arity(i)) .. "\u{1f}" .. tostring(S.std_min(i)) .. "\u{1f}" .. tostring(S.std_max(i)))
+    i += 1
+end
+
+-- stdfn parameter shapes (slice 4d): stdparams<US>DISCRIMINANT<US>SHAPES
+-- (s=Str i=Int o=OptInt n=Num a=Arr y=Any, one char per parameter)
+i = 1
+while i <= n do
+    print("stdparams" .. "\u{1f}" .. tostring(S.std_disc(i)) .. "\u{1f}" .. S.std_params_str(i))
+    i += 1
+end
+
+-- the per-parameter kind accessors and Param::show for every kind
+i = 1
+while i <= n do
+    local s = S.std_params_str(i)
+    local j = 1
+    local m = #s
+    while j <= m do
+        local pk = S.std_param(i, j)
+        print("stdparam" .. "\u{1f}" .. tostring(S.std_disc(i)) .. "\u{1f}" .. tostring(j) .. "\u{1f}" .. tostring(pk) .. "\u{1f}" .. S.param_show(pk))
+        j += 1
+    end
+    -- past the declared shapes: 0, never param-checked
+    print("stdparam" .. "\u{1f}" .. tostring(S.std_disc(i)) .. "\u{1f}" .. tostring(m + 1) .. "\u{1f}" .. tostring(S.std_param(i, m + 1)) .. "\u{1f}" .. "none")
+    i += 1
+end
+
+-- the mutating set (insert/remove/sort/reverse): stdmut<US>DISCRIMINANT<US>0/1
+i = 1
+while i <= n do
+    local m = 0
+    if S.std_mutates(i) then
+        m = 1
+    end
+    print("stdmut" .. "\u{1f}" .. tostring(S.std_disc(i)) .. "\u{1f}" .. tostring(m))
+    i += 1
+end
 os.exit(0)

@@ -1,13 +1,15 @@
 -- compiler/stdfn.ir — Stage 4 self-hosted port of the standard
 -- library's NAME TABLE (crates/ir-hir/src/stdfn.rs).
 --
--- Slice 4a needs exactly one thing from the stdlib: resolving a
+-- Slice 4a needed exactly one thing from the stdlib: resolving a
 -- dotted callee `string.upper(...)` / `math.sqrt(...)` to a
 -- standard-library function, and printing its full name in the
--- resolution dump (`std string.upper`). That is StdFn::from_parts +
--- full_name here. The rest of stdfn.rs — arities, parameter shapes,
--- return types, method-call sugar — is slice 4d's business and grows
--- in this same module then.
+-- resolution dump (`std string.upper`). Slice 4b added the RETURN
+-- TYPE table (every dotted/sugar std call is typed). Slice 4d adds
+-- the call-validation tables: the arity triple and the parameter
+-- shapes behind StdFn::arity/min_arity/max_arity/params, plus the
+-- mutating-function set. Everything the analyzer needs to check a
+-- std call now lives here.
 --
 -- The ids are the StdFn DISCRIMINANT order (stdfn.rs's ALL table,
 -- shared with the native runtime): row i of these arrays is ALL[i-1].
@@ -85,6 +87,98 @@ STD_RET = {
     "string[]", "nil",              -- args exit
 }
 
+-- The arity triple, one row per discriminant (slice 4d):
+--   STD_ARITY — StdFn::arity, the DECLARED parameter count, with -1
+--     standing for Rust's usize::MAX (variadic signature);
+--   STD_MIN — StdFn::min_arity, the variadic floor (equals arity for
+--     fixed-arity functions);
+--   STD_MAX — StdFn::max_arity, the ceiling, -1 for "no ceiling".
+-- check_std_args turns these into "`f` takes N argument(s), but M
+-- was/were given": want = min when too few, want = max when too many.
+STD_ARITY = {
+    1, 3, 1, 1, 2, 2, -1, 3, -1, 2,   -- len sub upper lower rep find format byte char starts
+    2, 1, 2, 1,                       -- ends trim split codepoints
+    1, 1, 1, 1, -1, -1, 2,            -- abs floor ceil sqrt min max pow
+    2, 2, 2, 2, 2, 2,                 -- wrapping_add/sub/mul checked_add/sub/mul
+    1, 1, 1, -1, 1,                   -- sin cos tan random random_seed
+    2, 2, 1, 3, 2, 2,                 -- insert remove sort concat map filter
+    2, 1,                             -- contains reverse
+    1, 2, 1,                          -- read_file write_file stderr
+    0, 1,                             -- args exit
+}
+
+STD_MIN = {
+    1, 2, 1, 1, 2, 2, 1, 1, 1, 2,     -- len sub upper lower rep find format byte char starts
+    2, 1, 2, 1,                       -- ends trim split codepoints
+    1, 1, 1, 1, 2, 2, 2,              -- abs floor ceil sqrt min max pow
+    2, 2, 2, 2, 2, 2,                 -- wrapping_add/sub/mul checked_add/sub/mul
+    1, 1, 1, 1, 1,                    -- sin cos tan random random_seed
+    2, 2, 1, 1, 2, 2,                 -- insert remove sort concat map filter
+    2, 1,                             -- contains reverse
+    1, 2, 1,                          -- read_file write_file stderr
+    0, 1,                             -- args exit
+}
+
+STD_MAX = {
+    1, 3, 1, 1, 2, 2, -1, -1, -1, 2,  -- len sub upper lower rep find format byte char starts
+    2, 1, 2, 1,                       -- ends trim split codepoints
+    1, 1, 1, 1, -1, -1, 2,            -- abs floor ceil sqrt min max pow
+    2, 2, 2, 2, 2, 2,                 -- wrapping_add/sub/mul checked_add/sub/mul
+    1, 1, 1, 2, 1,                    -- sin cos tan random random_seed
+    2, 2, 1, 3, 2, 2,                 -- insert remove sort concat map filter
+    2, 1,                             -- contains reverse
+    1, 2, 1,                          -- read_file write_file stderr
+    0, 1,                             -- args exit
+}
+
+-- Parameter shapes (StdFn::params), one string per discriminant, one
+-- CHARACTER per declared parameter: s=Str, i=Int, o=OptInt (the
+-- optional-argument slot), n=Num, a=Arr, y=Any. Kind ids below.
+-- Rust only type-checks parameters that EXIST (params.get(i)): extra
+-- arguments past the declared shapes are never param-checked.
+STD_PARAMS = {
+    "s",                              -- len
+    "sio", "s", "s", "si", "ss",      -- sub upper lower rep find
+    "s", "sio", "i",                  -- format byte char
+    "ss", "ss", "s", "ss", "s",       -- starts ends trim split codepoints
+    "n", "n", "n", "n",               -- abs floor ceil sqrt
+    "nn", "nn", "nn",                 -- min max pow
+    "nn", "nn", "nn",                 -- wrapping_add/sub/mul
+    "nn", "nn", "nn",                 -- checked_add/sub/mul
+    "nn", "nn", "nn",                 -- sin cos tan (arity 1, but the
+                                      -- signature declares two Num
+                                      -- shapes — Rust's table, verbatim)
+    "ii", "i",                        -- random random_seed
+    "ay", "ai", "a", "ayy",           -- insert remove sort concat
+    "ay", "ay", "ay", "a",            -- map filter contains reverse
+    "s", "ss", "s",                   -- read_file write_file stderr
+    "", "i",                          -- args exit
+}
+
+-- Param kind ids (Rust's Param enum, discriminant order).
+P_STR = 1
+P_INT = 2
+P_OPTINT = 3
+P_NUM = 4
+P_ARR = 5
+P_ANY = 6
+
+-- The mutating table functions (Rust's `matches!(f, TableInsert |
+-- TableRemove | TableSort | TableReverse)` in check_std_args): they
+-- take their array by exclusive borrow, so a temporary first argument
+-- (a call expression) is rejected with "needs a variable to modify".
+STD_MUTATES = {
+    false, false, false, false, false, false, false, false, false, false, -- len..starts (10)
+    false, false, false, false,          -- ends trim split codepoints (14)
+    false, false, false, false, false, false, false,  -- math (21)
+    false, false, false, false, false, false,         -- math (27)
+    false, false, false, false, false,   -- math (32)
+    true, true, true, false,             -- insert remove sort (36)
+    false, false, false, true,           -- map filter contains reverse (40)
+    false, false, false,                 -- io (43)
+    false, false,                        -- os (45)
+}
+
 function count(): int
     return #STD_NAME
 end
@@ -133,4 +227,104 @@ function std_ret(id: int): string
         return v
     end
     return ""
+end
+
+-- The arity triple (slice 4d). std_arity/std_max return -1 for
+-- Rust's usize::MAX (variadic / no ceiling); unknown ids give -2 so
+-- callers can tell "variadic" from "no such row".
+function std_arity(id: int): int
+    local v = STD_ARITY[id]
+    if v ~= nil then
+        return v
+    end
+    return -2
+end
+
+function std_min(id: int): int
+    local v = STD_MIN[id]
+    if v ~= nil then
+        return v
+    end
+    return -2
+end
+
+function std_max(id: int): int
+    local v = STD_MAX[id]
+    if v ~= nil then
+        return v
+    end
+    return -2
+end
+
+-- The raw parameter-shape string of a std row ("" for os.args; the
+-- pin test prints this against Rust's params() encoding).
+function std_params_str(id: int): string
+    local v = STD_PARAMS[id]
+    if v ~= nil then
+        return v
+    end
+    return ""
+end
+
+-- The kind id of a std row's i-th parameter (1-based; Rust's
+-- params().get(i-1)), or 0 when the row declares no such parameter.
+function std_param(id: int, i: int): int
+    if i < 1 then
+        return 0
+    end
+    local s = STD_PARAMS[id]
+    if s == nil or i > #s then
+        return 0
+    end
+    local c = string.sub(s, i, i)
+    if c == "s" then
+        return P_STR
+    end
+    if c == "i" then
+        return P_INT
+    end
+    if c == "o" then
+        return P_OPTINT
+    end
+    if c == "n" then
+        return P_NUM
+    end
+    if c == "a" then
+        return P_ARR
+    end
+    if c == "y" then
+        return P_ANY
+    end
+    return 0
+end
+
+-- Param::show — the shape name the IR0303 message prints ("expects
+-- string for argument 2").
+function param_show(pk: int): string
+    if pk == P_STR then
+        return "string"
+    end
+    if pk == P_INT then
+        return "int"
+    end
+    if pk == P_OPTINT then
+        return "int?"
+    end
+    if pk == P_NUM then
+        return "number"
+    end
+    if pk == P_ARR then
+        return "array"
+    end
+    return "any"
+end
+
+-- Is this std row one of the four mutating table functions? (The
+-- exclusive-borrow set; check_std_args's temporary-receiver test.)
+function std_mutates(id: int): bool
+    local v = STD_MUTATES[id]
+    if v ~= nil then
+        return v
+    end
+    return false
 end
