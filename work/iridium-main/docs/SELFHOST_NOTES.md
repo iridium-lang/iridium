@@ -1099,3 +1099,35 @@ stderr (an IR0390 message word, the sorted field order, a move-site
 underline, the help's field name, a whole block dropped) plus the
 phantom rule's blind spot (a phantom-eligible .ir stderr with an
 extra NON-4e-2 block must still diverge).
+
+Measured (this container, native best-of-5 unless noted; the .ir
+line counts first):
+
+- miran.ir 993 lines (the two analyses; the plan's ~1,400 covered
+  all FOUR — analysis.rs's di+pm share is 411/824 = 49%, so the
+  pro-rata expectation was ~690 and the port is +44%, inside the
+  50% rule; mir.ir itself grew only +11 comment lines). All of 4e
+  so far: 3,731 .ir lines against the plan's ~4,400 (the gate's
+  re-estimate 4,400-5,500), with the two 4e-3 analyses still to
+  come — on track.
+- analyze.rs as input (106 KB, the error-cascade shape — the CLI's
+  gate keeps the MIR half closed, so the analyses never run):
+  native 1.63 s; interpreters ~29M (MIR) / ~30M (tree) steps.
+- compiler/parser.ir (clean, 2,382 lines + its graph): native
+  7.34 s for front end + lowering + both analyses + the MIR text;
+  ~40M (MIR) / ~80M (tree) steps.
+- the self-hosting source (compiler/analyze.ir, full graph — now
+  including miran.ir itself, so the analyses check their own
+  module): native 25.1 s through mir-driver, 25.9 s through
+  check-driver (the self-check shape; 24.32 s at 4e-1 — the +6.5%
+  is the graph's own growth plus the analyses); interpreters ~528M
+  (MIR, native-only policy unchanged) / under 600M (tree, ~150 s).
+- the stage4 suite: 26 tests, 666 s (643 s before the battery);
+  the milestone suite 97 s.
+
+The 4e-3 remainder: IR0502/IR0503 are the reachability pair (fwd
++ bwd block sets, loop membership, NLL live regions) — the per-block
+chain scaffolding and the reads/writes funnels miran.ir already
+builds are exactly their input, and the borrow-region corner the
+gate flagged (loans keyed by creation stmt) fits the same row-set
+pattern as the moved fields.

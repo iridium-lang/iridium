@@ -282,11 +282,17 @@ and one wrong call each), corpus diff.
 
 **4e — MIR lowering + the four analyses** (~4,400 .ir: mir.ir
 lowering ~3,000, analyses ~1,400). Diags: IR0390, IR0384-MIR, IR0502,
-IR0503. [STATUS: 4e-1 BANKED — mir.ir (2,727 lines) + mir-driver.ir
+IR0503. [STATUS: 4e-1 BANKED — mir.ir (2,738 lines) + mir-driver.ir
 + the six-test differential harness in stage4.rs; the whole corpus,
 examples, battery, fuzz and the compiler's own sources byte-identical
-to `ir check --emit=mir` on every tier that applies. 4e-2 (the four
-analyses) remains Rust-side per the milestone handover.] Oracle: `--emit=mir` byte-diff (catches divergence before
+to `ir check --emit=mir` on every tier that applies. 4e-2 BANKED —
+compiler/miran.ir (993 lines): definite-init (IR0390) + partial
+moves (IR0384-MIR) over the mir.ir arena, run by both drivers behind
+the CLI's clean-front-end gate; the harness filter keeps both codes
+in full (IR0384 split by message) with the phantom rule, a 31-case
+battery with must/must-not assertions, a corpus split-counter and
+mutation checks; irc's handover shrinks to 4f/4e-3. 4e-3
+(iterator invalidation + borrow conflicts) remains Rust-side.] Oracle: `--emit=mir` byte-diff (catches divergence before
 diagnostics do) + rendered stderr + the memory/ UI battery + new cases
 (uninitialized-in-branch, partial move + reinit, projection chains,
 mutate-during-iteration variants, move-while-borrowed, post-break

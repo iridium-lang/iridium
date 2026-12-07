@@ -36,7 +36,14 @@ phantom-case count, and a mutation check over five tampered-stderr
 shapes plus the phantom rule's blind spot. Verified: the whole probe
 corpus, the UI corpus, examples, modules, fuzz and the compiler's
 own sources byte-identical on stdout, stderr and exit code — small
-inputs on all three tiers, big ones native-only.
+inputs on all three tiers, big ones native-only. Measured: miran.ir
+is 993 lines (+44% over the plan's pro-rata 690 for two of the four
+analyses — inside the 50% rule); the self-check grows 24.32 s →
+25.9 s native (+6.5%, the graph now includes miran.ir checking
+itself); mir-driver on the self-source 25.1 s native, ~528M
+MIR-interpreter steps; parser.ir (clean mid-size) 7.34 s native,
+~40M/~80M steps (MIR/tree interpreters); the stage4 suite 26 tests
+in 666 s, the milestone suite 97 s.
 
 ## [Unreleased] — Stage 4, slice 4e-1: the MIR lowering + --emit=mir printer, self-hosted
 
