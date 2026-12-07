@@ -333,6 +333,71 @@ mod tests {
         assert!(out.contains("GLOBAL 0 6 7 x int"), "{out}");
     }
 
+    // SPEC §2.5 flow narrowing is fully visible through the EXISTING
+    // rows — no dump extension was needed for the 4c differential:
+    // a narrowed use's TY row shows the inner type while the slot's
+    // GLOBAL/LOC row keeps the declared optional type, and the
+    // suppressed/kept diagnostics follow. These goldens pin that
+    // visibility so the oracle's narrowing cannot drift silently.
+    #[test]
+    fn golden_types_narrowing_arms() {
+        // then-arm of `x ~= nil` narrows x to int; the condition's own
+        // x does not (it is checked before the frame is pushed); the
+        // else arm of `x == nil` narrows too; the declared slot stays
+        // int? in every case
+        let (out, f) = tdump(
+            "local x: int? = nil\nif x ~= nil then\n    local a = x + 1\nend\nif x == nil then\n    print(\"nil\")\nelse\n    local b = x + 1\nend\n",
+        );
+        assert!(lines_has(&out, format!("TY {f} 23 24 int?")), "{out}"); // cond's x: not narrowed
+        assert!(lines_has(&out, format!("TY {f} 51 52 int")), "{out}"); // arm's x: narrowed
+        assert!(lines_has(&out, format!("TY {f} 114 115 int")), "{out}"); // else arm's x
+        assert!(out.contains("GLOBAL 0 6 7 x int?"), "{out}"); // declared: unchanged
+        assert!(out.contains("GLOBAL 1 47 48 a int"), "{out}");
+        assert!(out.contains("GLOBAL 2 110 111 b int"), "{out}");
+    }
+
+    #[test]
+    fn golden_types_narrowing_early_exit() {
+        // `if v == nil then return end` narrows v for the REST of the
+        // block (the trailing return value included — the held frame
+        // outlives the statements), while the slot stays int?
+        let (out, f) = tdump(
+            "local xs = { 1, 2 }\nlocal v = xs[3]\nif v == nil then\n    return\nend\nprint(v + 1)\n",
+        );
+        assert!(lines_has(&out, format!("TY {f} 74 75 int")), "{out}");
+        assert!(out.contains("GLOBAL 1 26 27 v int?"), "{out}");
+
+        // a trailing `return <value>` guard: same rest-of-block frame,
+        // and the function's trailing `return v * 2` is checked while
+        // the frame is still held
+        let (out, f) = tdump(
+            "function first_or(xs: int[]): int\n    local v = xs[3]\n    if v == nil then\n        return -1\n    end\n    return v * 2\nend\nprint(first_or({ 1, 2 }))\n",
+        );
+        assert!(lines_has(&out, format!("TY {f} 112 113 int")), "{out}");
+        assert!(out.contains("FUNC 0 0 121 first_or 1 int"), "{out}");
+
+        // a user record field named `exit` is NOT os.exit: no
+        // rest-of-block narrowing (x stays int?, the call is IR0304)
+        let (out, f) = tdump(
+            "local os = { exit = 1 }\nlocal x: int? = nil\nif x == nil then\n    os.exit(3)\nend\nprint(x + 1)\n",
+        );
+        assert!(lines_has(&out, format!("TY {f} 86 87 int?")), "{out}");
+        assert!(out.contains("GLOBAL 1 30 31 x int?"), "{out}");
+    }
+
+    #[test]
+    fn golden_types_narrowing_ipairs() {
+        // `for i, w in ipairs(ws)` with ws: int?[] — the value slot is
+        // Opt(Opt(int)) (the loop protocol can assign nil), and the
+        // body narrows it to the element type int?; the arithmetic
+        // still fails (int? is not int) exactly like the Rust body's
+        // nil-safety tests
+        let (out, f) =
+            tdump("local ws: int?[] = { nil }\nfor i, w in ipairs(ws) do\n    print(w + 1)\nend\n");
+        assert!(out.contains("GLOBAL 2 34 35 w int??"), "{out}");
+        assert!(lines_has(&out, format!("TY {f} 63 64 int?")), "{out}");
+    }
+
     fn lines_has(out: &str, needle: String) -> bool {
         out.lines().any(|l| l == needle)
     }
