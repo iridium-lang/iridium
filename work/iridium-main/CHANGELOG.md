@@ -1,3 +1,38 @@
+## [Unreleased] — Stage 5, Part A: the self-compilation scoping report (no code)
+
+docs/STAGE5_PLAN.md: the plan for `irc` compiling .ir — including
+the compiler's own ~16,200-line source — to native executables with
+no Rust in the loop after stage 1. The interpreter and ir-rt are
+not ported to .ir; they are replaced on the bootstrap path by a
+C-emitting backend written in .ir (compiler/cgen.ir over the mir.ir
+arena, emitting C against the same irrt_* ABI the Cranelift backend
+calls) and a single-file C runtime (rt/runtime.c replicating ir-rt +
+stdexec, ~3,600 lines, embedded like libir_rt.a today). The report
+covers: the Rust native pipeline and the full runtime-service
+inventory (values, refcounts, strings/cpidx, arrays, records,
+checked ops, panics with spans, std, io/os, leaks, exit codes,
+step/depth budgets); the MIR-to-C mapping per statement/terminator
+with the move/drop and borrow-vs-consume rules; runtime.c's
+mechanical-vs-rewrite split; the irc build/run driver design; the
+ONE proposed language addition — os.run/os.getenv/os.getpid/
+os.remove on all tiers, exact semantics given, awaiting approval;
+the tier-D differential (stdout/stderr/exit vs all three existing
+tiers, emitter text parity on three tiers, mutation checks) and the
+stage1/2/3 bootstrap fixpoint (byte-identical emitted C); slices
+5a–5f with acceptance tests, line estimates (~2,500 .ir, ~3,600 C,
+~1,800 Rust), stage2/stage3 build-time estimates (40–90 s each on
+this container) and ranked risks (float text parity, leak-report
+order, Unicode case mapping, cc variance); and the fallbacks (fat
+runtime/thin emitter, coverage staging, check+build only). No
+backend code exists yet; every slice stops for approval.
+
+House-keeping: the 4e-3+4f working tree (complete but uncommitted
+when the previous session ran out of context) landed in the
+preceding commit 098d2ff with tag selfhost-stage4-done — see that
+commit's message for why the two slices share it. This commit is
+docs only (the plan, the SELFHOST_NOTES Stage 5 row and Part A
+section, this entry).
+
 ## [Unreleased] — Stage 4, slice 4f: move checks and parameter modes, self-hosted — Stage 4 complete
 
 compiler/analyze.ir ports the last HIR surface of crates/ir-hir's

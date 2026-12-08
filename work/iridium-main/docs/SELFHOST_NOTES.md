@@ -29,11 +29,13 @@ and the `.ir` side must run on **all three tiers**:
 | 2 | `compiler/lexer.ir` (port of crates/ir-lexer) + `ir lex` stable dump + three-tier differential (`tests/stage2.rs`) | done |
 | 3 | `compiler/ast.ir` + `compiler/parser.ir` (port of crates/ir-parser lib.rs + ast.rs) + `ir parse` stable AST dump + differential (`tests/stage3.rs`) | done (6 commits + 2 prep) |
 | 4 | HIR + semantic analysis (`compiler/ty.ir`, `compiler/analyze.ir`, `compiler/modules.ir`, `compiler/stdfn.ir`, `compiler/mir.ir`), `ir check --emit=resolve-stable/types-stable` dumps, differential (`tests/stage4.rs`) | plan approved with amendments (docs/STAGE4_PLAN.md). **4a done**: name resolution, scopes and module expansion. **4b done**: types and inference — `compiler/ty.ir` (the type arena) + the 4b analyzer surface + `ir check --emit=types-stable` + the 4b differential (both dumps, three tiers, 74-case battery, the self-check). **4c done**: flow narrowing (SPEC §2.5), the narrowing-region filter deleted. **4d done**: stdlib call validation (check_std_args, IR0383, the ipairs misuse), the std-shape carve-out deleted — every diagnostic the plan assigns to 4a–4d is now compared in full on all three tiers. **NEXT: the decision gate** (docs/STAGE4_GATE.md) on 4e (MIR lowering + the four analyses) vs stopping at the front-end milestone; 4f (moveck/modes) only after that decision. The Rust analyzer stays the default everywhere; the .ir analysis runs only behind the harness and drivers. **GATE DECIDED**: the front-end milestone is banked first — `irc check` (crates/ir-driver/src/irc.rs, tests/stage4_milestone.rs, tag `selfhost-frontend-milestone`) runs the self-hosted front end and delegates only the MIR-level analyses to Rust, byte-identical to `ir check` — then one profiling/cleanup unit, then slice 4e-1 (mir.ir + lowering + the --emit=mir byte-diff), stopping after each. **4e done** (4e-1 mir.ir + the printer; 4e-2 definite-init + partial moves; 4e-3 iterator invalidation + borrow conflicts — all four MIR analyses of analysis.rs self-hosted, in emission order). **4f done**: the moveck/mode port, the last harness carve-outs deleted (FULL stdout/stderr/exit comparison, no phantom rule), `irc check` fully self-hosted with no handover — **Stage 4 COMPLETE** (docs/STAGE4_DONE.md, tag `selfhost-stage4-done`) |
+| 5 | self-compilation: the C backend (`compiler/cgen.ir` consuming mir.ir) + the C runtime (`rt/runtime.c`, replicating ir-rt + stdexec) + `irc build`/`irc run` + the stage1/2/3 bootstrap fixpoint | **Part A scoped** (docs/STAGE5_PLAN.md, this commit) — awaiting approval. The interpreter and ir-rt are NOT ported to .ir; they are replaced on the bootstrap path by C emission + runtime.c. One language addition proposed (needs approval): `os.run`/`os.getenv`/`os.getpid`/`os.remove`. Slices 5a–5f, stop after each; the 50% .ir-estimate rule carries. |
 
 Approvals so far: Stage 1.5 approved Stage 2; Stage 2 approved Stage 3;
 Stage 3 approved Stage 4 scoping; the Stage 4 plan was approved with
 amendments (slice-by-slice with stops, Rust analyzer stays default,
-SELFHOST_NOTES updated per slice, decision gate after 4d).
+SELFHOST_NOTES updated per slice, decision gate after 4d); Stage 4
+completion approved Stage 5 scoping (Part A only, no code).
 **Rule carried between stages: no new language features without
 approval; plain compiler bugs may be fixed directly with a regression
 test.** One commit per logical unit, `cargo test --workspace` green
@@ -1364,3 +1366,36 @@ slice):
   same 2-core container; the param-row memo shows here too, the
   self-source pipelines all run the analyzer); the milestone suite 6
   tests (107 s). cargo test --workspace: 29 suites green.
+
+## Stage 5 Part A: the scoping report (no code)
+
+Stage 4's completion approved Stage 5 scoping. The goal changes
+shape here: not another port, but **self-compilation** — `irc` must
+compile .ir programs, including the compiler's own source, to a
+native executable with no Rust in the loop after stage 1. The
+interpreter and ir-rt are NOT ported to .ir; they are replaced on
+the bootstrap path by two new artifacts: a C-emitting backend
+written in .ir (`compiler/cgen.ir`, a consumer of the mir.ir arena
+that emits C calling the SAME irrt_* ABI the Cranelift backend
+calls) and a single-file C runtime (`rt/runtime.c`) replicating
+ir-rt + stdexec semantics.
+
+The full report is **docs/STAGE5_PLAN.md** (sections a–g: the
+Rust native pipeline and the runtime-service inventory, the C
+backend and value-representation design, the runtime.c
+mechanical-vs-rewrite split, the `irc build`/`irc run` driver with
+the os.run/os.getenv/os.getpid/os.remove proposal — the one
+language addition, needing approval —, the tier-D differential and
+the stage1/2/3 bootstrap fixpoint strategy, the 5a–5f slice plan
+with estimates and risks, and the fallbacks). No backend code
+exists yet; slices stop for approval after each, the 50% .ir
+estimate rule carries.
+
+House-keeping facts for whoever starts 5a: the previous session's
+4e-3+4f work was complete but uncommitted when it ran out of
+context — it landed as ONE commit (098d2ff, tag
+selfhost-stage4-done) because stage4.rs interleaves both slices in
+a single battery hunk; splitting would have manufactured untested
+intermediate states. The baseline re-verified before this plan's
+commit: cargo test --workspace, 29 suites / 240 tests green (the
+stage4 suite 30 tests, 1,587 s in debug mode on this container).
