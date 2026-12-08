@@ -28,7 +28,7 @@ and the `.ir` side must run on **all three tiers**:
 | 1.5 | hardening: module memoization, value-field copies, nil-narrowing after early exit, record-shape reassign is an error | done |
 | 2 | `compiler/lexer.ir` (port of crates/ir-lexer) + `ir lex` stable dump + three-tier differential (`tests/stage2.rs`) | done |
 | 3 | `compiler/ast.ir` + `compiler/parser.ir` (port of crates/ir-parser lib.rs + ast.rs) + `ir parse` stable AST dump + differential (`tests/stage3.rs`) | done (6 commits + 2 prep) |
-| 4 | HIR + semantic analysis (`compiler/ty.ir`, `compiler/analyze.ir`, `compiler/modules.ir`, `compiler/stdfn.ir`, `compiler/mir.ir`), `ir check --emit=resolve-stable/types-stable` dumps, differential (`tests/stage4.rs`) | plan approved with amendments (docs/STAGE4_PLAN.md). **4a done**: name resolution, scopes and module expansion. **4b done**: types and inference — `compiler/ty.ir` (the type arena) + the 4b analyzer surface + `ir check --emit=types-stable` + the 4b differential (both dumps, three tiers, 74-case battery, the self-check). **4c done**: flow narrowing (SPEC §2.5), the narrowing-region filter deleted. **4d done**: stdlib call validation (check_std_args, IR0383, the ipairs misuse), the std-shape carve-out deleted — every diagnostic the plan assigns to 4a–4d is now compared in full on all three tiers. **NEXT: the decision gate** (docs/STAGE4_GATE.md) on 4e (MIR lowering + the four analyses) vs stopping at the front-end milestone; 4f (moveck/modes) only after that decision. The Rust analyzer stays the default everywhere; the .ir analysis runs only behind the harness and drivers. **GATE DECIDED**: the front-end milestone is banked first — `irc check` (crates/ir-driver/src/irc.rs, tests/stage4_milestone.rs, tag `selfhost-frontend-milestone`) runs the self-hosted front end and delegates only the MIR-level analyses to Rust, byte-identical to `ir check` — then one profiling/cleanup unit, then slice 4e-1 (mir.ir + lowering + the --emit=mir byte-diff), stopping after each |
+| 4 | HIR + semantic analysis (`compiler/ty.ir`, `compiler/analyze.ir`, `compiler/modules.ir`, `compiler/stdfn.ir`, `compiler/mir.ir`), `ir check --emit=resolve-stable/types-stable` dumps, differential (`tests/stage4.rs`) | plan approved with amendments (docs/STAGE4_PLAN.md). **4a done**: name resolution, scopes and module expansion. **4b done**: types and inference — `compiler/ty.ir` (the type arena) + the 4b analyzer surface + `ir check --emit=types-stable` + the 4b differential (both dumps, three tiers, 74-case battery, the self-check). **4c done**: flow narrowing (SPEC §2.5), the narrowing-region filter deleted. **4d done**: stdlib call validation (check_std_args, IR0383, the ipairs misuse), the std-shape carve-out deleted — every diagnostic the plan assigns to 4a–4d is now compared in full on all three tiers. **NEXT: the decision gate** (docs/STAGE4_GATE.md) on 4e (MIR lowering + the four analyses) vs stopping at the front-end milestone; 4f (moveck/modes) only after that decision. The Rust analyzer stays the default everywhere; the .ir analysis runs only behind the harness and drivers. **GATE DECIDED**: the front-end milestone is banked first — `irc check` (crates/ir-driver/src/irc.rs, tests/stage4_milestone.rs, tag `selfhost-frontend-milestone`) runs the self-hosted front end and delegates only the MIR-level analyses to Rust, byte-identical to `ir check` — then one profiling/cleanup unit, then slice 4e-1 (mir.ir + lowering + the --emit=mir byte-diff), stopping after each. **4e done** (4e-1 mir.ir + the printer; 4e-2 definite-init + partial moves; 4e-3 iterator invalidation + borrow conflicts — all four MIR analyses of analysis.rs self-hosted, in emission order). **4f done**: the moveck/mode port, the last harness carve-outs deleted (FULL stdout/stderr/exit comparison, no phantom rule), `irc check` fully self-hosted with no handover — **Stage 4 COMPLETE** (docs/STAGE4_DONE.md, tag `selfhost-stage4-done`) |
 
 Approvals so far: Stage 1.5 approved Stage 2; Stage 2 approved Stage 3;
 Stage 3 approved Stage 4 scoping; the Stage 4 plan was approved with
@@ -1131,3 +1131,236 @@ chain scaffolding and the reads/writes funnels miran.ir already
 builds are exactly their input, and the borrow-region corner the
 gate flagged (loans keyed by creation stmt) fits the same row-set
 pattern as the moved fields.
+
+## Stage 4, slice 4e-3: iterator invalidation + borrow conflicts — the analyses complete
+
+miran.ir now ports ALL FOUR of analysis.rs's analyses: ii_run
+(check_iterator_invalidation + loop_member_blocks, IR0502) and bc_run
+(check_borrow_conflicts + collect_reads_of + live_region +
+creation_block_of/creation_stmt_of + conflicting_access +
+emit_borrow_conflict, IR0503) join di_run/pm_run in analyze()'s
+per-function emission order (0390 < 0384-MIR < 0502 < 0503,
+functions before main — exactly analysis.rs::analyze's loop). The
+reachability walks are fresh bool[] sets per walk (Rust's fresh
+BTreeSets): reach_fwd pops a block stack pushing the terminator's
+targets (Goto one, Branch both), reach_bwd seeds from the use blocks
+and walks preds by inline succ_has scans (order-independent set
+semantics). The loans are parallel row arrays with each loan's
+use-block set as a row of a flat loans x blocks bool matrix.
+
+The behaviors pinned by the battery (each one probed against the
+oracle first — several read like bugs and are ported verbatim):
+
+- IR0502's loop membership, read carefully, keeps EVERY block
+  forward-reachable from a header (any such block's backward walk
+  hits the header as a pred through the entry path), so a write
+  AFTER the loop still reports. The Rust comment's narrower
+  "cycle through the header" reading does not match the code; the
+  port replicates the code.
+- Only SetField ("a field of") / SetIndex ("an element of") / Drop
+  ("the whole") count as writes, keyed on the write place's ROOT.
+  Call-shaped mutations (table.insert) are not writes; plain Assign
+  is not a write; a NESTED projection write (`r.prof.name = 1`)
+  lowers through a temp (`t = r.prof; t.name = 1`) and roots at the
+  temp — shielded, nothing reports; unreachable blocks are never
+  forward-reachable from the header and never report.
+- Per block, only the FIRST fully-qualifying snapshot (DeepCopy into
+  a Local off a place, GetIndexed somewhere) runs the write scan —
+  a snapshot nobody indexes is skipped and the scan moves on (the
+  plain `copy(x)` builtin lowers to a Call and never qualifies; only
+  the ipairs/pairs snapshot is a DeepCopy). Two loops over one
+  source each scan the writes — the same write reports TWICE
+  (sequential and nested shapes both pinned).
+- IR0503's loans require a user-local source root and a read of the
+  snapshot; the live region is fwd(creation block) ∩ bwd(use blocks)
+  at block granularity, refined per-statement only inside the
+  creation block (from the creating DeepCopy onward). Inside the
+  loop everything is live (the back edge keeps the header's
+  GetIndex reachable), after the loop nothing is (post-loop blocks
+  cannot reach a use block) — "borrows end at the last use" at block
+  granularity. Conflicts are ONLY `Assign{ value: Move(place
+  exactly Local(src)) }`: a consume-mode CALL argument's Move lives
+  in the Call's arg list and does NOT conflict, Drop is left to
+  IR0502, Copy reads never conflict. Nested loops over one source
+  make a move between the inner loop and the outer back edge live
+  for BOTH loans — two IR0503s, loans processed in creation order.
+- The slot-aliasing quirk extends to both codes: a Global-rooted
+  source's slot id names a local of the CURRENT function, so a
+  global iterated inside a function can report under a local's name
+  (pinned). Main-chunk shadowing (`local xs` inside the loop body)
+  re-binds the hoisted global slot, so moving the inner name moves
+  the loan's source (pinned).
+- The phantom rule now covers all four MIR codes: a double
+  `sink = xs` in one block trips the 4f moveck (the oracle never
+  lowers) while the .ir side reports two IR0503s that must be
+  dropped on both sides — the battery carries the shape for 0502
+  and 0503, plus the phantom-rule blind-spot check (an extra .ir
+  block over a CLEAN oracle front end must still diverge).
+
+The harness (stage4.rs) widens with the slice: keep_implemented_stderr
+keeps IR0502 and IR0503 in full (subject to the same phantom drop),
+so what remains filtered is exactly IR0382 + IR0384's HIR half
+("was already moved" — 4f's moveck) + the never-emitted IR0510; the
+`oracle_all_handover` rule narrows to 4f-only errors. The battery is
+44 cases with per-case must/must-not assertions (a code listed twice
+requires two blocks — the no-dedup double reports), the UI corpus
+counter pins IR0502 and IR0503 on the real memory/ files
+(iterate-and-mutate, borrow-conflict-move), and the mutation check
+tampers six shapes of the oracle's stderr plus the phantom blind
+spot. irc's handover set shrinks to IR0382 + IR0510: the four
+MIR-analysis codes are matched against the front end, and the
+phantom rule accepts all four as droppable leftovers (unit-tested
+for 0502/0503 both ways).
+
+Quick mode: the stage4 suite runs REDUCED by default — 12 fuzz cases
+per generator instead of 60, and the two slowest self-source runs
+(diff_mir_self_source, diff_analyzer_on_itself) skipped with a note.
+STAGE4_FULL=1 restores the full run; the full run is the gate that
+must pass before a slice's final commit (quick mode is for
+inner-loop development only).
+
+Measured (this container — 2 cores, so wall times are ~2-3x the
+4e-2 container's; the .ir line counts first):
+
+- miran.ir 1,468 lines (+497 for the pair; analysis.rs's ii+bc share
+  is 332/824 = 40%, so the pro-rata expectation from 4e-2's ratio
+  was ~800 — the port is 38% UNDER, inside the 50% rule; all of 4e:
+  mir.ir 2,738 + miran.ir 1,468 = 4,206 lines against the plan's
+  ~4,400, on target).
+- the self-hosting source (compiler/analyze.ir + graph) through
+  mir-driver: 25.17 s native best-of-3 (25.1 s at 4e-2 — the two new
+  analyses are ~free: the compiler sources hold few ipairs loops);
+  through check-driver 26.06 s (25.9 s at 4e-2).
+- parser.ir (clean mid-size) through mir-driver: 7.30 s native
+  (7.34 s at 4e-2).
+- analyze.rs (106 KB, front-end errors — the CLI's gate keeps the
+  MIR half closed, so the analyses never run): 1.68 s native through
+  the .ir check-driver (ir check itself: 1.63 s at 4e-2).
+- interpreter steps (minimal passing --max-steps, bisected to 2%;
+  --max-depth 16384 like the harness): the self-hosting source
+  through mir-driver ~528.48M (MIR interp; ~528M at 4e-2 — the pair
+  adds under 2%) / ~385.88M (tree interp; "under 600M" at 4e-2, now
+  an exact bisection); analyze.rs through check-driver ~29.88M (MIR)
+  / ~30.93M (tree) — identical to 4e-2's ~29M/~30M (the analyses
+  never run there).
+- the stage4 suite: 28 tests, all green in BOTH modes this slice —
+  2,667 s quick / 3,003 s with STAGE4_FULL=1 on this 2-core
+  container (the 4e-2 container's 666 s was a bigger machine;
+  per-test spot checks confirm no regression: diff_mir_ui_corpus
+  268 s vs 261 s pre-change). The milestone suite: 6 tests, 307 s.
+
+## Stage 4, slice 4f: move checks and parameter modes — Stage 4 complete
+
+Files: compiler/analyze.ir 4,354 -> 5,185 lines (the moved sets, the
+mode scans, the moveck walk, the --show-modes dump, the param-row
+memo), tests/selfhost/check-driver.ir +24 (--show-modes, the
+modes-before-lowering snapshot), crates/ir-driver/src/irc.rs rewritten
+(no handover), tests/stage4.rs (the unfiltered comparison, the 43-case
+4f battery, the 4f mutation checks), tests/stage4_milestone.rs
+(reworked to the pass-through wrapper).
+
+The port, arm for arm from analyze.rs:
+- **The moved sets** (`mv_name/mv_file/mv_lo/mv_hi` + `mv_nrows`):
+  Rust's `Scope { names, moved }` carries one moved BTreeMap per
+  scope, so the rows share the scope rows' frame LIFETIME — a second
+  boundary stack `mv_fr` pushed and popped in lockstep with `an.fr`
+  (sc_push/sc_pop, the begin_* resets, the two local-fn save/restore
+  sites). The merged frame 1's virtual top run counts as DECLARING in
+  is_moved (the clone's one map), and the clone's empty moved map is
+  the empty base mv frame. mark_moved overwrites in the innermost
+  frame only; unmark removes from the innermost only; is_moved walks
+  innermost-first with the shadowing stop at a declaring scope.
+- **The modes**: `an.scan_mode` is Rust's `&mut Mode`; compute_modes
+  scans the callee's body once per param and is RECOMPUTED at every
+  consume-relevant call site (check_arg_modes in check_user_call and
+  on method receivers as argument 0, and moveck_expr_reads' Call
+  case); infer_fn_modes stores Vec<Mode>-shaped rows (fnm_start +
+  fnm_mode, overwritten in place across rounds). modes_lines is the
+  --show-modes dump (zero-param functions print a header + an empty
+  line, Rust's println over the empty join).
+- **The moveck**: moveck_fn/block/stmt/expr_reads with the
+  resolution-table callee_of (NsFunc "" -> fid, NsFunc "ns.m" ->
+  find_ns_func, Local/Global of Func type), IR0382 and IR0384-HIR in
+  emission order, wired into the rounds exactly (functions: check,
+  moveck, modes, ret-collect; main: check then moveck_block; the
+  local-fn re-declare path re-checks without moveck — so a local
+  function's moveck diagnostics only ever exist in the DISCARDED C0
+  round; its modes survive on the FnInfo).
+
+The quirks the battery pins (all Rust's behavior, verified against
+the oracle first): consume-mode call arguments report on THEMSELVES
+(the Call case marks the args before read-checking them; f(x, x)
+reports twice with both "moved here" spans on the second argument);
+drop marks copy types too; a branch's move persists into the sibling
+arm and past the join (moveck pushes no frames); the method-sugar
+receiver never reports (Rust's MethodCall arm is a dead if-let);
+function BODY locals are invisible to moveck (their scope frames die
+with check_block — only params and main-chunk globals are
+checkable); the block-TRAILING return is never moveck'd (only
+Stmt::Return is, and it takes dead code after it to even parse as
+one); `local x = x` revives; indexed assignments are not escapes and
+compound targets are not mutations (only direct `t[k]`/`t.f` bases
+mutate, and only table constructors and returns escape); a
+consume-mode param of copy type never moves its argument; the
+inner-block shape reports IR0101 only (the lookup guard suppresses
+the IR0382 cascade).
+
+The driver hit the language's own move semantics for the first time:
+`MIR.lower_program(an, p)` CONSUMES the analysis record (its params
+are consume-mode), so the --show-modes text must be derived (and
+copied out — strings are copies) BEFORE the MIR block. The tree
+interpreter tolerated the read-after-move; the MIR interpreter and
+the native tier enforce it (runtime IR0382) — found by the 30-case
+hand differential before any harness code was written.
+
+The harness: the LAST carve-outs are gone. keep_implemented_stderr,
+the IR0384 message split, the phantom rule and the MIR handover
+special-case in diff_mir_case_at are deleted; the comparison is the
+full stdout (resolve + types + modes, the two oracle runs
+concatenated), the full stderr and the exit codes; oracle types runs
+always carry --show-modes. The 43-case battery asserts must/must-not
+on the codes AND the modes lines before the three-tier byte
+comparison, plus the fid-order check; the corpus counter adds IR0382;
+the 4f mutation checks tamper the stderr (the IR0382 help/secondary
+label, the IR0384 message, a dropped block, the summary) and the
+stdout (a flipped modes line, the dropped header, a dropped param).
+The 4e-3 battery's phantom cases now assert the SYMMETRY (both sides
+report IR0382, neither lowers). The one remaining text divergence is
+platform-deep: the module ENOENT message is hardcoded to Linux's
+wording on the .ir side (matches this container's Rust io::Error).
+
+`irc check` is now the fully self-hosted checker: no Rust invocation,
+no merge, no phantom rule; stdout sliced per --emit/--show-modes,
+stderr verbatim, the wrapper guarding exit-code consistency and dump
+shapes. The milestone suite reworks with it (--show-modes end to end
+including the error-denied print, the moveck-only case failing on
+the front end itself, stub checks for the wrapper's own guards).
+
+Performance: 4f initially took the self-check to 41.4 s native (from
+25.17 s at 4e-3) — fn_params_of walked the WHOLE local store per
+call, and 4f asks at every call node (twice) — O(call sites x all
+locals). Params are immutable once a fn exists (hoist_params runs at
+fn_push, before any call site can resolve to it), so the walk is now
+memoized per fn (fpc_start/fpc_rows, the fnm_start pattern):
+20.7 s — under 4e-3's number, since the memo also serves the
+pre-existing callers. analyze.rs through the whole check: 1.68 s
+native (front end + moveck + modes + dumps + render); lex+parse only
+0.92 s. The Rust oracle does the same self-check in 0.39 s — the
+.ir/Rust ratio is ~53x here (the .ir side pays the same
+mode-recomputation asymptotics Rust does; only the per-op cost
+differs).
+
+4f numbers (this container; bisected with --max-steps like every
+slice):
+
+- interpreter steps (minimal passing --max-steps, bisected; the memo
+  shows here too — both counts are BELOW 4e-3's despite 4f adding the
+  moveck/mode passes): the self-hosting source ~270.7M (tree; 4e-3
+  ~385.9M) / ~384.0M (MIR interp; 4e-3 ~528.5M); analyze.rs ~30.6M
+  (tree) / ~29.4M (MIR) (4e-3: ~30.9M / ~29.9M).
+
+- the stage4 suite: 30 tests green in quick mode (507 s) AND in full
+  mode (STAGE4_FULL=1: 783 s — 4e-3's full run was 3,003 s on the
+  same 2-core container; the param-row memo shows here too, the
+  self-source pipelines all run the analyzer); the milestone suite 6
+  tests (107 s). cargo test --workspace: 29 suites green.

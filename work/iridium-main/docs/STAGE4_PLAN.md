@@ -291,8 +291,16 @@ moves (IR0384-MIR) over the mir.ir arena, run by both drivers behind
 the CLI's clean-front-end gate; the harness filter keeps both codes
 in full (IR0384 split by message) with the phantom rule, a 31-case
 battery with must/must-not assertions, a corpus split-counter and
-mutation checks; irc's handover shrinks to 4f/4e-3. 4e-3
-(iterator invalidation + borrow conflicts) remains Rust-side.] Oracle: `--emit=mir` byte-diff (catches divergence before
+mutation checks; irc's handover shrinks to 4f/4e-3. 4e-3 BANKED —
+miran.ir grows to 1,468 lines (+497): iterator invalidation (IR0502)
++ borrow conflicts (IR0503) over the same arena, all four analyses
+of analysis.rs now self-hosted in emission order; the harness keeps
+both codes in full (the phantom rule now covers all four MIR codes;
+what remains filtered is IR0382 + IR0384's HIR half + the
+never-emitted IR0510), a 44-case battery, corpus counters for both
+codes and mutation checks; irc's handover shrinks to IR0382 + IR0510;
+stage4.rs gains a quick mode (STAGE4_FULL=1 for the full run). All
+of 4e: 4,206 .ir lines against the plan's ~4,400. 4e is COMPLETE.] Oracle: `--emit=mir` byte-diff (catches divergence before
 diagnostics do) + rendered stderr + the memory/ UI battery + new cases
 (uninitialized-in-branch, partial move + reinit, projection chains,
 mutate-during-iteration variants, move-while-borrowed, post-break
@@ -305,6 +313,18 @@ sides).
 -mode call-site moves, find_param_use_span. Oracle: `--show-modes`
 text + stderr diff. Acceptance: the memory/ UI battery + move-via-
 call-arg, copy-avoids-move, double-drop cases.
+[STATUS: 4f BANKED — analyze.ir 4,354 → 5,185 lines (+831 net vs the
+plan's ~600, +39%, inside the 50% rule; the driver +24). The moved
+sets, the mode scans, the moveck walk and the --show-modes dump are
+ported arm for arm; the harness's LAST carve-outs (IR0382, IR0384's
+HIR half, the never-emitted IR0510) and the phantom rule are deleted
+— the full stdout (resolve + types + modes), stderr and exit codes
+compare byte for byte on all three tiers; a 43-case battery with
+must/must-not on codes AND modes lines plus the mutation checks; irc
+check runs the whole of ir check with NO handover. One port-side
+perf unit: the per-fn param-row memo (the self-check 41.4 s → 20.7 s
+native). Stage 4 COMPLETE — docs/STAGE4_DONE.md, tag
+selfhost-stage4-done.]
 
 Totals: ~11,200 lines of .ir (vs Stage 3's 2,631 — a 4.3× stage), plus
 ~1,200 lines of Rust harness/dumps/batteries, an estimated 18–24

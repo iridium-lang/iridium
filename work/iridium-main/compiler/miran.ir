@@ -1,12 +1,13 @@
--- compiler/miran.ir — Stage 4 (slice 4e-2): the MIR ownership
--- analyses, self-hosted.
+-- compiler/miran.ir — Stage 4 (slices 4e-2 + 4e-3): the MIR
+-- ownership analyses, self-hosted.
 --
--- Port of the FIRST TWO analyses of crates/ir-mir/src/analysis.rs over
--- the arena compiler/mir.ir produces: definite initialization
--- (check_definite_init, IR0390) and partial moves (check_partial_moves
--- + emit_partial, the MIR half of IR0384). The other two analyses
--- (IR0502 iterator invalidation, IR0503 borrow conflicts) are slice
--- 4e-3 and stay on the Rust side.
+-- Port of crates/ir-mir/src/analysis.rs over the arena compiler/mir.ir
+-- produces: definite initialization (check_definite_init, IR0390) and
+-- partial moves (check_partial_moves + emit_partial, the MIR half of
+-- IR0384) since 4e-2; iterator invalidation (check_iterator_invalidation
+-- + loop_member_blocks, IR0502) and borrow conflicts
+-- (check_borrow_conflicts + collect_reads_of + live_region, IR0503)
+-- since 4e-3. All four analyses of analysis.rs::analyze are ported.
 --
 --   local MIRAN = require("./compiler/miran")
 --   local lc = MIR.lower_program(an, p)   -- the lowering context
@@ -21,9 +22,9 @@
 -- the front end was clean (the caller's gate, main.rs:394), and the
 -- diagnostics append after every HIR diagnostic, per function in
 -- mf-row order (HIR fid order, then the main chunk last — mir.ir's
--- lower_program order), definite-init before partial-moves within a
--- function — exactly analysis.rs::analyze's loop with the two 4e-3
--- calls removed.
+-- lower_program order), definite-init before partial-moves before
+-- iterator-invalidation before borrow-conflicts within a function —
+-- exactly analysis.rs::analyze's loop.
 --
 -- Faithfulness notes (each shape is pinned by the 4e-2 battery in
 -- tests/stage4.rs; the port replicates analysis.rs statement by
@@ -80,16 +81,67 @@
 --     decl-then-move-sites (sites in sorted field order, only for
 --     fields still in the moved set, the LATEST site per field), help
 --     names the FIRST sorted field.
+--   * IR0502 scans blocks in id order and, per block, statements in
+--     order; a DeepCopy whose base is a place and whose place is a
+--     Local QUALIFIES, a snapshot nobody GetIndexes is SKIPPED (the
+--     scan moves to the next statement — the plain-copy() shape; note
+--     the builtin copy(x) lowers to a Call, so only the ipairs/pairs
+--     snapshot ever qualifies), and the first qualifying snapshot in
+--     a block runs the write scan and ends that block's scan (the
+--     Rust `break`) — a block with two qualifying DeepCopys processes
+--     only the first. The loop-membership rule, ported literally:
+--     from each header (a block GetIndexing the snapshot) take the
+--     forward-reachable set, then keep every member whose backward
+--     walk hits the header as a predecessor — which, because any
+--     block forward-reachable from the header has the header (or a
+--     successor of it) among its ancestors' preds, is in practice
+--     EVERY forward-reachable block: a write AFTER the loop still
+--     reports (the pinned `write-after-loop` battery case; the
+--     Rust comment's narrower reading does not match the code).
+--     Writes are exactly SetField ("a field of"), SetIndex ("an
+--     element of") and Drop ("the whole") whose PLACE ROOT equals the
+--     source root — Call-shaped mutations (table.insert) are not
+--     writes, plain Assign is not a write, unreachable blocks are
+--     never forward-reachable from the header and never report. The
+--     write scan reports every matching statement in ascending
+--     (block, stmt) order, and a second qualifying snapshot in
+--     another block reports the same writes AGAIN (no dedup — the
+--     nested/sequential-loop double-report battery cases).
+--   * IR0503's loans come from the same DeepCopy shape plus
+--     is_user_local on the source root: the snapshot must be READ
+--     somewhere (collect_reads_of over exact Local(snap) reads —
+--     GetIndex bases, Assign values, call args alike). The live
+--     region is fwd(from the creation block) INTERSECTED with
+--     bwd(from the use blocks) at block granularity, refined
+--     per-statement ONLY in the creation block (statements from the
+--     creating DeepCopy onward); inside the loop everything is live
+--     (the back edge keeps the header's use reachable), after the
+--     loop nothing is (post-loop blocks cannot reach a use block).
+--     Conflicts are ONLY `Assign{ value: Move(place EXACTLY
+--     Local(src)) }` — a consuming CALL argument (whose Move lives in
+--     the Call's arg list, not an Assign) does NOT conflict, Drop is
+--     left to IR0502, Copy reads never conflict. Every conflicting
+--     statement emits its own IR0503; with nested loops over one
+--     source a move between the inner loop and the outer back edge
+--     is live for BOTH loans and reports twice (loans are processed
+--     in creation order). The global-aliasing quirk applies to both
+--     codes: a Global-rooted source's slot id indexes the CURRENT
+--     function's slot table for the name (and is_user_local), so a
+--     global iterated inside a function can be reported under a
+--     local's name (the pinned case).
 --
 -- Data layout: no maps. The dataflow state is a pre-grown flat
 -- blocks x slots bool matrix (row = block, index b*nslots + slot +
 -- 1) plus per-block done flags for the Option tri-state; the moved
 -- fields and move sites are small parallel row arrays reset by count
--- at each block. The mir/an records are only read through
--- projections, and every helper takes plain arrays and ints — the
--- moveck discipline mir.ir documents (a bare field read of a record
--- moves the field; a whole-record use later in the same block would
--- be IR0384 on this very file).
+-- at each block; the reachability sets of 4e-3 are per-walk bool
+-- arrays grown to the block count (fresh per walk, like Rust's fresh
+-- BTreeSets), the loans are parallel row arrays with the use-block
+-- sets as a flat loans x blocks bool matrix. The mir/an records are
+-- only read through projections, and every helper takes plain arrays
+-- and ints — the moveck discipline mir.ir documents (a bare field
+-- read of a record moves the field; a whole-record use later in the
+-- same block would be IR0384 on this very file).
 
 local MI = require("./mir")
 local P = require("./parser")
@@ -405,6 +457,87 @@ function succ_has(m, mf: int, pb: int, b: int): bool
         return id_at(m.bk_then, row) == b or id_at(m.bk_else, row) == b
     end
     return false
+end
+
+-- Is this place row EXACTLY Local(slot) (lib.rs's root_is_local_to)?
+function place_is_local_slot(m, row: int, slot: int): bool
+    return id_at(m.pl_kind, row) == PL_LOCAL and id_at(m.pl_slot, row) == slot
+end
+
+-- ---------------------------------------------------------------------------
+-- Reachability walks (4e-3: analysis.rs's BTreeSet stacks, as bool[]
+-- indexed by within-mf block id + 1; each walk uses fresh arrays, like
+-- Rust's fresh sets)
+-- ---------------------------------------------------------------------------
+
+-- Forward reachability from block `from` (Rust: stack.pop + insert +
+-- push succs). Marks seen[b+1] for every block reachable, `from`
+-- included. stack is a reused int[] row buffer (cleared by count).
+function reach_fwd(m, mf: int, from: int, nblk: int, seen: bool[], stack: int[])
+    bgrow(seen, nblk)
+    local i = 1
+    while i <= nblk do
+        seen[i] = false
+        i += 1
+    end
+    local sn = 0
+    sn += 1
+    buf_set_int(stack, sn, from)
+    while sn > 0 do
+        local b = id_at(stack, sn)
+        sn -= 1
+        if not seen[b + 1] then
+            seen[b + 1] = true
+            local row = id_at(m.mf_blk_start, mf) + b
+            local t = id_at(m.bk_term, row)
+            if t == MI.TM_GOTO then
+                sn += 1
+                buf_set_int(stack, sn, id_at(m.bk_goto, row))
+            elseif t == MI.TM_BRANCH then
+                sn += 1
+                buf_set_int(stack, sn, id_at(m.bk_then, row))
+                sn += 1
+                buf_set_int(stack, sn, id_at(m.bk_else, row))
+            end
+        end
+    end
+end
+
+-- Backward reachability from the marked seed blocks (Rust: preds
+-- walks — preds(x) scans blocks in id order; the resulting SET is
+-- order-independent, so the port checks succ_has inline). Marks
+-- seen[b+1] for every block that can reach a seed, seeds included.
+function reach_bwd(m, mf: int, seeds: bool[], nblk: int, seen: bool[], stack: int[])
+    bgrow(seen, nblk)
+    local i = 1
+    while i <= nblk do
+        seen[i] = false
+        i += 1
+    end
+    local sn = 0
+    i = 1
+    while i <= nblk do
+        if seeds[i] then
+            sn += 1
+            buf_set_int(stack, sn, i - 1)
+        end
+        i += 1
+    end
+    while sn > 0 do
+        local b = id_at(stack, sn)
+        sn -= 1
+        if not seen[b + 1] then
+            seen[b + 1] = true
+            local pb = 0
+            while pb < nblk do
+                if succ_has(m, mf, pb, b) then
+                    sn += 1
+                    buf_set_int(stack, sn, pb)
+                end
+                pb += 1
+            end
+        end
+    end
 end
 
 -- ---------------------------------------------------------------------------
@@ -925,14 +1058,354 @@ function pm_run(m, t, mf: int, heads: int[], nxt: int[], first: int, nblk: int, 
 end
 
 -- ---------------------------------------------------------------------------
--- analyze (analysis.rs:33-42, the two 4e-3 analyses removed)
+-- IR0502 iterator invalidation (analysis.rs:614-746)
 -- ---------------------------------------------------------------------------
 
--- Run both analyses over the whole program; returns diag records in
--- emission order. The mf rows are visited in order (fid order, then
--- main), definite-init before partial-moves per function. lc is the
--- lowering context (mir.ir's lower_program return); the ty arena is
--- lc.an.t — lowering consumed the raw analyzer record.
+-- loop_member_blocks (analysis.rs:700-746): uses_head[] marks the
+-- header blocks; members[] receives the result (both bool[] indexed by
+-- within-mf block id + 1, pre-grown to nblk).
+function ii_loop_members(m, mf: int, nblk: int, uses_head: bool[], members: bool[])
+    local seen: bool[] = { }
+    local bs: bool[] = { }
+    local stack: int[] = { }
+    local st2: int[] = { }
+    local h = 0
+    while h < nblk do
+        if uses_head[h + 1] then
+            -- forward reachability from h
+            reach_fwd(m, mf, h, nblk, seen, stack)
+            -- every seen block whose backward walk hits h as a pred
+            local b = 0
+            while b < nblk do
+                if seen[b + 1] then
+                    if b == h then
+                        members[h + 1] = true
+                    else
+                        -- backward reachability from b (fresh bs
+                        -- walk; Rust walks the full set — the early
+                        -- exit on hits is result-identical, hits is
+                        -- monotone)
+                        bgrow(bs, nblk)
+                        local i = 1
+                        while i <= nblk do
+                            bs[i] = false
+                            i += 1
+                        end
+                        local sn = 0
+                        sn += 1
+                        buf_set_int(st2, sn, b)
+                        local hits = false
+                        while sn > 0 and not hits do
+                            local x = id_at(st2, sn)
+                            sn -= 1
+                            if not bs[x + 1] then
+                                bs[x + 1] = true
+                                local pb = 0
+                                while pb < nblk do
+                                    if succ_has(m, mf, pb, x) then
+                                        if pb == h then
+                                            hits = true
+                                        end
+                                        sn += 1
+                                        buf_set_int(st2, sn, pb)
+                                    end
+                                    pb += 1
+                                end
+                            end
+                        end
+                        if hits then
+                            members[b + 1] = true
+                        end
+                    end
+                end
+                b += 1
+            end
+        end
+        h += 1
+    end
+end
+
+-- check_iterator_invalidation (analysis.rs:626-697). Per block, per
+-- statement: the first qualifying snapshot (DeepCopy into a Local off
+-- a place, GetIndexed somewhere) runs the write scan and ends the
+-- block's statement scan; non-qualifying DeepCopys are skipped to the
+-- next statement.
+function ii_run(m, mf: int, heads: int[], nxt: int[], first: int, nblk: int, out)
+    local uses_head: bool[] = { }
+    local members: bool[] = { }
+    local b = 0
+    while b < nblk do
+        local node = id_at(heads, b + 1)
+        local broke = false
+        while node ~= 0 and not broke do
+            local srow = first + node - 1
+            if id_at(m.st_kind, srow) == ST_DEEPCOPY then
+                local basep = op_place(m, id_at(m.st_value, srow))
+                if basep ~= 0 then
+                    local prow = id_at(m.st_place, srow)
+                    if id_at(m.pl_kind, prow) == PL_LOCAL then
+                        local snap = id_at(m.pl_slot, prow)
+                        local src_root = place_root(m, basep)
+                        -- the blocks that GetIndex the snapshot
+                        bgrow(uses_head, nblk)
+                        local i = 1
+                        while i <= nblk do
+                            uses_head[i] = false
+                            i += 1
+                        end
+                        local any_use = false
+                        local ub = 0
+                        while ub < nblk do
+                            local un = id_at(heads, ub + 1)
+                            while un ~= 0 do
+                                local urow = first + un - 1
+                                if id_at(m.st_kind, urow) == ST_GETINDEX then
+                                    if place_is_local_slot(m, id_at(m.st_base, urow), snap) then
+                                        uses_head[ub + 1] = true
+                                        any_use = true
+                                    end
+                                end
+                                un = id_at(nxt, un)
+                            end
+                            ub += 1
+                        end
+                        if any_use then
+                            -- loop-body membership from the header set
+                            bgrow(members, nblk)
+                            local i2 = 1
+                            while i2 <= nblk do
+                                members[i2] = false
+                                i2 += 1
+                            end
+                            ii_loop_members(m, mf, nblk, uses_head, members)
+                            -- writes to the source root inside member
+                            -- blocks, ascending (block, stmt)
+                            local lb = 0
+                            while lb < nblk do
+                                if members[lb + 1] then
+                                    local wn = id_at(heads, lb + 1)
+                                    while wn ~= 0 do
+                                        local wrow = first + wn - 1
+                                        local wk = id_at(m.st_kind, wrow)
+                                        if wk == ST_SETFIELD or wk == ST_SETINDEX or wk == ST_DROP then
+                                            local wplace
+                                            local what
+                                            if wk == ST_DROP then
+                                                wplace = id_at(m.st_place, wrow)
+                                                what = "the whole"
+                                            else
+                                                wplace = id_at(m.st_base, wrow)
+                                                if wk == ST_SETFIELD then
+                                                    what = "a field of"
+                                                else
+                                                    what = "an element of"
+                                                end
+                                            end
+                                            if place_root(m, wplace) == src_root then
+                                                local name = slot_name(m, mf, src_root)
+                                                local d = diag.error(
+                                                    "IR0502",
+                                                    "`" .. name .. "` is changed while the loop is still reading it (" .. what .. " `" .. name .. "`)",
+                                                    id_at(m.st_file, wrow), id_at(m.st_lo, wrow), id_at(m.st_hi, wrow))
+                                                diag.label(d, "changed here, inside the loop")
+                                                diag.secondary(d, id_at(m.st_file, srow), id_at(m.st_lo, srow), id_at(m.st_hi, srow), "the loop reads `" .. name .. "` from here")
+                                                table.insert(out, d)
+                                            end
+                                        end
+                                        wn = id_at(nxt, wn)
+                                    end
+                                end
+                                lb += 1
+                            end
+                            -- the Rust `break`: this block's scan ends
+                            -- after the first fully-qualifying snapshot
+                            broke = true
+                        end
+                    end
+                end
+            end
+            if not broke then
+                node = id_at(nxt, node)
+            end
+        end
+        b += 1
+    end
+end
+
+-- ---------------------------------------------------------------------------
+-- IR0503 borrow conflicts (analysis.rs:414-612)
+-- ---------------------------------------------------------------------------
+
+-- check_borrow_conflicts + collect_reads_of + live_region +
+-- creation_block_of/creation_stmt_of + conflicting_access +
+-- emit_borrow_conflict. The loans are parallel row arrays; each loan's
+-- use-block set is a row in a flat loans x blocks bool matrix
+-- (ln_uses, row (li-1)*nblk + b + 1).
+function bc_run(m, mf: int, heads: int[], nxt: int[], first: int, nblk: int, out)
+    -- 1. collect loans: DeepCopy off a user local into a Local
+    --    snapshot that is read somewhere
+    local ln_snap: int[] = { }
+    local ln_src: int[] = { }
+    local ln_cfile: int[] = { }
+    local ln_clo: int[] = { }
+    local ln_chi: int[] = { }
+    local ln_uses: bool[] = { }
+    local ln_n = 0
+    local rbuf: int[] = { }
+    local b = 0
+    while b < nblk do
+        local node = id_at(heads, b + 1)
+        while node ~= 0 do
+            local srow = first + node - 1
+            if id_at(m.st_kind, srow) == ST_DEEPCOPY then
+                local basep = op_place(m, id_at(m.st_value, srow))
+                if basep ~= 0 then
+                    local root = place_root(m, basep)
+                    if is_user_local(m, mf, root) then
+                        local prow = id_at(m.st_place, srow)
+                        if id_at(m.pl_kind, prow) == PL_LOCAL then
+                            local snap = id_at(m.pl_slot, prow)
+                            -- collect_reads_of(snap): the blocks that
+                            -- read the snapshot (exact Local(snap)
+                            -- reads, in statement order)
+                            local useblocks: bool[] = { }
+                            bgrow(useblocks, nblk)
+                            local any_use = false
+                            local ub = 0
+                            while ub < nblk do
+                                local un = id_at(heads, ub + 1)
+                                while un ~= 0 do
+                                    local urow = first + un - 1
+                                    local rn = stmt_reads(m, urow, rbuf)
+                                    local ri = 1
+                                    while ri <= rn do
+                                        if place_is_local_slot(m, id_at(rbuf, ri), snap) then
+                                            useblocks[ub + 1] = true
+                                            any_use = true
+                                        end
+                                        ri += 1
+                                    end
+                                    un = id_at(nxt, un)
+                                end
+                                ub += 1
+                            end
+                            if any_use then
+                                ln_n += 1
+                                buf_set_int(ln_snap, ln_n, snap)
+                                buf_set_int(ln_src, ln_n, root)
+                                buf_set_int(ln_cfile, ln_n, id_at(m.st_file, srow))
+                                buf_set_int(ln_clo, ln_n, id_at(m.st_lo, srow))
+                                buf_set_int(ln_chi, ln_n, id_at(m.st_hi, srow))
+                                bgrow(ln_uses, ln_n * nblk)
+                                local i = 1
+                                while i <= nblk do
+                                    ln_uses[(ln_n - 1) * nblk + i] = useblocks[i]
+                                    i += 1
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            node = id_at(nxt, node)
+        end
+        b += 1
+    end
+    if ln_n == 0 then
+        return
+    end
+
+    -- 2. per loan: the live region and its conflicts
+    local fwd: bool[] = { }
+    local bwd: bool[] = { }
+    local seeds: bool[] = { }
+    local stack: int[] = { }
+    local li = 1
+    while li <= ln_n do
+        local snap = id_at(ln_snap, li)
+        local src = id_at(ln_src, li)
+        -- creation block/stmt: the first DeepCopy whose place is
+        -- exactly Local(snap) (blocks in order, statements in order)
+        local cblk = 0
+        local cstmt = 0
+        local found = false
+        local cb = 0
+        while cb < nblk and not found do
+            local cn = id_at(heads, cb + 1)
+            local si = 0
+            while cn ~= 0 and not found do
+                local crow = first + cn - 1
+                if id_at(m.st_kind, crow) == ST_DEEPCOPY then
+                    if place_is_local_slot(m, id_at(m.st_place, crow), snap) then
+                        cblk = cb
+                        cstmt = si
+                        found = true
+                    end
+                end
+                si += 1
+                cn = id_at(nxt, cn)
+            end
+            cb += 1
+        end
+        -- fwd from the creation block, bwd from the use blocks
+        reach_fwd(m, mf, cblk, nblk, fwd, stack)
+        bgrow(seeds, nblk)
+        local i = 1
+        while i <= nblk do
+            seeds[i] = ln_uses[(li - 1) * nblk + i]
+            i += 1
+        end
+        reach_bwd(m, mf, seeds, nblk, bwd, stack)
+        -- live points in (block asc, stmt asc) order; only statements
+        -- from the creation onward count inside the creation block
+        local lb = 0
+        while lb < nblk do
+            if fwd[lb + 1] and bwd[lb + 1] then
+                local si = 0
+                local node = id_at(heads, lb + 1)
+                while node ~= 0 do
+                    local srow = first + node - 1
+                    if lb > cblk or (lb == cblk and si >= cstmt) then
+                        -- conflicting_access: an Assign whose value
+                        -- Moves the source local EXACTLY
+                        if id_at(m.st_kind, srow) == ST_ASSIGN then
+                            local vop = id_at(m.st_value, srow)
+                            if id_at(m.op_kind, vop) == MI.OP_MOVE then
+                                local vp = id_at(m.op_place, vop)
+                                if place_is_local_slot(m, vp, src) then
+                                    local name = slot_name(m, mf, src)
+                                    local d = diag.error(
+                                        "IR0503",
+                                        "`" .. name .. "` is moved while the loop is still reading it",
+                                        id_at(m.st_file, srow), id_at(m.st_lo, srow), id_at(m.st_hi, srow))
+                                    diag.label(d, "`" .. name .. "` is moved here, inside the iteration")
+                                    diag.secondary(d, id_at(ln_cfile, li), id_at(ln_clo, li), id_at(ln_chi, li), "the iteration borrows `" .. name .. "` from here")
+                                    diag.help(d, "finish the loop first, or iterate over a copy: `for i, v in ipairs(copy(" .. name .. ")) do`")
+                                    table.insert(out, d)
+                                end
+                            end
+                        end
+                    end
+                    si += 1
+                    node = id_at(nxt, node)
+                end
+            end
+            lb += 1
+        end
+        li += 1
+    end
+end
+
+-- ---------------------------------------------------------------------------
+-- analyze (analysis.rs:33-42, all four analyses)
+-- ---------------------------------------------------------------------------
+
+-- Run all four analyses over the whole program; returns diag records
+-- in emission order. The mf rows are visited in order (fid order, then
+-- main), definite-init before partial-moves before
+-- iterator-invalidation before borrow-conflicts per function. lc is
+-- the lowering context (mir.ir's lower_program return); the ty arena
+-- is lc.an.t — lowering consumed the raw analyzer record.
 function analyze(lc)
     local m = lc.m
     local t = lc.an.t
@@ -987,6 +1460,8 @@ function analyze(lc)
         end
         di_run(m, mf, heads, nxt, first, nblk, out)
         pm_run(m, t, mf, heads, nxt, first, nblk, out)
+        ii_run(m, mf, heads, nxt, first, nblk, out)
+        bc_run(m, mf, heads, nxt, first, nblk, out)
         mf += 1
     end
     return out

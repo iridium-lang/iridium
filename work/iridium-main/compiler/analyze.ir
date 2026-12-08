@@ -87,11 +87,11 @@
 --   * the IR0304 ipairs/pairs misuse shape (only `for ... in` may
 --     call it).
 --
--- Deliberately NOT here (later slices; the differential harness
--- filters them from the oracle side until they land):
---   * move/mode checks (4f: IR0382, IR0384-HIR, consume-mode call
---     sites) and the MIR analyses (4e: IR0390, IR0384-MIR, IR0502,
---     IR0503).
+-- Deliberately NOT here (Stage 5; the differential harness never
+-- compares them): the runtime re-emissions of IR03xx/IR04xx/IR06xx
+-- and the runtime-only codes (IR0601, IR0602, IR0603, IR0605,
+-- IR0620). The registered-but-never-emitted codes (IR0420, IR0421,
+-- IR0510, IRW01xx, IR0099) are not implemented on either side.
 --
 -- Fidelity notes (quirks of the Rust analyzer this port preserves):
 --   * Local functions start from an EMPTY scope (Rust's
@@ -407,6 +407,42 @@ function new_analyzer(p)
         -- exactly like Rust's Cx::narrow — the rounds never reset it.
         narrow = { },
 
+        -- the moved-out sets (4f, Rust's Scope.moved: one
+        -- BTreeMap<String, Span> per scope): rows of (name, move
+        -- span), framed exactly like the scope rows through the
+        -- parallel mv_fr boundary stack (pushed and popped with an.fr
+        -- at the same sites; the begin_* wholesale resets truncate).
+        -- Nothing iterates a moved map, so rows stay in mark order
+        -- within a frame (is_moved/mark/unmark are point lookups).
+        mv_name = { },
+        mv_file = { },
+        mv_lo = { },
+        mv_hi = { },
+        mv_nrows = 0,
+        mv_fr = { },
+
+        -- the parameter-mode store (4f, Rust's FnInfo.param_modes):
+        -- flat rows in fnm_mode, one start index per fn row (0 =
+        -- never inferred; fn_push appends the 0). The count is the
+        -- fn's param count, so later rounds overwrite in place —
+        -- Vec<Mode> assignment, rows never die.
+        fnm_mode = { },
+        fnm_start = { },
+
+        -- the per-fn param-row memo (see fn_params_of): flat rows in
+        -- fpc_rows, one start index per fn row (0 = not built)
+        fpc_rows = { },
+        fpc_start = { },
+
+        -- the mode-scan accumulator (Rust's &mut Mode walks the body
+        -- per parameter; no closures in .ir, so the slot lives here
+        -- between the scan helper calls) — 1 read / 2 mutate /
+        -- 3 consume
+        scan_mode = 0,
+
+        -- the --show-modes dump lines (4f's oracle surface)
+        mlines = { },
+
         -- the stdfn row of os.exit (the only never-returning callee
         -- the early-exit guard recognizes; computed once)
         std_os_exit = S.std_id("os", "exit"),
@@ -596,16 +632,22 @@ function sc_truncate_to(an, n: int)
     end
 end
 
--- Push a frame: rows above fr[#fr] become the new frame.
+-- Push a frame: rows above fr[#fr] become the new frame. The moved
+-- rows get their boundary at the same moment (the two stacks are
+-- pushed and popped in lockstep — #mv_fr == #fr always).
 function sc_push(an)
     table.insert(an.fr, an.sc_nrows)
+    table.insert(an.mv_fr, an.mv_nrows)
 end
 
--- Pop the innermost frame (truncate its rows away).
+-- Pop the innermost frame (truncate its rows away — both row sets).
 function sc_pop(an)
     local keep = P.id_at(an.fr, #an.fr)
+    local keep_mv = P.id_at(an.mv_fr, #an.mv_fr)
     table.remove(an.fr, #an.fr)
+    table.remove(an.mv_fr, #an.mv_fr)
     sc_truncate_to(an, keep)
+    mv_truncate_to(an, keep_mv)
 end
 
 -- Binary search over the sorted rows [flo..fhi]: the row whose
@@ -753,6 +795,110 @@ function lookup_global(an, name: string)
     return nil
 end
 
+-- ---------------------------------------------------------------------------
+-- The moved-out sets (4f): Rust's Scope { names, moved } carries one
+-- moved map per scope, so this second row set shares the scope rows'
+-- frame LIFETIME (mv_fr parallels an.fr push for push). Within a frame
+-- the rows are unordered — nothing iterates a moved map.
+-- ---------------------------------------------------------------------------
+
+-- Rust's Vec::truncate twin for the moved rows.
+function mv_truncate_to(an, n: int)
+    while an.mv_nrows > n do
+        table.remove(an.mv_name, an.mv_nrows)
+        table.remove(an.mv_file, an.mv_nrows)
+        table.remove(an.mv_lo, an.mv_nrows)
+        table.remove(an.mv_hi, an.mv_nrows)
+        an.mv_nrows -= 1
+    end
+end
+
+-- Rust's Cx::mark_moved: insert-or-overwrite into the INNERMOST
+-- frame's moved map (BTreeMap::insert — same-frame overwrite, never
+-- touching outer frames even when the name lives there).
+function mark_moved(an, name: string, file: int, lo: int, hi: int)
+    local flo = 1
+    local nfr = #an.mv_fr
+    if nfr > 0 then
+        flo = P.id_at(an.mv_fr, nfr) + 1
+    end
+    local i = an.mv_nrows
+    while i >= flo do
+        if sd_at(an.mv_name, i) == name then
+            an.mv_file[i] = file
+            an.mv_lo[i] = lo
+            an.mv_hi[i] = hi
+            return
+        end
+        i -= 1
+    end
+    table.insert(an.mv_name, name)
+    table.insert(an.mv_file, file)
+    table.insert(an.mv_lo, lo)
+    table.insert(an.mv_hi, hi)
+    an.mv_nrows += 1
+end
+
+-- Rust's Cx::unmark_moved: remove from the innermost frame only (a
+-- re-assignment or fresh binding revives the name).
+function unmark_moved(an, name: string)
+    local flo = 1
+    local nfr = #an.mv_fr
+    if nfr > 0 then
+        flo = P.id_at(an.mv_fr, nfr) + 1
+    end
+    local i = an.mv_nrows
+    while i >= flo do
+        if sd_at(an.mv_name, i) == name then
+            table.remove(an.mv_name, i)
+            table.remove(an.mv_file, i)
+            table.remove(an.mv_lo, i)
+            table.remove(an.mv_hi, i)
+            an.mv_nrows -= 1
+            return
+        end
+        i -= 1
+    end
+end
+
+-- Rust's Cx::is_moved: walk frames innermost-first; a moved mark in
+-- frame f wins, but a scope of frame f DECLARING the name shadows any
+-- outer mark (a fresh binding). The merged frame 1's virtual top run
+-- counts as declaring (the clone's one map). Returns the move-span
+-- record or nil (the record return comes first — the smap_get rule).
+function is_moved(an, name: string)
+    local f = #an.mv_fr
+    while f >= 1 do
+        local mlo = P.id_at(an.mv_fr, f) + 1
+        local mhi = an.mv_nrows
+        if f < #an.mv_fr then
+            mhi = P.id_at(an.mv_fr, f + 1)
+        end
+        local i = mhi
+        while i >= mlo do
+            if sd_at(an.mv_name, i) == name then
+                return { file = P.id_at(an.mv_file, i), lo = P.id_at(an.mv_lo, i), hi = P.id_at(an.mv_hi, i) }
+            end
+            i -= 1
+        end
+        local slo = P.id_at(an.fr, f) + 1
+        local shi = an.sc_nrows
+        if f < #an.fr then
+            shi = P.id_at(an.fr, f + 1)
+        end
+        if sc_find(an, name, slo, shi) ~= 0 then
+            return nil
+        end
+        if f == 1 and an.merge_top == 1 then
+            if sc_find(an, name, 1, an.top_rows) ~= 0 then
+                return nil
+            end
+        end
+        f -= 1
+    end
+    return nil
+end
+
 -- Reset the frame stack for a hoisted function's analysis. Rust sets
 -- `scopes = vec![top_scope.clone()]` and declares the params INTO that
 -- clone — one merged, sorted map — so all_names (the IR0101
@@ -768,31 +914,52 @@ end
 -- one-row-per-name). Rows 1..top_rows are never written here.
 function begin_function(an)
     sc_truncate_to(an, an.top_rows)
+    mv_truncate_to(an, 0)
     while #an.fr > 0 do
         table.remove(an.fr, #an.fr)
     end
+    while #an.mv_fr > 0 do
+        table.remove(an.mv_fr, #an.mv_fr)
+    end
     table.insert(an.fr, an.top_rows)
+    table.insert(an.mv_fr, 0)
     an.merge_top = 1
 end
 
--- Reset for the main chunk: the top scope frame is the base.
+-- Reset for the main chunk: the top scope frame is the base. The top
+-- scope's moved map is empty by construction (hoisting never marks),
+-- so the base mv frame starts empty — exactly the clone Rust starts
+-- from.
 function begin_main(an)
     sc_truncate_to(an, an.top_rows)
+    mv_truncate_to(an, 0)
     while #an.fr > 0 do
         table.remove(an.fr, #an.fr)
     end
+    while #an.mv_fr > 0 do
+        table.remove(an.mv_fr, #an.mv_fr)
+    end
     table.insert(an.fr, 0)
+    table.insert(an.mv_fr, 0)
     an.merge_top = 0
 end
 
 -- Reset for a `local function` body: an EMPTY base frame (Rust's
 -- vec![Scope::default()] — locals of enclosing scopes invisible).
 -- entry_nrows must be the row count on entry; the caller restores.
+-- The moved rows are NOT truncated: rows below the current count
+-- belong to the enclosing stack (restored wholesale later), and the
+-- base mv frame starts at the current count — empty, like the fresh
+-- Scope's moved map.
 function begin_local_fn(an, entry_nrows: int)
     while #an.fr > 0 do
         table.remove(an.fr, #an.fr)
     end
+    while #an.mv_fr > 0 do
+        table.remove(an.mv_fr, #an.mv_fr)
+    end
     table.insert(an.fr, entry_nrows)
+    table.insert(an.mv_fr, an.mv_nrows)
     an.merge_top = 0
 end
 
@@ -817,6 +984,8 @@ function fn_push(an, name: string, file: int, lo: int, hi: int, body: int): int
     table.insert(an.fn_nparams, 0)
     table.insert(an.fn_nlocals, 0)
     table.insert(an.fn_ret, TY.T_UNKNOWN)
+    table.insert(an.fnm_start, 0)
+    table.insert(an.fpc_start, 0)
     return #an.fn_name
 end
 
@@ -860,15 +1029,31 @@ end
 
 -- The param rows of function fid, in declaration order (a fresh
 -- array of absolute row ids). Params are exactly the owner's live
--- rows flagged loc_param (params never die).
+-- rows flagged loc_param (params never die). The walk over the
+-- whole local store is MEMOIZED per fn (fpc_start/fpc_rows): params
+-- are immutable once the fn exists (hoist_params runs at fn_push,
+-- before any call site can resolve to it), and 4f's compute_modes
+-- asks for them at every consume-relevant call site — without the
+-- memo the self-check paid O(call sites x all locals) here.
 function fn_params_of(an, fid: int): int[]
     local out: int[] = { }
-    local i = 1
-    local n = #an.loc_owner
-    while i <= n do
-        if P.id_at(an.loc_owner, i) == fid and P.id_at(an.loc_param, i) == 1 then
-            table.insert(out, i)
+    local start = P.id_at(an.fpc_start, fid)
+    if start == 0 then
+        start = #an.fpc_rows + 1
+        local i = 1
+        local n = #an.loc_owner
+        while i <= n do
+            if P.id_at(an.loc_owner, i) == fid and P.id_at(an.loc_param, i) == 1 then
+                table.insert(an.fpc_rows, i)
+            end
+            i += 1
         end
+        an.fpc_start[fid] = start
+    end
+    local np = P.id_at(an.fn_nparams, fid)
+    local i = 1
+    while i <= np do
+        table.insert(out, P.id_at(an.fpc_rows, start + i - 1))
         i += 1
     end
     return out
@@ -1235,6 +1420,12 @@ function hoist_finalize(an)
         table.remove(an.fr, #an.fr)
     end
     table.insert(an.fr, 0)
+    -- the moved sets are empty during hoisting (nothing marks before
+    -- the checks), so the base mv frame is a plain empty one
+    while #an.mv_fr > 0 do
+        table.remove(an.mv_fr, #an.mv_fr)
+    end
+    table.insert(an.mv_fr, 0)
     an.hoisted_globals = #an.glob_name
     ns_finalize(an)
     enum_finalize(an)
@@ -2490,7 +2681,15 @@ function check_local(an, p, stmt: int)
                     table.insert(saved_fr, P.id_at(an.fr, fi))
                     fi += 1
                 end
+                local saved_mvfr: int[] = { }
+                fi = 1
+                local mv_n = #an.mv_fr
+                while fi <= mv_n do
+                    table.insert(saved_mvfr, P.id_at(an.mv_fr, fi))
+                    fi += 1
+                end
                 local entry = an.sc_nrows
+                local entry_mv = an.mv_nrows
                 an.cur_fn = key_fid
                 begin_local_fn(an, entry)
                 declare(an, name, res)
@@ -2503,14 +2702,27 @@ function check_local(an, p, stmt: int)
                     pi += 1
                 end
                 check_block(an, p, P.id_at(an.fn_body, key_fid))
+                -- (no moveck_fn / infer_fn_modes here: Rust's re-declare
+                -- path re-runs the body's CHECK only — the first visit's
+                -- modes and diagnostics are the ones that count)
                 sc_truncate_to(an, entry)
+                mv_truncate_to(an, entry_mv)
                 while #an.fr > 0 do
                     table.remove(an.fr, #an.fr)
+                end
+                while #an.mv_fr > 0 do
+                    table.remove(an.mv_fr, #an.mv_fr)
                 end
                 local ri = 1
                 local rn = #saved_fr
                 while ri <= rn do
                     table.insert(an.fr, P.id_at(saved_fr, ri))
+                    ri += 1
+                end
+                ri = 1
+                rn = #saved_mvfr
+                while ri <= rn do
+                    table.insert(an.mv_fr, P.id_at(saved_mvfr, ri))
                     ri += 1
                 end
                 an.merge_top = saved_merge
@@ -3199,7 +3411,9 @@ function check_method_call(an, p, e: int): int
             end
         end
         local fid = find_ns_func(an, ns, mname)
-        -- (check_arg_modes — consume-mode call-site moves — is 4f's)
+        -- the receiver is argument 0 of the method (Rust chains
+        -- recv + args into one iterator for check_arg_modes)
+        check_arg_modes(an, p, fid, recv, P.child_c(p, e), e)
         local ret = P.id_at(an.fn_ret, fid)
         set_res_node(an, p, e, res_ns(ns .. "." .. mname))
         return ret
@@ -3301,6 +3515,10 @@ function check_user_call(an, p, fid: int, call: int): int
         i += 1
         arg = P.next_of(p, arg)
     end
+    -- move checking at the call site for consume-mode params (4f:
+    -- Rust's check_arg_modes — the marks live and die with the
+    -- current scope frame; moveck re-derives them in its own walk)
+    check_arg_modes(an, p, fid, 0, P.child_b(p, call), call)
     return P.id_at(an.fn_ret, fid)
 end
 
@@ -3627,9 +3845,9 @@ end
 -- Analyze a `local function`'s body: fresh scope from nothing, its
 -- own name (self-recursion) and its params visible, everything else
 -- not. `self_res` is the binding for the function's own name. The
--- move/mode passes are 4f's; the RETURN type is collected here (the
--- first analysis round is the only one that collects it — the
--- re-declare path in check_local does not, exactly like Rust).
+-- moveck pass, the mode inference and the RETURN type all run on
+-- this FIRST visit only (the re-declare path in check_local re-runs
+-- the body's check only, exactly like Rust).
 function analyze_local_fn_with_self(an, p, fid: int, res)
     local saved_fn = an.cur_fn
     local saved_merge = an.merge_top
@@ -3640,7 +3858,15 @@ function analyze_local_fn_with_self(an, p, fid: int, res)
         table.insert(saved_fr, P.id_at(an.fr, fi))
         fi += 1
     end
+    local saved_mvfr: int[] = { }
+    fi = 1
+    local mv_n = #an.mv_fr
+    while fi <= mv_n do
+        table.insert(saved_mvfr, P.id_at(an.mv_fr, fi))
+        fi += 1
+    end
     local entry = an.sc_nrows
+    local entry_mv = an.mv_nrows
     an.cur_fn = fid
     begin_local_fn(an, entry)
     declare(an, sd_at(an.fn_name, fid), res)
@@ -3653,15 +3879,29 @@ function analyze_local_fn_with_self(an, p, fid: int, res)
         pi += 1
     end
     check_block(an, p, P.id_at(an.fn_body, fid))
-    -- restore the scope stack around the truncation
+    moveck_fn(an, p, fid)
+    infer_fn_modes(an, p, fid)
+    -- restore the scope stack around the truncation (Rust's wholesale
+    -- `scopes = saved_scopes`: the body's rows and its moved marks
+    -- both die here)
     sc_truncate_to(an, entry)
+    mv_truncate_to(an, entry_mv)
     while #an.fr > 0 do
         table.remove(an.fr, #an.fr)
+    end
+    while #an.mv_fr > 0 do
+        table.remove(an.mv_fr, #an.mv_fr)
     end
     local ri = 1
     local rn = #saved_fr
     while ri <= rn do
         table.insert(an.fr, P.id_at(saved_fr, ri))
+        ri += 1
+    end
+    ri = 1
+    rn = #saved_mvfr
+    while ri <= rn do
+        table.insert(an.mv_fr, P.id_at(saved_mvfr, ri))
         ri += 1
     end
     an.merge_top = saved_merge
@@ -3674,7 +3914,8 @@ end
 
 -- One hoisted function: the merged top scope (virtual, see
 -- begin_function), params declared into its tail, body checked once,
--- the return type collected. (moveck_fn / infer_fn_modes are 4f's.)
+-- then the moveck pass, the mode inference and the return type
+-- collected — Rust's analyze_fn_body order.
 function analyze_fn_body(an, p, fid: int)
     an.cur_fn = fid
     begin_function(an)
@@ -3687,6 +3928,8 @@ function analyze_fn_body(an, p, fid: int)
         pi += 1
     end
     check_block(an, p, P.id_at(an.fn_body, fid))
+    moveck_fn(an, p, fid)
+    infer_fn_modes(an, p, fid)
     local ret = collect_ret_ty(an, p, P.id_at(an.fn_body, fid))
     if ret ~= 0 then
         an.fn_ret[fid] = ret
@@ -3993,14 +4236,554 @@ function walk_calls_expr(an, p, e: int)
     end
 end
 
+-- ---------------------------------------------------------------------------
+-- Slice 4f: parameter-mode inference and the move checks
+-- (analyze.rs's "mode inference" + "move checking" sections)
+-- ---------------------------------------------------------------------------
+
+-- Mode ids (Rust's Mode enum, declaration order) and Mode::name().
+MODE_READ = 1
+MODE_MUTATE = 2
+MODE_CONSUME = 3
+
+function mode_name(m: int): string
+    if m == MODE_MUTATE then
+        return "mutate"
+    end
+    if m == MODE_CONSUME then
+        return "consume"
+    end
+    return "read"
+end
+
+-- Rust's compute_modes: one scan of the body per parameter (modes are
+-- recomputed ON DEMAND at every consume-relevant call site — check_
+-- arg_modes and moveck_expr_reads both call this; the scan never
+-- recurses into callees, so recursive functions terminate). Returns a
+-- fresh array of mode ids in param order.
+function compute_modes(an, p, fid: int): int[]
+    local out: int[] = { }
+    local pids = fn_params_of(an, fid)
+    local i = 1
+    local n = #pids
+    while i <= n do
+        local prow = P.id_at(pids, i)
+        an.scan_mode = MODE_READ
+        scan_block(an, p, P.id_at(an.fn_body, fid), sd_at(an.loc_name, prow))
+        table.insert(out, an.scan_mode)
+        i += 1
+    end
+    return out
+end
+
+-- Rust's infer_fn_modes: cx.funcs[fid].param_modes = compute_modes.
+-- The param count never changes, so the first call appends the fn's
+-- rows and every later round overwrites them in place (Vec::Mode
+-- assignment).
+function infer_fn_modes(an, p, fid: int)
+    local modes = compute_modes(an, p, fid)
+    local n = #modes
+    local start = P.id_at(an.fnm_start, fid)
+    if start == 0 then
+        start = #an.fnm_mode + 1
+        an.fnm_start[fid] = start
+        local i = 1
+        while i <= n do
+            table.insert(an.fnm_mode, P.id_at(modes, i))
+            i += 1
+        end
+    else
+        local i = 1
+        while i <= n do
+            an.fnm_mode[start + i - 1] = P.id_at(modes, i)
+            i += 1
+        end
+    end
+end
+
+-- Rust's check_arg_modes: consume-mode parameters move their Var
+-- arguments at the call site (marked with the CALL's own span — the
+-- .ir spelling of mark_arg_moved). Plain calls pass recv0 = 0 and the
+-- argument chain head; method calls pass the receiver as argument 0
+-- with the explicit args chained after it (Rust's
+-- once(recv).chain(args)).
+function check_arg_modes(an, p, fid: int, recv0: int, arg_head: int, call: int)
+    if fid == 0 then
+        return
+    end
+    local modes = compute_modes(an, p, fid)
+    local n = #modes
+    if n == 0 then
+        return
+    end
+    local cfile = P.file_of(p, call)
+    local clo = P.lo_of(p, call)
+    local chi = P.hi_of(p, call)
+    local i = 1
+    local arg = recv0
+    if arg == 0 then
+        arg = arg_head
+    end
+    while i <= n and arg ~= 0 do
+        if P.id_at(modes, i) == MODE_CONSUME then
+            if P.kind_of(p, arg) == A.VAR then
+                local nm = P.child_a(p, arg)
+                mark_moved(an, P.name_text(p, nm), cfile, clo, chi)
+            end
+        end
+        i += 1
+        if arg == recv0 then
+            arg = arg_head
+        else
+            arg = P.next_of(p, arg)
+        end
+    end
+end
+
+-- The mode scans (Rust's scan_block / scan_stmt / scan_expr /
+-- scan_escape / scan_expr_assign). The Mode slot is an.scan_mode.
+
+function scan_block(an, p, block: int, name: string)
+    local stmt = P.child_a(p, block)
+    while stmt ~= 0 do
+        scan_stmt(an, p, stmt, name)
+        stmt = P.next_of(p, stmt)
+    end
+    local ret = P.child_b(p, block)
+    if ret ~= 0 then
+        local v = P.child_a(p, ret)
+        while v ~= 0 do
+            scan_escape(an, p, v, name)
+            v = P.next_of(p, v)
+        end
+    end
+end
+
+function scan_stmt(an, p, stmt: int, name: string)
+    local k = P.kind_of(p, stmt)
+    if k == A.LOCAL then
+        local e = P.child_b(p, stmt)
+        while e ~= 0 do
+            scan_expr(an, p, e, name)
+            e = P.next_of(p, e)
+        end
+    elseif k == A.ASSIGN then
+        -- `p.field = v` mutates p; `p = v` does not (rebinding)
+        local t = P.child_a(p, stmt)
+        while t ~= 0 do
+            local tk = P.kind_of(p, t)
+            if tk == A.FIELD or tk == A.INDEX then
+                scan_expr_assign(an, p, P.child_a(p, t), name)
+            else
+                scan_expr(an, p, t, name)
+            end
+            t = P.next_of(p, t)
+        end
+        local v = P.child_b(p, stmt)
+        while v ~= 0 do
+            scan_expr(an, p, v, name)
+            v = P.next_of(p, v)
+        end
+    elseif k == A.COMPOUND then
+        scan_expr(an, p, P.child_a(p, stmt), name)
+        scan_expr(an, p, P.child_b(p, stmt), name)
+    elseif k == A.EXPR_STMT then
+        scan_expr(an, p, P.child_a(p, stmt), name)
+    elseif k == A.IF then
+        local arm = P.child_a(p, stmt)
+        while arm ~= 0 do
+            scan_expr(an, p, P.child_a(p, arm), name)
+            scan_block(an, p, P.child_b(p, arm), name)
+            arm = P.next_of(p, arm)
+        end
+        local els = P.child_b(p, stmt)
+        if els ~= 0 then
+            scan_block(an, p, els, name)
+        end
+    elseif k == A.WHILE then
+        scan_expr(an, p, P.child_a(p, stmt), name)
+        scan_block(an, p, P.child_b(p, stmt), name)
+    elseif k == A.REPEAT then
+        scan_block(an, p, P.child_a(p, stmt), name)
+        scan_expr(an, p, P.child_b(p, stmt), name)
+    elseif k == A.NUM_FOR then
+        scan_expr(an, p, P.child_b(p, stmt), name)
+        scan_expr(an, p, P.child_c(p, stmt), name)
+        if P.child_d(p, stmt) ~= 0 then
+            scan_expr(an, p, P.child_d(p, stmt), name)
+        end
+        scan_block(an, p, P.child_e(p, stmt), name)
+    elseif k == A.ITER_FOR then
+        scan_expr(an, p, P.child_b(p, stmt), name)
+        scan_block(an, p, P.child_c(p, stmt), name)
+    elseif k == A.RETURN then
+        local rs = P.child_a(p, stmt)
+        if rs ~= 0 then
+            local v = P.child_a(p, rs)
+            while v ~= 0 do
+                scan_escape(an, p, v, name)
+                v = P.next_of(p, v)
+            end
+        end
+    elseif k == A.DROP then
+        local nm = P.child_a(p, stmt)
+        if P.name_text(p, nm) == name then
+            an.scan_mode = MODE_CONSUME
+        end
+    end
+    -- FUNC_DECL / TYPE_DECL / BREAK / CONTINUE: nothing
+end
+
+function scan_expr(an, p, e: int, name: string)
+    local k = P.kind_of(p, e)
+    if k == A.FIELD then
+        scan_expr(an, p, P.child_a(p, e), name)
+    elseif k == A.INDEX then
+        scan_expr(an, p, P.child_a(p, e), name)
+        scan_expr(an, p, P.child_b(p, e), name)
+    elseif k == A.CALL then
+        -- passing to another function: Phase 1 treats unknown callees
+        -- as reads (builtins) — user functions are handled via their
+        -- own modes at THEIR call sites. Conservative: read.
+        scan_expr(an, p, P.child_a(p, e), name)
+        local a = P.child_b(p, e)
+        while a ~= 0 do
+            scan_expr(an, p, a, name)
+            a = P.next_of(p, a)
+        end
+    elseif k == A.METHOD_CALL then
+        scan_expr(an, p, P.child_a(p, e), name)
+        local a = P.child_c(p, e)
+        while a ~= 0 do
+            scan_expr(an, p, a, name)
+            a = P.next_of(p, a)
+        end
+    elseif k == A.BIN then
+        scan_expr(an, p, P.child_a(p, e), name)
+        scan_expr(an, p, P.child_b(p, e), name)
+    elseif k == A.UN then
+        scan_expr(an, p, P.child_a(p, e), name)
+    elseif k == A.TABLE then
+        -- a value stored into a table escapes its owner
+        local f = P.child_a(p, e)
+        while f ~= 0 do
+            local fk = P.kind_of(p, f)
+            if fk == A.TABLE_NAMED then
+                scan_escape(an, p, P.child_b(p, f), name)
+            elseif fk == A.TABLE_INDEXED then
+                scan_expr(an, p, P.child_a(p, f), name)
+                scan_escape(an, p, P.child_b(p, f), name)
+            elseif fk == A.TABLE_POS then
+                scan_escape(an, p, P.child_a(p, f), name)
+            end
+            f = P.next_of(p, f)
+        end
+    elseif k == A.IS then
+        scan_expr(an, p, P.child_a(p, e), name)
+    end
+    -- VAR (matching or not), literals, FUNCTION (closures are
+    -- rejected elsewhere): nothing
+end
+
+-- `v` stored somewhere (table field, return value): the parameter
+-- escapes, so its mode is Consume.
+function scan_escape(an, p, e: int, name: string)
+    if P.kind_of(p, e) == A.VAR then
+        local nm = P.child_a(p, e)
+        if P.name_text(p, nm) == name then
+            an.scan_mode = MODE_CONSUME
+            return
+        end
+    end
+    scan_expr(an, p, e, name)
+end
+
+-- `p.field = v`: the base is mutated (Read -> Mutate only; a
+-- Consume stays Consume).
+function scan_expr_assign(an, p, e: int, name: string)
+    if P.kind_of(p, e) == A.VAR then
+        local nm = P.child_a(p, e)
+        if P.name_text(p, nm) == name and an.scan_mode == MODE_READ then
+            an.scan_mode = MODE_MUTATE
+        end
+    else
+        scan_expr(an, p, e, name)
+    end
+end
+
+-- Rust's callee_of: resolve the callee of a call expression to a fn
+-- row THROUGH THE RESOLUTION TABLE (filled by check_expr — moveck runs
+-- after the checks). 0 = not a resolvable user function.
+function moveck_callee_of(an, p, func: int): int
+    local res = rt_get_node(an, p, func)
+    if res == nil then
+        return 0
+    end
+    if res.k == RK_NSFN then
+        if res.s == "" then
+            return res.a
+        end
+        return find_ns_func(an, ns_of(res.s), method_of(res.s))
+    end
+    if res.k == RK_LOCAL then
+        local t = P.id_at(an.loc_ty, res.b)
+        if TY.ty_kind_of(an.t, t) == TY.K_FUNC then
+            return TY.ty_payload(an.t, t)
+        end
+        return 0
+    end
+    if res.k == RK_GLOBAL then
+        local t = P.id_at(an.glob_ty, res.a)
+        if TY.ty_kind_of(an.t, t) == TY.K_FUNC then
+            return TY.ty_payload(an.t, t)
+        end
+        return 0
+    end
+    return 0
+end
+
+-- Is the resolved binding's type an owning (non-copy) type? Rust's
+-- `t.map(|t| t.is_owning()).unwrap_or(false)` — the non-Local/Global
+-- shapes resolve to Unknown, which is copy, so the single ty_is_copy
+-- test covers both arms.
+function res_is_owning(an, res): bool
+    return not TY.ty_is_copy(an.t, res_ty(an, res))
+end
+
+-- Rust's moveck_fn / moveck_block: track moved-out locals statement
+-- by statement over the SAME scope stack the checks left behind (no
+-- frames are pushed here — marks land in the base frame and persist
+-- across sibling branches: the conservative no-merge, Phase 3 does
+-- dataflow on MIR). The block's TRAILING return is not visited (only
+-- Stmt::Return is — the Rust quirk).
+function moveck_fn(an, p, fid: int)
+    moveck_block(an, p, P.id_at(an.fn_body, fid))
+end
+
+function moveck_block(an, p, block: int)
+    local stmt = P.child_a(p, block)
+    while stmt ~= 0 do
+        moveck_stmt(an, p, stmt)
+        stmt = P.next_of(p, stmt)
+    end
+end
+
+function moveck_stmt(an, p, stmt: int)
+    local k = P.kind_of(p, stmt)
+    if k == A.LOCAL then
+        local e = P.child_b(p, stmt)
+        while e ~= 0 do
+            moveck_expr_reads(an, p, e)
+            e = P.next_of(p, e)
+        end
+        -- owning-type init moves the source var (the Var's own span)
+        e = P.child_b(p, stmt)
+        while e ~= 0 do
+            if P.kind_of(p, e) == A.VAR then
+                local nm = P.child_a(p, e)
+                local res = lookup(an, P.name_text(p, nm))
+                if res ~= nil then
+                    if res_is_owning(an, res) then
+                        mark_moved(an, P.name_text(p, nm), P.file_of(p, nm), P.lo_of(p, nm), P.hi_of(p, nm))
+                    end
+                end
+            end
+            e = P.next_of(p, e)
+        end
+        -- the declared names revive (`local x = x` unmarks the source)
+        local nt = P.child_a(p, stmt)
+        while nt ~= 0 do
+            local nm = P.child_a(p, nt)
+            unmark_moved(an, P.name_text(p, nm))
+            nt = P.next_of(p, nt)
+        end
+    elseif k == A.ASSIGN then
+        local v = P.child_b(p, stmt)
+        while v ~= 0 do
+            moveck_expr_reads(an, p, v)
+            v = P.next_of(p, v)
+        end
+        v = P.child_b(p, stmt)
+        while v ~= 0 do
+            if P.kind_of(p, v) == A.VAR then
+                local nm = P.child_a(p, v)
+                local res = lookup(an, P.name_text(p, nm))
+                if res ~= nil then
+                    if res_is_owning(an, res) then
+                        mark_moved(an, P.name_text(p, nm), P.file_of(p, nm), P.lo_of(p, nm), P.hi_of(p, nm))
+                    end
+                end
+            end
+            v = P.next_of(p, v)
+        end
+        -- a Var target revives; every target's nested reads count
+        -- (a[i] = v reads a — AFTER the unmark)
+        local t = P.child_a(p, stmt)
+        while t ~= 0 do
+            if P.kind_of(p, t) == A.VAR then
+                local nm = P.child_a(p, t)
+                unmark_moved(an, P.name_text(p, nm))
+            end
+            moveck_expr_reads(an, p, t)
+            t = P.next_of(p, t)
+        end
+    elseif k == A.COMPOUND then
+        moveck_expr_reads(an, p, P.child_b(p, stmt))
+        moveck_expr_reads(an, p, P.child_a(p, stmt))
+    elseif k == A.EXPR_STMT then
+        moveck_expr_reads(an, p, P.child_a(p, stmt))
+    elseif k == A.IF then
+        local arm = P.child_a(p, stmt)
+        while arm ~= 0 do
+            moveck_expr_reads(an, p, P.child_a(p, arm))
+            -- conservatively: branch bodies share the same moved-state
+            -- (no merge; Phase 3 does dataflow on MIR)
+            moveck_block(an, p, P.child_b(p, arm))
+            arm = P.next_of(p, arm)
+        end
+        local els = P.child_b(p, stmt)
+        if els ~= 0 then
+            moveck_block(an, p, els)
+        end
+    elseif k == A.WHILE then
+        moveck_expr_reads(an, p, P.child_a(p, stmt))
+        moveck_block(an, p, P.child_b(p, stmt))
+    elseif k == A.REPEAT then
+        moveck_block(an, p, P.child_a(p, stmt))
+        moveck_expr_reads(an, p, P.child_b(p, stmt))
+    elseif k == A.NUM_FOR then
+        moveck_expr_reads(an, p, P.child_b(p, stmt))
+        moveck_expr_reads(an, p, P.child_c(p, stmt))
+        if P.child_d(p, stmt) ~= 0 then
+            moveck_expr_reads(an, p, P.child_d(p, stmt))
+        end
+        moveck_block(an, p, P.child_e(p, stmt))
+    elseif k == A.ITER_FOR then
+        moveck_expr_reads(an, p, P.child_b(p, stmt))
+        moveck_block(an, p, P.child_c(p, stmt))
+    elseif k == A.RETURN then
+        local rs = P.child_a(p, stmt)
+        if rs ~= 0 then
+            local v = P.child_a(p, rs)
+            while v ~= 0 do
+                moveck_expr_reads(an, p, v)
+                v = P.next_of(p, v)
+            end
+        end
+    elseif k == A.DROP then
+        local nm = P.child_a(p, stmt)
+        local name = P.name_text(p, nm)
+        local prev = is_moved(an, name)
+        if prev ~= nil then
+            push_diag(an, "IR0384", "`" .. name .. "` was already moved, so it cannot be dropped here", P.file_of(p, stmt), P.lo_of(p, stmt), P.hi_of(p, stmt), "dropped again here", prev.file, prev.lo, prev.hi, "moved here", 0, 0, 0, "", "", "", "")
+        else
+            local res = lookup(an, name)
+            if res ~= nil then
+                mark_moved(an, name, P.file_of(p, stmt), P.lo_of(p, stmt), P.hi_of(p, stmt))
+            end
+        end
+    end
+    -- FUNC_DECL / TYPE_DECL / BREAK / CONTINUE: nothing
+end
+
+-- Rust's moveck_expr_reads: report uses of moved names (IR0382) and
+-- re-derive the consume-mode call-site moves in this walk.
+function moveck_expr_reads(an, p, e: int)
+    local k = P.kind_of(p, e)
+    if k == A.VAR then
+        local nm = P.child_a(p, e)
+        local name = P.name_text(p, nm)
+        local mv = is_moved(an, name)
+        if mv ~= nil then
+            -- the lookup guard: a name whose binding left scope (an
+            -- inner block's local, moved by a drop inside it) reports
+            -- only the IR0101 the checks already emitted — no cascade
+            local res = lookup(an, name)
+            if res ~= nil then
+                push_diag(an, "IR0382", "`" .. name .. "` was moved and can no longer be used", P.file_of(p, nm), P.lo_of(p, nm), P.hi_of(p, nm), "`" .. name .. "` is used here after the move", mv.file, mv.lo, mv.hi, "moved here (tables are not copied automatically)", 0, 0, 0, "", "if you need both, copy it: `local b = copy(" .. name .. ")`", "", "")
+            end
+        end
+    elseif k == A.FIELD then
+        moveck_expr_reads(an, p, P.child_a(p, e))
+    elseif k == A.INDEX then
+        moveck_expr_reads(an, p, P.child_a(p, e))
+        moveck_expr_reads(an, p, P.child_b(p, e))
+    elseif k == A.CALL then
+        moveck_expr_reads(an, p, P.child_a(p, e))
+        -- consume-mode parameters move their Var arguments (owning
+        -- types only) — BEFORE the arguments are read-checked, so
+        -- f(x, x) reports BOTH uses with the second arg's move span
+        local a = P.child_b(p, e)
+        local fid = moveck_callee_of(an, p, P.child_a(p, e))
+        if fid ~= 0 then
+            local modes = compute_modes(an, p, fid)
+            local n = #modes
+            local i = 1
+            while a ~= 0 do
+                if i <= n then
+                    if P.id_at(modes, i) == MODE_CONSUME then
+                        if P.kind_of(p, a) == A.VAR then
+                            local nm = P.child_a(p, a)
+                            local res = lookup(an, P.name_text(p, nm))
+                            if res ~= nil then
+                                if res_is_owning(an, res) then
+                                    mark_moved(an, P.name_text(p, nm), P.file_of(p, nm), P.lo_of(p, nm), P.hi_of(p, nm))
+                                end
+                            end
+                        end
+                    end
+                end
+                i += 1
+                a = P.next_of(p, a)
+            end
+            a = P.child_b(p, e)
+        end
+        while a ~= 0 do
+            moveck_expr_reads(an, p, a)
+            a = P.next_of(p, a)
+        end
+    elseif k == A.METHOD_CALL then
+        moveck_expr_reads(an, p, P.child_a(p, e))
+        local a = P.child_c(p, e)
+        while a ~= 0 do
+            moveck_expr_reads(an, p, a)
+            a = P.next_of(p, a)
+        end
+    elseif k == A.BIN then
+        moveck_expr_reads(an, p, P.child_a(p, e))
+        moveck_expr_reads(an, p, P.child_b(p, e))
+    elseif k == A.UN then
+        moveck_expr_reads(an, p, P.child_a(p, e))
+    elseif k == A.TABLE then
+        local f = P.child_a(p, e)
+        while f ~= 0 do
+            local fk = P.kind_of(p, f)
+            if fk == A.TABLE_NAMED or fk == A.TABLE_POS then
+                local v = P.child_b(p, f)
+                if fk == A.TABLE_POS then
+                    v = P.child_a(p, f)
+                end
+                moveck_expr_reads(an, p, v)
+            elseif fk == A.TABLE_INDEXED then
+                moveck_expr_reads(an, p, P.child_a(p, f))
+                moveck_expr_reads(an, p, P.child_b(p, f))
+            end
+            f = P.next_of(p, f)
+        end
+    elseif k == A.IS then
+        moveck_expr_reads(an, p, P.child_a(p, e))
+    end
+    -- literals and FUNCTION: nothing
+end
+
 -- The whole analysis, with Rust's exact round structure:
 --   hoist → round 1 (functions) → propagate → C0 (main) → propagate
 --   → DISCARD diagnostics, truncate body locals to params and globals
---   to the hoisted set → final rounds (functions, then main).
+--   to the hoisted set → final rounds (functions, then main, then
+--   moveck_block on the main chunk).
 -- (The final-round top-scope retain in Rust — dropping Global rows
 -- with index >= hoisted_globals — is a no-op: the snapshot is taken
--- before any round, so it holds only hoisted rows. moveck_block is
--- 4f's.)
+-- before any round, so it holds only hoisted rows.)
 function analyze(an, p)
     hoist_toplevel(an, p, P.child_a(p, p.chunk))
     hoist_finalize(an)
@@ -4043,6 +4826,7 @@ function analyze(an, p)
     an.cur_fn = 0
     begin_main(an)
     check_block(an, p, P.child_a(p, p.chunk))
+    moveck_block(an, p, P.child_a(p, p.chunk))
     sc_truncate_to(an, an.top_rows)
 end
 
@@ -4350,4 +5134,52 @@ function types_lines(an, p)
         table.insert(an.tlines, "GLOBAL " .. tostring(g - 1) .. " " .. tostring(P.id_at(an.glob_lo, g)) .. " " .. tostring(P.id_at(an.glob_hi, g)) .. " " .. sd_at(an.glob_name, g) .. " " .. TY.ty_show(an.t, P.id_at(an.glob_ty, g)))
         g += 1
     end
+end
+
+-- The --show-modes dump (4f): `ir check --show-modes`'s print_modes,
+-- byte for byte. Rust skips a function whose param_modes are empty
+-- while its params are not (never-analyzed functions — dead code here,
+-- every function is analyzed, but ported literally); a ZERO-param
+-- function prints its header plus an EMPTY line (println's trailing
+-- \n over the empty params join).
+function modes_lines(an)
+    an.mlines = { }
+    table.insert(an.mlines, "inferred parameter modes:")
+    local nf = fn_count(an)
+    local fid = 1
+    while fid <= nf do
+        local np = P.id_at(an.fn_nparams, fid)
+        local start = P.id_at(an.fnm_start, fid)
+        if not (start == 0 and np > 0) then
+            table.insert(an.mlines, "  " .. sd_at(an.fn_name, fid) .. ":")
+            local pids = fn_params_of(an, fid)
+            local i = 1
+            while i <= np do
+                local prow = P.id_at(pids, i)
+                local m = MODE_READ
+                if start > 0 then
+                    m = P.id_at(an.fnm_mode, start + i - 1)
+                end
+                table.insert(an.mlines, "  " .. sd_at(an.loc_name, prow) .. ": " .. mode_name(m))
+                i += 1
+            end
+            if np == 0 then
+                table.insert(an.mlines, "")
+            end
+        end
+        fid += 1
+    end
+end
+
+-- Count funnel + accessor (the driver's print loop).
+function mline_count(an): int
+    return #an.mlines
+end
+
+function mline_at(an, i: int): string
+    local v = an.mlines[i]
+    if v ~= nil then
+        return v
+    end
+    return ""
 end

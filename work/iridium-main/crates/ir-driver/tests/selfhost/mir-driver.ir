@@ -1,4 +1,4 @@
--- mir-driver.ir — Stage 4 (4e-1 + 4e-2) differential driver for
+-- mir-driver.ir — Stage 4 (4e-1 through 4e-3) differential driver for
 -- compiler/mir.ir + compiler/miran.ir.
 --
 --   usage: mir-driver FILE
@@ -8,13 +8,13 @@
 -- ONLY when the front end is clean (the CLI's gate — lowering
 -- assumes a valid HIR), lowering + the ported MIR analyses
 -- (4e-2: definite initialization IR0390 + partial moves IR0384-MIR;
--- IR0502/IR0503 are 4e-3 and stay Rust-side) and the MIR text on
--- stdout. The MIR text prints even when the analyses found errors
--- (the CLI prints the dump before the error gate); the analysis
--- diagnostics render on stderr and exit 1. An unclean front end
--- prints NO MIR (empty stdout), the rendered diagnostics on stderr,
--- and exits 1. os.exit avoids the native tier's exit-time leak
--- report.
+-- 4e-3: iterator invalidation IR0502 + borrow conflicts IR0503 —
+-- all four analyses of analysis.rs) and the MIR text on stdout. The
+-- MIR text prints even when the analyses found errors (the CLI
+-- prints the dump before the error gate); the analysis diagnostics
+-- render on stderr and exit 1. An unclean front end prints NO MIR
+-- (empty stdout), the rendered diagnostics on stderr, and exits 1.
+-- os.exit avoids the native tier's exit-time leak report.
 --
 -- Divergence from the Rust CLI (never reached through the harness):
 -- an unreadable file prints "error: cannot read <path>" without the

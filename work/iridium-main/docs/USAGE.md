@@ -358,6 +358,30 @@ GLOBAL 0 6 7 x int
 (The `1` literal is `int`; `print(x)` returns `nil`; the argument use
 re-reads the slot's type.)
 
+## Parameter modes (`ir check --show-modes`)
+
+`ir check FILE --show-modes` prints the analysis's **inferred
+parameter modes** after a clean check. Errors deny the print (unlike
+the dumps, which print even on error runs): modes only appear when
+the program has no errors at all, front end and MIR analyses
+included. The format is also a Stage 4 oracle surface: the
+self-hosted analyzer must reproduce it byte for byte (the flag rides
+on the types-stable oracle run in the differential harness).
+Zero-parameter functions print their header followed by an empty
+line:
+
+```
+$ ir check examples/class.ir --show-modes
+inferred parameter modes:
+  Account.new:
+  owner: consume
+  Account.deposit:
+  self: mutate
+  amount: read
+  Account.describe:
+  self: read
+```
+
 ## Examples
 
 The `examples/` directory is the quickest tour:

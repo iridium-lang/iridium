@@ -1,26 +1,28 @@
 -- check-driver.ir — Stage 4 differential driver for compiler/analyze.ir
 -- (slice 4a: name resolution and scopes; slice 4b: types and
--- inference) + compiler/mir.ir + compiler/miran.ir (slice 4e-2:
--- the MIR analyses).
+-- inference) + compiler/mir.ir + compiler/miran.ir (slices 4e-2/4e-3:
+-- the MIR analyses) + the 4f moveck/mode passes.
 --
---   usage: check-driver FILE
+--   usage: check-driver FILE [--show-modes]
 --
 -- Mirrors `ir check FILE --emit=resolve-stable` followed by
--- `ir check FILE --emit=types-stable` (the Rust oracle; see
--- docs/USAGE.md for both dump formats): reads FILE, lexes and parses
--- it with compiler/parser.ir (Stage 3), expands requires with
--- compiler/modules.ir (slice 4a), runs the analyzer, prints the
--- stable RESOLUTION dump and then the stable TYPES dump to stdout
--- (the harness splits them at the `types N` header — the resolution
--- dump never contains a line starting `types `), renders lexical,
+-- `ir check FILE --emit=types-stable --show-modes` (the Rust oracle;
+-- see docs/USAGE.md for the dump formats): reads FILE, lexes and
+-- parses it with compiler/parser.ir (Stage 3), expands requires with
+-- compiler/modules.ir (slice 4a), runs the analyzer — since 4f the
+-- WHOLE front end: checks, moveck (IR0382 + the drop half of
+-- IR0384), parameter-mode inference — prints the stable RESOLUTION
+-- dump and then the stable TYPES dump to stdout, renders lexical,
 -- parse, module and analysis diagnostics to stderr (in the CLI's
 -- order), and exits 1 when any of them is an error, 0 otherwise.
--- Since 4e-2, a clean front end also lowers and runs the ported MIR
--- analyses (definite initialization IR0390 + partial moves
--- IR0384-MIR; IR0502/IR0503 are 4e-3 and stay Rust-side) and appends
--- their diagnostics — the CLI's exact pipeline minus the unported
--- codes. os.exit avoids the exit-time leak report on the native
--- tier.
+-- A clean front end also lowers and runs the ported MIR analyses
+-- (definite initialization IR0390 + partial moves IR0384-MIR +
+-- iterator invalidation IR0502 + borrow conflicts IR0503 — all four
+-- analyses of analysis.rs) and appends their diagnostics. With
+-- --show-modes, a fully clean run then prints the inferred parameter
+-- modes (`ir check --show-modes`'s stdout section, after the dumps —
+-- errors deny the print, exactly like the CLI). os.exit avoids the
+-- exit-time leak report on the native tier.
 --
 -- Divergence from the Rust CLI (never reached through the harness,
 -- which only feeds readable files): an unreadable file prints
@@ -38,8 +40,17 @@ local diag = require("./compiler/diag")
 local args = os.args()
 local path = args[1]
 if path == nil then
-    io.stderr("usage: check-driver FILE\n")
+    io.stderr("usage: check-driver FILE [--show-modes]\n")
     os.exit(2)
+end
+local show_modes = false
+local ai = 2
+local nargs = #args
+while ai <= nargs do
+    if args[ai] == "--show-modes" then
+        show_modes = true
+    end
+    ai += 1
 end
 local src = io.read_file(path)
 if src == nil then
@@ -104,12 +115,31 @@ while j <= an_n do
     j += 1
 end
 
+-- --show-modes: the modes text must be DERIVED (and copied out)
+-- before the MIR block below — `MIR.lower_program(an, p)` CONSUMES
+-- the analysis record (lower_program's parameters are consume-mode:
+-- it takes ownership of the arenas), so `an` is moved at that call
+-- and cannot be read afterwards. Strings are copy types, so the
+-- snapshot costs nothing; the PRINT stays behind the fully-clean
+-- gate, exactly like the CLI (errors deny the print).
+local mode_lines: string[] = { }
+if show_modes then
+    AN.modes_lines(an)
+    local mi = 1
+    local mn = AN.mline_count(an)
+    while mi <= mn do
+        table.insert(mode_lines, AN.mline_at(an, mi))
+        mi += 1
+    end
+end
+
 -- the MIR analyses run ONLY on a clean front end (the CLI's gate —
--- lowering assumes a valid HIR): definite initialization (IR0390)
--- and partial moves (IR0384-MIR) over the self-hosted MIR, their
--- diagnostics appended after every HIR one (4e-2). IR0502/IR0503
--- (4e-3) and the moveck pass (4f) are not ported and contribute
--- nothing here.
+-- lowering assumes a valid HIR): all four of analysis.rs's analyses
+-- over the self-hosted MIR (IR0390 definite initialization,
+-- IR0384-MIR partial moves, IR0502 iterator invalidation, IR0503
+-- borrow conflicts), their diagnostics appended after every HIR one
+-- (the moveck pass's IR0382/IR0384-HIR blocks are already among the
+-- analysis diagnostics above — 4f).
 if #diags == 0 then
     local lc = MIR.lower_program(an, p)
     local mds = MIRAN.analyze(lc)
@@ -123,5 +153,12 @@ end
 if #diags > 0 then
     io.stderr(diag.render_all(diags, sm))
     os.exit(1)
+end
+-- the modes PRINT: only on a fully clean run
+local mi = 1
+local mn = #mode_lines
+while mi <= mn do
+    print(mode_lines[mi])
+    mi += 1
 end
 os.exit(0)
