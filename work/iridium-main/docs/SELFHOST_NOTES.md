@@ -1532,3 +1532,65 @@ grammar adjacency rows, and the exact count of invalid candidates
 Housekeeping: work/cargo/ and work/rustup/ (the sandbox's Rust
 toolchain homes inside the checkout's work tree) are gitignored so
 git status stays clean.
+
+## Stage 5 slice 5b (part 2): risk area (b) — the leak-report golden
+
+The (b) golden pins the leak report's behavior and order by driving
+the SAME hand-written C driver (tests/rt/drv_b_leaks.c) against BOTH
+runtimes: rt/runtime.c (the port) and the Rust staticlib itself
+(target/rt-build/release/libir_rt.a — what `ir build` embeds, built by
+ir-codegen's build.rs). Driver-vs-driver is the strongest oracle this
+slice has: the caller bytes are fixed, only the runtime under test
+varies, and stdout/stderr/exit code must agree byte for byte. A
+runtime-filled IRR_SITES (strstr offsets over a synthetic main.ir,
+packed at boot) gives the reports real spans to render.
+
+What the five cases pin (all structural pins computed from the legs'
+own output, never hand-written goldens): "order" — exactly the five
+kept arrays/records report at their constructor sites; the released
+array, the array held by the chunk-global store (irr_boot's
+globals_release_all drops it before the report), and ALL strings
+(string allocation carries site u32::MAX by construction — ir-rt's
+str_new outside the array/record/deep-copy brackets never sees a
+site) stay silent, so the count pins their absence; exactly one
+snippet renders (the source-map-per-render file-id wart: the first
+report builds a fresh SourceMap whose FileId matches the site table,
+every later one gets a new id and renders header-only). "reverse" —
+with every allocation preceding every free (fresh ascending
+addresses, allocator-policy-independent), the first LIVE allocation
+is a deep copy, and the snippet names ITS line (9): a runtime
+reporting in site-id order (line 2) or reverse-allocation order
+(line 6) fails. "reuse" — a free between live allocations; which
+object the allocator favors is policy, the pinned property is that
+both runtimes (same libc, same tcache) produce identical bytes.
+"multiline" — one leak whose span crosses a line break; the snippet
+renders both source lines with caret rows on each (the renderer's
+multi-label path, previously unexercised by any tier).
+"exit" — live leaks plus os.exit(3): an explicit exit is not a leak,
+no reports, exit code 3.
+
+Two ABI facts the driver surfaced, both now documented in runtime.h:
+irr_argc/irr_argv are CALLER-owned (the generated main and every
+driver define them; the Rust runtime reads process args through
+std::env instead, so the symbols exist only for the C side's
+os.args), and irrt_not_a_function is a C-side-only strictness symbol
+(the Rust runtime leaves it undefined — the generated dispatch
+trampoline's default arm just returns, so drivers mirror that).
+irrt_std lands as the dispatch scaffolding with exactly one live arm
+(os.exit; the "exit" case needs it): the discriminant enum (stdfn.rs
+ALL, 0..=48), the full-name table, rt_std_panic's
+"{ns}.{name}: {msg}" IR0604 shape and the ICE-class unknown-
+discriminant panic. An unimplemented discriminant panics "unknown
+std function (this is a compiler bug)" — a half-built table can
+never pass silently.
+
+The ASan/UBSan leg is byte-transparent on every case except "reuse",
+where ASan's allocator legitimately changes which object reports
+first — there the leg gets structural checks (exit code, stdout,
+report count). One honest limitation, recorded here because the plan
+flagged leak order as a risk: with THIS report format the identity of
+leaks 2..N is unobservable (header-only renders are byte-identical),
+so the order pin is the FIRST live allocation across differently
+shaped cases — full permutation order would only become observable
+if the report format ever changes (the plan's fallback note about a
+jointly-approved format change stays relevant).

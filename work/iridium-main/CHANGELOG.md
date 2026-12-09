@@ -1,3 +1,36 @@
+## [Unreleased] — Stage 5, slice 5b (part 2): risk area (b), the leak-report golden
+
+The leak report's behavior and order, pinned driver-vs-driver: the
+same hand-written C driver (drv_b_leaks.c) links against rt/runtime.c
+and against the Rust runtime staticlib itself
+(target/rt-build/release/libir_rt.a, what `ir build` embeds) — the
+caller bytes fixed, only the runtime varies, stdout/stderr/exit code
+byte-identical. Five cases: "order" (the five kept arrays/records
+report at their constructor sites; the released array, the global-
+store array and all strings — allocation site u32::MAX by
+construction — stay silent; exactly one snippet renders: the
+source-map-per-render file-id wart); "reverse" (first LIVE allocation
+is a deep copy; the snippet names its line — site-order or
+reverse-allocation reporting fails; fresh ascending addresses make
+the pin allocator-policy-independent); "reuse" (a free between live
+allocations: the pinned property is C/Rust byte-agreement under the
+same libc, not which object the allocator favors); "multiline" (a
+span crossing a line break renders both source lines with caret
+rows); "exit" (os.exit(3) with live leaks: no reports — an explicit
+exit is not a leak). ASan/UBSan byte-transparent everywhere except
+"reuse" (ASan swaps the allocator; structural checks there). The
+driver surfaced two ABI facts, now in runtime.h: irr_argc/irr_argv
+are caller-owned globals (the Rust runtime uses std::env), and
+irrt_not_a_function is a C-side-only strictness symbol (the Rust
+runtime leaves it undefined; the generated dispatch default arm just
+returns). irrt_std lands as scaffolding with one live arm (os.exit,
+which the exit case needs): the StdFn discriminant table, full
+names, the "{ns}.{name}: {msg}" IR0604 panic shape, and an ICE-class
+panic for unimplemented discriminants so a half-built table can
+never pass silently. Known limit (the plan's risk note): header-only
+renders are byte-identical, so leaks 2..N are order-unobservable in
+this format; the pin is the first live allocation across cases.
+
 ## [Unreleased] — Stage 5, slice 5b (part 1): rt/runtime.c core + the float golden
 
 The C runtime's foundation: rt/runtime.h (the irrt_* ABI contract,

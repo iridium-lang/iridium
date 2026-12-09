@@ -812,3 +812,170 @@ end
     assert!(!c.stdout.contains("0.10000000000000001"), "not shortest round-trip");
     assert!(!c.stdout.contains("\nnan\n"), "NaN spelling must be Rust's");
 }
+
+/// The Rust runtime staticlib — the ORACLE leg of the 5b
+/// differentials. Built by ir-codegen's build.rs into the workspace's
+/// target/rt-build/release (it is what `ir build` embeds); exists
+/// whenever the test binary was built (it depends on the ir binary).
+fn rt_rust_a() -> PathBuf {
+    let a = rt_root().join("target/rt-build/release/libir_rt.a");
+    assert!(
+        a.exists(),
+        "the Rust runtime staticlib is missing: {} — build the workspace first",
+        a.display()
+    );
+    a
+}
+
+/// Compile one hand-written driver against the RUST runtime
+/// (libir_rt.a): the same driver bytes, the semantics under test now
+/// come from ir-rt itself. Driver-vs-driver is the strongest 5b
+/// oracle — it isolates the runtime with the caller held fixed.
+fn cc_driver_rt(dir: &Path, driver: &str, out_name: &str) -> Result<PathBuf, String> {
+    let exe = dir.join(out_name);
+    let out = Command::new("cc")
+        .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic", "-O1"])
+        .arg("-I")
+        .arg(rt_root().join("rt"))
+        .arg(rt_drivers().join(driver))
+        .arg(rt_rust_a())
+        .args(["-lm", "-lpthread"])
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .map_err(|e| format!("spawn cc: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "cc {driver} (rust leg) failed:\n{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    Ok(exe)
+}
+
+/// Risk area (b): leak-report ordering and behavior.
+///
+/// The SAME driver (drv_b_leaks.c) runs against the C runtime and
+/// against the Rust runtime staticlib: stdout, stderr and exit code
+/// must agree byte for byte on every case — the Rust leg IS the
+/// expectation, never hand-written goldens. The cases pin:
+///
+/// - "order":     5 leaks report (arrays/records at their constructor
+///                sites in pointer order); the released array, the
+///                array held by the global store (boot releases it)
+///                and ALL strings (allocation site u32::MAX by
+///                construction — they never report) stay silent, so
+///                the count pins their absence; exactly ONE snippet
+///                renders (the source-map-per-render file-id wart:
+///                first report full, the rest header-only).
+/// - "reverse":   the first LIVE allocation is a deep copy made
+///                before the keeps; the snippet must name the copy's
+///                line (9) — a runtime reporting in site-id order
+///                (line 2) or reverse-allocation order (line 6)
+///                fails. Fresh ascending allocations only, so the
+///                pin is allocator-policy-independent.
+/// - "reuse":     a free between live allocations — the next
+///                same-size block reuses the chunk; WHICH object
+///                reports first is allocator policy, the property
+///                under test is that both runtimes (same libc)
+///                produce identical bytes. No line pinned.
+/// - "multiline": one leak whose span crosses a line break — the
+///                snippet renders BOTH source lines with caret rows.
+/// - "exit":      live leaks + os.exit(3): an explicit exit is not a
+///                leak — no reports, exit code 3.
+///
+/// The ASan/UBSan build of the C leg must be byte-transparent on
+/// every case. Structural pins are computed from the legs' own
+/// output; a runtime that reports nothing, reports everything, or
+/// reports in the wrong order fails at least one of them.
+#[test]
+fn rt_golden_b_leak_order() {
+    let dir = Dir::new("rt_b_leaks");
+    let c_exe = cc_driver(dir.path(), "drv_b_leaks.c", "drv_b_c", "", &[])
+        .expect("cc drv_b_leaks (C leg)");
+    let rust_exe = cc_driver_rt(dir.path(), "drv_b_leaks.c", "drv_b_rust")
+        .expect("cc drv_b_leaks (Rust leg)");
+    let asan_exe = cc_driver(dir.path(), "drv_b_leaks.c", "drv_b_asan", "asan", &[])
+        .expect("cc drv_b_leaks (asan)");
+
+    for case in ["order", "reverse", "reuse", "multiline", "exit"] {
+        let c = run_exe(dir.path(), &c_exe, &[case], &[]);
+        let r = run_exe(dir.path(), &rust_exe, &[case], &[]);
+        assert_eq!(
+            (c.code, c.stdout.clone(), c.stderr.clone()),
+            (r.code, r.stdout.clone(), r.stderr.clone()),
+            "case {case}: the C runtime and the Rust runtime disagree"
+        );
+        // The ASan leg swaps the allocator out, so it is byte-
+        // transparent only where the output is allocator-policy-
+        // independent. "reuse" is the one case whose outcome IS the
+        // allocator's reuse decision — there ASan gets structural
+        // checks only (below).
+        if case != "reuse" {
+            let a = run_exe(dir.path(), &asan_exe, &[case], &[("ASAN_OPTIONS", "detect_leaks=0")]);
+            assert_eq!(
+                (a.code, a.stdout.clone(), a.stderr.clone()),
+                (c.code, c.stdout.clone(), c.stderr.clone()),
+                "case {case}: the ASan/UBSan build must be byte-transparent"
+            );
+        }
+    }
+
+    // ASan on the reuse case: same code, stdout and report COUNT —
+    // only WHICH object the allocator favors may differ.
+    {
+        let c = run_exe(dir.path(), &c_exe, &["reuse"], &[]);
+        let a = run_exe(dir.path(), &asan_exe, &["reuse"], &[("ASAN_OPTIONS", "detect_leaks=0")]);
+        assert_eq!(a.code, c.code);
+        assert_eq!(a.stdout, c.stdout);
+        assert_eq!(
+            a.stderr.matches("error[IR0620]").count(),
+            c.stderr.matches("error[IR0620]").count()
+        );
+    }
+
+    // ---- structural pins on the C leg's actual bytes ----
+    let order = run_exe(dir.path(), &c_exe, &["order"], &[]);
+    assert_eq!(order.code, 101);
+    assert_eq!(order.stdout, "table: [ 10, 20 ]\n");
+    assert_eq!(order.stderr.matches("error[IR0620]").count(), 5, "exactly the five keeps report");
+    assert_eq!(order.stderr.matches("-->").count(), 1, "the file-id wart: one snippet only");
+    assert!(
+        order.stderr.contains("  --> main.ir:2:15\n   |\n 2 | local keep1 = {10, 20}\n"),
+        "the first live allocation (site 0) carries the snippet"
+    );
+    assert_eq!(
+        order.stderr.lines().count(),
+        5 + 4, // 5 headers + -->, |, source, carets
+        "the header-only reports render nothing else"
+    );
+
+    let reverse = run_exe(dir.path(), &c_exe, &["reverse"], &[]);
+    assert_eq!(reverse.code, 101);
+    assert_eq!(reverse.stderr.matches("error[IR0620]").count(), 4);
+    assert!(
+        reverse.stderr.contains("--> main.ir:9:15\n   |\n 9 | local keep5 = copy(keep1)\n"),
+        "the FIRST LIVE allocation (the copy) reports first — not site order (line 2)"
+    );
+
+    let reuse = run_exe(dir.path(), &c_exe, &["reuse"], &[]);
+    assert_eq!(reuse.code, 101);
+    assert_eq!(reuse.stderr.matches("error[IR0620]").count(), 2);
+
+    let multiline = run_exe(dir.path(), &c_exe, &["multiline"], &[]);
+    assert_eq!(multiline.code, 101);
+    assert_eq!(multiline.stderr.matches("error[IR0620]").count(), 1);
+    assert_eq!(multiline.stderr.matches("-->").count(), 1);
+    assert!(
+        multiline.stderr.contains(" 6 | local keep4 = {a = \"x\",\n")
+            && multiline.stderr.contains(" 7 |     b = \"y\"}\n"),
+        "the cross-line span renders both source lines"
+    );
+    assert_eq!(multiline.stderr.matches("still alive at exit").count(), 2, "caret rows on both lines");
+
+    let exit = run_exe(dir.path(), &c_exe, &["exit"], &[]);
+    assert_eq!(exit.code, 3);
+    assert!(!exit.stderr.contains("IR0620"), "an explicit exit is not a leak");
+    assert_eq!(exit.stdout, "2\n");
+}
