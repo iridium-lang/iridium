@@ -228,10 +228,19 @@ static void case_fail(const char *which) {
         Val r;
         irrt_read_slot(&moved, &r, S_USE_A);
     } else if (strcmp(which, "fail_moved_element") == 0) {
+        /* the element-move protocol exactly as compile.rs lowers a
+         * Place::Index drop: irrt_val_moved builds the marker (the
+         * element's ref stays owned by the container — set_index
+         * releases the old element itself), then the read-back sees
+         * the marker and panics IR0382. An earlier shape built the
+         * marker with the Place::Local slot-drop protocol instead
+         * (irrt_drop(&a, ...)), which frees the array and leaves the
+         * container dangling — every later access walked freed memory
+         * and only looked right by allocator luck (ASan: deterministic
+         * heap-use-after-free in irrt_set_index). */
         Val a = mk_arr_12();
         Val moved;
-        irrt_drop(&a, &moved, S_MOVE);
-        /* store the poison marker into element 1, then read it */
+        irrt_val_moved(S_MOVE, &moved);
         Val one = iv(1);
         irrt_set_index(&a, &one, &moved, S_USE_A);
         Val r;

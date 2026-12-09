@@ -1,3 +1,30 @@
+## [Unreleased] — Stage 5, slice 5b (verification pass): the fail_moved_element driver fix
+
+The session-continuation verification run (fresh toolchain, sandbox
+recycled) caught rt_protocol_battery_matches_rust failing ~1.3% of
+runs on case fail_moved_element: C leg dead by signal with zero
+output, Rust leg correct. Stress + ASan reproduction:
+heap-use-after-free (READ of size 8) in irrt_set_index — the driver
+case built its marker through the slot-drop protocol (irrt_drop
+frees the container, source slot left dangling) instead of the
+element-move protocol compile.rs emits (irrt_val_moved + set_index;
+the container stays live, set_index releases the old element). Both
+runtimes walked freed memory; the Rust leg survived by allocator
+luck, the C leg crashed when the freed bytes read differently.
+Fixed in drv_protocol.c: the case now follows the element-move
+protocol, byte-identical expected output (IR0382, move site
+main.ir:3, use site main.ir:9), deterministic — 500 plain + 300
+ASan stress runs clean. Regression guard: fail_moved_element and
+fail_moved_global added to the protocol battery's ASan transparency
+subset, so out-of-contract driver sequences that only look right
+through freed memory now fail deterministically. runtime.c
+unchanged — the ABI matches ir-rt arm-for-arm; the defect was the
+driver's protocol usage. Also this pass: the previous session's
+context exhaustion had bundled parts 5+6 into the part-4 commit
+with a part-4-only message — HEAD's message now describes all
+three parts and the docs' commit counts are corrected (4 commits,
+6 logical parts).
+
 ## [Unreleased] — Stage 5, slice 5b (parts 5+6): the std library, the protocol battery, mutation checks — 5b COMPLETE
 
 irrt_std completes: all 49 StdFn discriminants (the enum moved into

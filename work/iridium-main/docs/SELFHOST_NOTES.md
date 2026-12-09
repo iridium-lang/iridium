@@ -1774,3 +1774,52 @@ total: 4 commits carrying 6 logical parts (parts 5+6 landed
 bundled with part 4 when the session ran out of context after the
 tree was green — every part's content landed), 7 goldens/batteries,
 16 stage5 tests.
+
+## Stage 5 slice 5b (verification pass): the fail_moved_element driver fix
+
+The session-continuation verification run (fresh toolchain — the
+sandbox had been recycled, Rust reinstalled) caught
+rt_protocol_battery_matches_rust failing once: case
+fail_moved_element, the C leg dead by signal with zero bytes on
+both streams, the Rust leg rendering the expected IR0382. The case
+passed in isolation, at -O0 and -O1 standalone, and in every
+surrounding suite run — a stress loop found the truth: plain -O1
+crashed 4 of 300 runs (SIGSEGV), and the ASan build aborted every
+single run with heap-use-after-free (READ of size 8) inside
+irrt_set_index.
+
+Root cause — a driver-side ABI misuse, not a runtime.c bug. The
+case built its moved marker through the Place::Local slot-drop
+protocol (irrt_drop(&a, &moved, S_MOVE)), which releases the
+container's ref and leaves the source slot dangling, then kept
+using that container for set_index/index. The emitted-code protocol
+for an ELEMENT move is different (compile.rs's Place::Index arm):
+irrt_val_moved(site, &moved) — a marker carrying no ref — then
+irrt_set_index, which releases the old element itself; the
+container stays live. Both runtimes then walked freed memory; the
+Rust leg survived every observed run by allocator luck (glibc's
+tcache leaves the freed chunk readable, and its array_set replaces
+before dropping the old element the same way the C one does), the
+C leg crashed ~1.3% of runs when the freed bytes read differently.
+
+The fix (drv_protocol.c): fail_moved_element now follows the
+element-move protocol exactly — val_moved, set_index into the live
+array, index read-back -> IR0382 (move site main.ir:3, use site
+main.ir:9) — byte-identical to the old expected output, now
+deterministic: 500 plain + 300 ASan stress runs, zero anomalies,
+and all 18 protocol cases agree plain-vs-ASan on exit codes. The
+regression guard: fail_moved_element and fail_moved_global joined
+the protocol battery's ASan transparency subset — this class of
+out-of-contract driver sequence (looks right through freed memory,
+plain builds pass, ASan aborts) now fails the suite deterministically
+instead of 1.3% of the time. runtime.c itself is unchanged:
+irrt_drop/irrt_val_moved/irrt_set_index/irrt_index match ir-rt
+arm-for-arm; the other three irrt_drop uses in the driver
+(ok_moved_poison, fail_moved_slot, fail_moved_global) never touch
+the source slot after the drop and pin what they set out to pin.
+
+Lesson banked for 5c: the incident is a live demonstration of why
+the plan's (b) statement table spells out the drop protocols per
+place kind — the emitter must generate val_moved for element/field/
+global drops and drop+copy-back for slot drops, and the protocol
+battery now pins both shapes ASan-clean.

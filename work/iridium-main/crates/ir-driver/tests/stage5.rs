@@ -1783,10 +1783,16 @@ fn rt_protocol_battery_matches_rust() {
     assert!(oob.stderr.contains("the array was created here"));
     assert!(oob.stderr.contains("note: the array was created with 2 elements"));
 
-    // ASan transparency across a representative subset
+    // ASan transparency across a representative subset. The moved
+    // family is here deliberately: the element-move case once built
+    // its marker through the slot-drop protocol, leaving the container
+    // dangling — plain builds "passed" by freed-memory luck while ASan
+    // aborted deterministically (heap-use-after-free in
+    // irrt_set_index); this leg is the guard against that class.
     for case in [
         "ok_oob_reads", "ok_append", "ok_moved_poison", "ok_globals", "fail_oob_read_zero",
-        "fail_oob_write", "fail_moved_slot", "fail_unknown_field", "fail_records_by_name",
+        "fail_oob_write", "fail_moved_slot", "fail_moved_element", "fail_moved_global",
+        "fail_unknown_field", "fail_records_by_name",
         "fail_ipairs", "fail_wrong_argc", "fail_not_a_function", "fail_abort", "fail_depth",
     ] {
         let env = [("ASAN_OPTIONS", "detect_leaks=0")];
