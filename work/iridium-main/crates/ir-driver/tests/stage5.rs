@@ -513,3 +513,302 @@ local i = os.remove(1.5)
         tree.stderr
     );
 }
+
+// ---------------------------------------------------------------------------
+// 5b: the C runtime (rt/runtime.c + rt/runtime.h)
+//
+// Slice 5b replaces ir-rt on the bootstrap path with a single-file C11
+// runtime behind the SAME irrt_* ABI compile.rs already imports. Its
+// proof is the tier-D-against-Rust differential: hand-written C drivers
+// call the runtime exactly the way emitted code will (prologue checks,
+// borrow-vs-consume call rules, reverse-order epilogue releases), and
+// the harness byte-compares stdout/stderr/exit code against the Rust
+// tiers running an EQUIVALENT .ir program — never hand-written
+// expectations. The user's ordering for the slice: the three
+// highest-risk areas first, each with its own standalone golden test,
+// then the rest of the runtime.
+// ---------------------------------------------------------------------------
+
+fn rt_root() -> PathBuf {
+    // crates/ir-driver/tests/stage5.rs -> workspace root
+    Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap().to_path_buf()
+}
+
+fn rt_runtime_c() -> PathBuf {
+    rt_root().join("rt/runtime.c")
+}
+
+fn rt_drivers() -> PathBuf {
+    rt_root().join("crates/ir-driver/tests/rt")
+}
+
+/// Compile rt/runtime.c once per test-binary process per mode.
+/// "" = plain; "asan" = ASan+UBSan with -fno-sanitize-recover.
+/// -Werror makes "warning-free under -Wall -Wextra" a test invariant.
+static RT_OBJ_PLAIN: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
+static RT_OBJ_ASAN: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
+
+fn cc_rt_obj(mode: &str) -> Result<PathBuf, String> {
+    let shared = std::env::temp_dir().join(format!("irr_rt_cc_{}", std::process::id()));
+    std::fs::create_dir_all(&shared).map_err(|e| format!("mkdir {}: {e}", shared.display()))?;
+    let out = shared.join(if mode.is_empty() { "runtime.o" } else { "runtime_asan.o" });
+    if out.exists() {
+        return Ok(out);
+    }
+    let mut cmd = Command::new("cc");
+    cmd.arg("-std=c11")
+        .arg("-Wall")
+        .arg("-Wextra")
+        .arg("-Werror")
+        .arg("-pedantic")
+        .arg("-O1")
+        .arg("-I")
+        .arg(rt_root().join("rt"))
+        .arg("-c")
+        .arg(rt_runtime_c())
+        .arg("-o")
+        .arg(&out);
+    if mode == "asan" {
+        cmd.arg("-fsanitize=address,undefined")
+            .arg("-fno-sanitize-recover=all");
+    }
+    let r = cmd.output().map_err(|e| format!("spawn cc: {e}"))?;
+    if !r.status.success() {
+        return Err(format!(
+            "cc rt/runtime.c failed:\n{}{}",
+            String::from_utf8_lossy(&r.stdout),
+            String::from_utf8_lossy(&r.stderr)
+        ));
+    }
+    Ok(out)
+}
+
+fn rt_obj(mode: &str) -> Result<PathBuf, String> {
+    if mode == "asan" {
+        RT_OBJ_ASAN.get_or_init(|| cc_rt_obj("asan")).clone()
+    } else {
+        RT_OBJ_PLAIN.get_or_init(|| cc_rt_obj("")).clone()
+    }
+}
+
+/// Compile one hand-written driver + the (already built) runtime object
+/// into `dir/out_name` and return the exe path.
+fn cc_driver(dir: &Path, driver: &str, out_name: &str, mode: &str, extra: &[&str]) -> Result<PathBuf, String> {
+    let obj = rt_obj(mode)?;
+    let exe = dir.join(out_name);
+    let mut cmd = Command::new("cc");
+    cmd.arg("-std=c11")
+        .arg("-Wall")
+        .arg("-Wextra")
+        .arg("-Werror")
+        .arg("-pedantic")
+        .arg("-O1")
+        .arg("-I")
+        .arg(rt_root().join("rt"))
+        .arg(rt_drivers().join(driver))
+        .arg(&obj)
+        .arg("-lm")
+        .arg("-lpthread");
+    if mode == "asan" {
+        cmd.arg("-fsanitize=address,undefined")
+            .arg("-fno-sanitize-recover=all");
+    }
+    for e in extra {
+        cmd.arg(e);
+    }
+    cmd.arg("-o").arg(&exe);
+    let r = cmd.output().map_err(|e| format!("spawn cc: {e}"))?;
+    if !r.status.success() {
+        return Err(format!(
+            "cc {driver} failed:\n{}{}",
+            String::from_utf8_lossy(&r.stdout),
+            String::from_utf8_lossy(&r.stderr)
+        ));
+    }
+    Ok(exe)
+}
+
+/// Run a built driver (or any exe) in `dir` with args + env.
+fn run_exe(dir: &Path, exe: &Path, args: &[&str], envs: &[(&str, &str)]) -> RunOut {
+    let mut c = Command::new(exe);
+    c.args(args).current_dir(dir).env("NO_COLOR", "1");
+    for (k, v) in envs {
+        c.env(k, v);
+    }
+    let out = c.output().expect("run exe");
+    RunOut {
+        stdout: norm(&String::from_utf8_lossy(&out.stdout)),
+        stderr: norm(&String::from_utf8_lossy(&out.stderr)),
+        code: out.status.code().unwrap_or(-1),
+    }
+}
+
+/// The value battery input for the (a) golden test: one parse candidate
+/// per line, deterministic (fixed-seed xorshift for the random doubles).
+/// Line texts are produced by Rust's own float formatting so every line
+/// round-trips through parse on the oracle tiers by construction.
+fn show_like_ir(v: f64) -> String {
+    if v.fract() == 0.0 && v.is_finite() {
+        format!("{v:.1}")
+    } else {
+        format!("{v}")
+    }
+}
+
+fn gen_float_battery() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let curated = [
+        "0", "-0", "0.0", "-0.0", ".5", "5.", "5.e2", "+5", "-5", "1e", "1E5", "1e-5",
+        "1e+5", "1e400", "1e-400", "inf", "INFINITY", "-Inf", "Infinity", "nan", "NaN",
+        "-nan", "NAN", "+nan", "nan(123)", "0x1p3", "0x1.5p3", "1_000", "1,5", "- 5", "",
+        "  ", "\t", " 42 ", " 7 ", "　5 ", "12.", "0.1", "1/3", "9007199254740993",
+        "18446744073709551616", "1e308", "5e-324", "2.5e-324", "2.2250738585072014e-308",
+        "1.7976931348623157e308", "1e-310", "6.95e-322", "0.30000000000000004",
+        "1e300", "1e21",
+        "123456789012345678901234567890.5", "3.0e-5", "1e19", "-1e19", "0.00000000015",
+        "6.02214076e23", "-0.00000000000000000000000000109",
+    ];
+    for s in curated {
+        out.push(s.to_string());
+    }
+    // powers of two, incl. all the subnormal ones and the overflow edge
+    for k in -1074i32..=1024 {
+        let v = 2f64.powi(k);
+        out.push(show_like_ir(v));
+        out.push(show_like_ir(-v));
+    }
+    // powers of ten across the full exponent range
+    for k in -308i32..=308 {
+        let v = 10f64.powi(k);
+        out.push(show_like_ir(v));
+    }
+    // fractions with long decimal expansions
+    for k in 1..=40i32 {
+        out.push(show_like_ir(k as f64 / 7.0));
+        out.push(show_like_ir(k as f64 / 9.0));
+        out.push(show_like_ir(k as f64 / 11.0));
+        out.push(show_like_ir(k as f64 / 13.0));
+    }
+    // small magnitudes around zero and half/quarter offsets
+    for k in -60i32..=60 {
+        out.push(show_like_ir(k as f64 + 0.5));
+        out.push(show_like_ir(k as f64 - 0.25));
+    }
+    // 1 + 2^-k (the ulp neighborhood of 1)
+    for k in 1..=60i32 {
+        out.push(show_like_ir(1.0 + 2f64.powi(-k)));
+    }
+    // integers as floats, including the exact-representability edges
+    for n in 0..=128i32 {
+        out.push(show_like_ir(n as f64));
+    }
+    out.push(show_like_ir(9007199254740992.0)); // 2^53
+    out.push(show_like_ir(9223372036854775808.0)); // 2^63
+    out.push(show_like_ir(18446744073709551616.0)); // 2^64
+    out.push(show_like_ir(1e21));
+    out.push(show_like_ir(1e20));
+    // random bit patterns (fixed-seed xorshift64): NaN payloads, signs,
+    // subnormals, huge and tiny exponents, everything
+    let mut x: u64 = 0x2026_1209_0000_0005;
+    for _ in 0..2500 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        out.push(show_like_ir(f64::from_bits(x)));
+    }
+    out
+}
+
+/// Risk area (a): float→text formatting and tostring/tonumber parity.
+/// One standalone golden test: the same input battery through the C
+/// runtime's parse/format (drv_a_float.c) and through the Rust tiers'
+/// (an equivalent .ir program) — byte-identical output, thousands of
+/// candidates, edge cases included (negative zero, inf, nan,
+/// subnormals, large/small exponents, integers as floats).
+#[test]
+fn rt_golden_a_float_formatting() {
+    let dir = Dir::new("rt_a_float");
+    let battery = gen_float_battery();
+    assert!(battery.len() >= 3000, "battery too small: {}", battery.len());
+    dir.write("input.txt", &battery.join("\n")); // no trailing newline
+
+    let twin = r#"-- tonumber/tostring parity over the generated float battery
+local content = io.read_file("input.txt")
+if content == nil then
+    io.stderr("cannot read input.txt\n")
+    os.exit(3)
+end
+local lines = string.split(content, "\n")
+for i = 1, #lines do
+    local v = tonumber(lines[i])
+    if v == nil then
+        print("nil")
+    else
+        print(tostring(v))
+    end
+end
+"#;
+    dir.write("prog.ir", twin);
+
+    // the Rust oracle: tree + MIR + native must agree first
+    let tree = run_interp(dir.path(), "prog.ir", false, &[]);
+    let mir = run_interp(dir.path(), "prog.ir", true, &[]);
+    let native = run_native(dir.path(), "prog.ir", &[]);
+    assert_tiers_agree(&tree, &mir, &native);
+    assert_eq!(tree.code, 0, "stderr: {}", tree.stderr);
+    assert_eq!(tree.stdout.lines().count(), battery.len(), "one line per candidate");
+
+    // the C runtime leg, then the sanitizer leg (ASan/UBSan must be
+    // observationally transparent: same bytes, same exit code)
+    let exe = cc_driver(dir.path(), "drv_a_float.c", "drv_a_float", "", &[])
+        .expect("cc drv_a_float");
+    let c = run_exe(dir.path(), &exe, &[], &[]);
+    assert_eq!(
+        (c.code, c.stdout.clone(), c.stderr.clone()),
+        (native.code, native.stdout.clone(), native.stderr.clone()),
+        "C runtime vs Rust native (float formatting / tonumber parity):\n--C--\n{:?}\n--native--\n{:?}",
+        c,
+        native
+    );
+
+    let asan = cc_driver(dir.path(), "drv_a_float.c", "drv_a_float_asan", "asan", &[])
+        .expect("cc drv_a_float (asan)");
+    let ca = run_exe(dir.path(), &asan, &[], &[("ASAN_OPTIONS", "detect_leaks=0")]);
+    assert_eq!(
+        (ca.code, ca.stdout.clone(), ca.stderr.clone()),
+        (c.code, c.stdout.clone(), c.stderr.clone()),
+        "ASan/UBSan build must be byte-transparent:\n--asan--\n{:?}",
+        ca
+    );
+
+    // non-triviality pins (all computed from the Rust oracle's own
+    // behavior, never hand-written): the hard formats are really there,
+    // and a %.17g or raw-strtod implementation would fail them
+    let e300 = format!("{:.1}", 1e300f64); // Rust's own 303-char exact expansion
+    assert!(c.stdout.contains(&format!("{}\n", e300)), "1e300 exact expansion missing");
+    let e324 = format!("{}", 5e-324f64);
+    assert!(c.stdout.contains(&format!("{}\n", e324)), "5e-324 fixed expansion missing");
+    for pin in ["50.0\n", "-0.0\n", "NaN\n", "inf\n", "-inf\n", "0.1\n", "0.5\n", "12.0\n", "500.0\n"] {
+        assert!(c.stdout.contains(pin), "missing pin {pin:?}");
+    }
+    // parse grammar: the invalid candidates all render nil on every
+    // leg — pinned by output adjacency (the curated battery's order is
+    // deterministic): "-5" then "1e"(nil) then "1E5", and "+nan" then
+    // nine invalid candidates then " 42 "
+    for pin in [
+        "-5.0\nnil\n100000.0\n",
+        "NaN\nnil\nnil\nnil\nnil\nnil\nnil\nnil\nnil\nnil\n42.0\n",
+    ] {
+        assert!(c.stdout.contains(pin), "C parse-grammar pin missing: {pin:?}");
+        assert!(native.stdout.contains(pin), "oracle parse-grammar pin missing: {pin:?}");
+    }
+    // and the nil count itself is pinned on both legs (>= 12 invalids)
+    let nils_c = c.stdout.lines().filter(|l| *l == "nil").count();
+    let nils_n = native.stdout.lines().filter(|l| *l == "nil").count();
+    assert_eq!(nils_c, nils_n, "nil counts differ");
+    assert_eq!(nils_c, 11, "the curated battery carries exactly 11 invalid candidates");
+    // the shortest round-trip must NOT be %.17g (that would print
+    // 0.10000000000000001 for 0.1) and NaN must not be "nan"
+    assert!(!c.stdout.contains("0.10000000000000001"), "not shortest round-trip");
+    assert!(!c.stdout.contains("\nnan\n"), "NaN spelling must be Rust's");
+}

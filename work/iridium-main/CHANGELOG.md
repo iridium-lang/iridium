@@ -1,3 +1,36 @@
+## [Unreleased] — Stage 5, slice 5b (part 1): rt/runtime.c core + the float golden
+
+The C runtime's foundation: rt/runtime.h (the irrt_* ABI contract,
+all 60 Rt entries compile.rs imports + irr_boot, byte-identical
+layout to ir-rt's #[repr(C)] types) and rt/runtime.c (~2,500 lines,
+portable C11, libc/libm/libpthread only, warning-free under -Wall
+-Wextra -Werror -pedantic) carrying the value core: values,
+refcounts, strings with lazily-built code-point indexes, arrays,
+interned-key records, checked panics through a full port of the
+rustc-shaped diagnostic renderer (ColorMode::Never bytes, the
+source-map-per-render file-id wart included), the leak registry in
+pointer order, the chunk-global store, the IRR_MAX_DEPTH depth
+budget, and boot with line-buffered stdout (Rust LineWriter
+parity). The float formatter ports Rust's Display: {f:.1} exact
+expansion for integral finite values, shortest-round-trip in fixed
+notation otherwise (exact dyadic digits from 5^k/2^k tables,
+half-up rounding, strtod round-trip checks); tonumber ports
+f64::from_str's grammar (Unicode-trimmed; inf/infinity/nan;
+"d." / ".d"; no strtod superset). The user's risk-area (a) golden
+lands standalone before the rest: a >= 3,000-candidate generated
+battery (negative zero, inf, NaN, subnormals, exponent extremes,
+integers-as-floats, random bit patterns) through a hand-written C
+driver (drv_a_float.c, calling the ABI the way emitted code will)
+vs the same battery through an equivalent .ir program on tree, MIR
+and native — four legs, byte-identical stdout/stderr/exit code,
+never hand-written expectations. The harness cc-compiles the
+runtime with -Werror (clean warnings are a test invariant) and
+under ASan+UBSan (must be byte-transparent). Non-triviality pins:
+the 1e300 exact expansion, 5e-324, NaN spelling, shortest
+round-trip (not %.17g), parse-grammar adjacency rows, the exact
+invalid-candidate count. work/cargo + work/rustup (sandbox toolchain
+homes) gitignored.
+
 ## [Unreleased] — Stage 5, slice 5a (part 2): os.run/os.getenv/os.getpid/os.remove on every tier
 
 The four process builtins the self-hosted driver needs — the one

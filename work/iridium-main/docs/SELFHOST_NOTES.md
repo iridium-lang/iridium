@@ -1476,3 +1476,59 @@ implementation+docs ~245 (est ~250, on the nose); the battery
 plan's ~250 — total slice ~830 lines. The overage is tests and a
 plumbing fix the approval conditions required, not implementation
 sprawl; the implementation itself landed on the estimate.
+
+## Stage 5 slice 5b (part 1): rt/runtime.c core + the float golden
+
+Slice 5b replaces ir-rt on the bootstrap path with a single-file C11
+runtime (rt/runtime.c + rt/runtime.h, ~2,500 C lines in this commit)
+behind the SAME irrt_* ABI compile.rs imports (all 60 Rt entries +
+irr_boot), so 5c's emitter targets it line for line and the Rust and
+C runtimes stay interchangeable per link. This first unit lands the
+half of the runtime the user's risk-area (a) pins — the value core
+(values/refcounts/strings with lazily-built code-point indexes,
+arrays, records keyed by interned pointers in BTreeMap order,
+allocation+OOM, the leak registry as a sorted pointer array, the
+chunk-global store, depth budget with IRR_MAX_DEPTH, boot with
+Rust-LineWriter-equivalent line buffering, and the FULL rustc-shaped
+diagnostic renderer with the source-map-per-render file-id wart the
+leak report needs: first report snippet, later ones header-only).
+
+The hard piece is float→text: Rust's {f:.1} for integral finite
+values (the exact decimal expansion, one fractional digit — glibc
+%.1f matches) and shortest-round-trip Display in FIXED notation
+otherwise (never exponent form). The port computes the exact dyadic
+expansion from cached 5^k/2^k big-digit tables (every double's
+expansion is finite, <= 768 digits), then searches p=1..17 with
+HALF-UP rounding (ties away from zero — Rust flt2dec's choice;
+glibc's %.*e rounds ties to even and loses parity on values like
+2^-25), round-tripping candidates through strtod and trying the
++-1-ulp p-digit neighbors at the interval endpoints, exactly like
+shortest-output algorithms produce. tonumber ports Rust's
+f64::from_str grammar after a Unicode White_Space trim (the full
+25-code-point list): inf/infinity/nan case-insensitive, "d." and
+".d" significands, well-formed exponents only — "1e", "0x1p3",
+"nan(...)" are nil, never a strtod superset.
+
+The proof is the user's risk-area (a) golden, standalone before the
+rest of the runtime: one generated battery (>= 3,000 candidates —
+curated edge cases incl. -0, inf, NaN payloads, subnormals, 1e21,
+2^53/2^63/2^64, powers of two k=-1074..1024, powers of ten
+k=-308..308, 1+2^-k ulp walks, fixed-seed xorshift random bit
+patterns) flows through the C runtime (drv_a_float.c, a hand-written
+driver that calls irrt_str_const/irrt_tonumber/irrt_tostring/
+irrt_print exactly the way emitted code will) and through an
+equivalent .ir program on tree+MIR+native — all four legs must
+agree byte for byte (stdout, stderr, exit code), never hand-written
+expectations. The harness (stage5.rs) cc-compiles runtime.c with
+-Wall -Wextra -Werror -pedantic (warning-free is a test invariant)
+and again under ASan+UBSan with -fno-sanitize-recover (the sanitizer
+build must be observationally transparent: same bytes, same exit
+code). Non-triviality pins computed from the oracle's own behavior:
+the 1e300 303-char exact expansion, 5e-324, -0.0, NaN's spelling,
+shortest-round-trip (NOT %.17g's 0.10000000000000001), the parse
+grammar adjacency rows, and the exact count of invalid candidates
+(11) on both legs.
+
+Housekeeping: work/cargo/ and work/rustup/ (the sandbox's Rust
+toolchain homes inside the checkout's work tree) are gitignored so
+git status stays clean.

@@ -3,3 +3,5 @@ node_modules/
 tool-results/
 scripts/
 download/
+work/cargo/
+work/rustup/
