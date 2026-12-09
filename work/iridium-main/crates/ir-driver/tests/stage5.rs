@@ -979,3 +979,168 @@ fn rt_golden_b_leak_order() {
     assert!(!exit.stderr.contains("IR0620"), "an explicit exit is not a leak");
     assert_eq!(exit.stdout, "2\n");
 }
+// Scratch: the (c) test body to append to stage5.rs AFTER commits 1+2.
+// (kept out of the tree until then so the commit split stays clean)
+
+/// ASCII-only case transform — the INDEPENDENT oracle for the C
+/// runtime's documented divergence (bytes >= 0x80 pass through).
+fn ascii_case(s: &str, upper: bool) -> String {
+    let bytes: Vec<u8> = s
+        .bytes()
+        .map(|b| match (upper, b) {
+            (true, b'a'..=b'z') => b - 32,
+            (false, b'A'..=b'Z') => b + 32,
+            _ => b,
+        })
+        .collect();
+    String::from_utf8(bytes).unwrap()
+}
+
+#[test]
+fn rt_golden_c_case_mapping() {
+    let dir = Dir::new("rt_c_case");
+    let twin = r#"-- case-mapping battery twin
+local content = io.read_file("input.txt")
+if content == nil then
+    io.stderr("cannot read input.txt\n")
+    os.exit(3)
+end
+local lines = string.split(content, "\n")
+for i = 1, #lines do
+    local s = lines[i]
+    if s ~= nil then
+        print(string.upper(s))
+        print(string.lower(s))
+    end
+end
+"#;
+    dir.write("prog.ir", twin);
+
+    // The ASCII battery: every letter, digits, punctuation, the
+    // corpus's actual call sites ("iridium"), mixed words, the empty
+    // line, and one line with all printable ASCII at once.
+    let mut ascii: Vec<String> = Vec::new();
+    for c in 'a'..='z' {
+        ascii.push(c.to_string());
+        ascii.push(c.to_ascii_uppercase().to_string());
+    }
+    for s in [
+        "iridium", "MiXeD CaSe 123 !@#", "hello, world!", "0123456789",
+        "`~!@#$%^&*()-_=+[]{}|;:'\",.<>/?", "already UPPER", "already lower",
+        "a", "z", "A", "Z", "the quick brown fox jumps over the lazy dog",
+        "",
+    ] {
+        ascii.push(s.to_string());
+    }
+    let all_ascii: String = (0u8..=127).filter(|b| *b != b'\n').map(|b| b as char).collect();
+    ascii.push(all_ascii);
+
+    // The Unicode battery: mappings Rust performs and the C runtime
+    // (ASCII-only, by decision) does not — plus control lines where
+    // NEITHER maps (the C runtime must agree there).
+    let unicode = [
+        "é", "É", "ß", "ſ", "İ", "ı", "\u{212A}", /* KELVIN SIGN */
+        "\u{2126}",                               /* OHM SIGN */
+        "αβγδε", "АБВГДабвгд", "ａｂｃ ＡＢＣ", "𐐨𐐩",
+        "äöüßÖÄÜ", "ñÑ", "ǆǅǄ", "\u{01C4}\u{01C5}\u{01C6}",
+        "Mixed ASCII é", "İstanbul ığüş", "Γειά σου Κόσμε", "Привет Мир",
+        "日本語 テキスト", "　ｆｕｌｌｗｉｄｔｈ　", "aÉß", "ÉàB",
+    ];
+
+    let mut full: Vec<String> = ascii.clone();
+    full.extend(unicode.iter().map(|s| s.to_string()));
+
+    // Legs on the ASCII battery: the three Rust tiers agree, and the
+    // two drivers (C runtime, Rust runtime) match them byte for byte.
+    dir.write("input.txt", &ascii.join("\n"));
+    let tree = run_interp(dir.path(), "prog.ir", false, &[]);
+    let mir = run_interp(dir.path(), "prog.ir", true, &[]);
+    let native = run_native(dir.path(), "prog.ir", &[]);
+    assert_tiers_agree(&tree, &mir, &native);
+    assert_eq!(tree.code, 0, "stderr: {}", tree.stderr);
+    assert_eq!(tree.stdout.lines().count(), ascii.len() * 2);
+
+    let c_exe = cc_driver(dir.path(), "drv_c_case.c", "drv_c_c", "", &[]).expect("cc drv_c (C)");
+    let rust_exe = cc_driver_rt(dir.path(), "drv_c_case.c", "drv_c_rust").expect("cc drv_c (Rust)");
+    let asan_exe = cc_driver(dir.path(), "drv_c_case.c", "drv_c_asan", "asan", &[]).expect("cc drv_c (asan)");
+
+    let c_ascii = run_exe(dir.path(), &c_exe, &["ok"], &[]);
+    let r_ascii = run_exe(dir.path(), &rust_exe, &["ok"], &[]);
+    assert_eq!(
+        (c_ascii.code, c_ascii.stdout.clone()),
+        (native.code, native.stdout.clone()),
+        "ASCII battery: the C runtime must match the Rust tiers exactly"
+    );
+    assert_eq!(
+        (r_ascii.code, r_ascii.stdout.clone(), r_ascii.stderr.clone()),
+        (native.code, native.stdout.clone(), native.stderr.clone()),
+        "ASCII battery: the Rust-runtime driver must match the Rust tiers"
+    );
+    let a_ascii = run_exe(dir.path(), &asan_exe, &["ok"], &[("ASAN_OPTIONS", "detect_leaks=0")]);
+    assert_eq!(
+        (a_ascii.code, a_ascii.stdout.clone(), a_ascii.stderr.clone()),
+        (c_ascii.code, c_ascii.stdout.clone(), c_ascii.stderr.clone()),
+        "ASan must be byte-transparent on the ASCII battery"
+    );
+
+    // Non-triviality on the ASCII battery: the mapping is really
+    // happening (computed from the oracle's own bytes).
+    let up_iridium = ascii_case("iridium", true);
+    assert!(c_ascii.stdout.contains(&format!("{}\n", up_iridium)), "upper(iridium) missing");
+    let low_mixed = ascii_case("MiXeD CaSe 123 !@#", false);
+    assert!(c_ascii.stdout.contains(&format!("{}\n", low_mixed)), "lower(mixed) missing");
+
+    // The full battery: the Rust tiers map Unicode; the C runtime is
+    // the documented ASCII-only passthrough — verified against the
+    // INDEPENDENT transform, and pinned as a REAL divergence (must_not)
+    // against the Rust oracle, computed from both legs' actual output.
+    dir.write("input.txt", &full.join("\n"));
+    let native_full = run_native(dir.path(), "prog.ir", &[]);
+    let tree_full = run_interp(dir.path(), "prog.ir", false, &[]);
+    assert_eq!(native_full.stdout, tree_full.stdout, "Rust tiers agree on Unicode case");
+    assert_eq!(native_full.code, 0);
+
+    let c_full = run_exe(dir.path(), &c_exe, &["ok"], &[]);
+    assert_eq!(c_full.code, 0, "stderr: {}", c_full.stderr);
+    // the independent oracle: every line's expected C output
+    let mut expect = String::new();
+    for line in &full {
+        expect.push_str(&format!("{}\n{}\n", ascii_case(line, true), ascii_case(line, false)));
+    }
+    assert_eq!(c_full.stdout, expect, "the C runtime is exactly the ASCII-only transform");
+
+    // must_not: the divergence is real and specific — Rust maps what C
+    // passes through (>= 20 lines), and on the control lines (scripts
+    // with no case mapping) the two agree.
+    let c_lines: Vec<&str> = c_full.stdout.lines().collect();
+    let n_lines: Vec<&str> = native_full.stdout.lines().collect();
+    assert_eq!(c_lines.len(), n_lines.len());
+    let mut diverged = 0;
+    let mut agreed = 0;
+    for i in 0..c_lines.len() {
+        if c_lines[i] != n_lines[i] {
+            diverged += 1;
+        } else {
+            agreed += 1;
+        }
+    }
+    assert!(diverged >= 20, "the documented divergence must show: {diverged} lines differ");
+    assert!(agreed >= 20, "the C runtime must still agree on no-mapping lines: {agreed}");
+    assert_ne!(c_full.stdout, native_full.stdout, "must_not: C != Rust on non-ASCII");
+
+    // The fail case: the ABI-level argument-type panic, byte-identical
+    // between the two runtimes (unreachable from .ir — the type
+    // checker rejects the call first; driver-vs-driver only).
+    let c_fail = run_exe(dir.path(), &c_exe, &["fail"], &[]);
+    let r_fail = run_exe(dir.path(), &rust_exe, &["fail"], &[]);
+    assert_eq!(
+        (c_fail.code, c_fail.stdout.clone(), c_fail.stderr.clone()),
+        (r_fail.code, r_fail.stdout.clone(), r_fail.stderr.clone()),
+        "string.upper(42): both runtimes must render the same IR0604"
+    );
+    assert_eq!(c_fail.code, 101);
+    assert!(
+        c_fail.stderr.contains("error[IR0604]: string.upper: argument 1 must be a string"),
+        "the panic message text"
+    );
+}

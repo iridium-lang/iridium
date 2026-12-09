@@ -1594,3 +1594,44 @@ so the order pin is the FIRST live allocation across differently
 shaped cases — full permutation order would only become observable
 if the report format ever changes (the plan's fallback note about a
 jointly-approved format change stays relevant).
+
+## Stage 5 slice 5b (part 3): risk area (c) — the case-mapping golden
+
+string.upper/lower land in irrt_std (the second live arm) as
+ASCII-only, per the plan's decision tree: the corpus audit (re-run
+for this slice) finds non-ASCII only in comments across the compiler
+sources, the ui corpus and examples; the only call sites case-map
+ASCII names — so the ~40 KB simple-case table is not warranted.
+Bytes >= 0x80 pass through unchanged, a DOCUMENTED divergence from
+the Rust tiers' full Unicode mapping, pinned so it can only change
+deliberately.
+
+The (c) golden (rt_golden_c_case_mapping) runs three oracles at
+once. On the ASCII battery (every letter, digits, punctuation, the
+corpus's actual "iridium" call site, mixed words, the empty line,
+one line with all 127 non-newline ASCII bytes): the three Rust tiers
+agree on an equivalent .ir twin, the C driver matches them
+byte-for-byte, the Rust-runtime driver matches them byte-for-byte
+(driver-vs-driver on identical caller bytes), and the ASan/UBSan
+build is byte-transparent. On the full battery (ASCII + 23 Unicode
+lines: Latin-1, sharp s, long s, dotted I, Kelvin sign, Ohm sign,
+Greek, Cyrillic, fullwidth, Deseret astral-plane, mixed
+ASCII+non-ASCII, plus control lines in scripts with no case
+mapping): the C runtime's output must equal an INDEPENDENT transform
+computed in the test (the ASCII-only map over bytes — a second
+oracle, not the driver's own output), the Rust tiers still agree
+with each other, and the must_not pins hold — the C and Rust outputs
+DIFFER on >= 20 lines (the divergence is real, computed from both
+legs' actual bytes) while agreeing on >= 20 no-mapping lines (the C
+runtime is not simply broken; it agrees exactly where the plan says
+it must). The fail case (string.upper(42) — unreachable from .ir,
+the type checker rejects the call first) compares the IR0604 render
+byte-for-byte between the two runtimes through a runtime-filled
+site table pointing at the twin's real call expression.
+
+The twin itself surfaced a language fact the driver mirrors: array
+indexing yields T?, so the twin unwraps with `if s ~= nil then`
+before string.upper(s) — the method-call sugar would unwrap the Opt
+receiver but the dotted call on a string? local is the clearer shape
+for a golden whose source text is also the driver's embedded
+IRR_SRC.

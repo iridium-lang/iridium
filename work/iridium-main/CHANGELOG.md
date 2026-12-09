@@ -1,3 +1,27 @@
+## [Unreleased] — Stage 5, slice 5b (part 3): risk area (c), the case-mapping golden
+
+string.upper/lower (irrt_std's second live arm) are ASCII-only per
+the plan's decision tree — the re-run corpus audit finds non-ASCII
+only in comments (compiler sources, ui corpus, examples) and every
+call site case-maps ASCII names, so the ~40 KB Unicode simple-case
+table is not warranted. Bytes >= 0x80 pass through: a documented
+divergence, pinned so it can only change deliberately. The golden
+runs three oracles: on the ASCII battery the three Rust tiers agree
+on an equivalent .ir twin and both drivers (C runtime, Rust runtime
+— identical caller bytes) match them byte-for-byte, ASan
+byte-transparent; on the full battery (ASCII + 23 Unicode lines
+incl. sharp s, long s, dotted I, Kelvin/Ohm signs, Greek, Cyrillic,
+fullwidth, astral-plane Deseret, mixed lines, and no-mapping control
+lines) the C output must equal an independent ASCII-only transform
+computed in the test, while must_not pins hold — C and Rust differ
+on >= 20 lines (the divergence is real, from both legs' actual
+bytes) and agree on >= 20 no-mapping lines. string.upper(42) — the
+ABI-level argument-type panic, unreachable from .ir (the type
+checker rejects the call first) — renders byte-identically between
+the runtimes through a runtime-filled site table over the twin's
+real call expression. The twin's `if s ~= nil then` unwrap (array
+indexing yields T?) is mirrored in the driver's embedded source.
+
 ## [Unreleased] — Stage 5, slice 5b (part 2): risk area (b), the leak-report golden
 
 The leak report's behavior and order, pinned driver-vs-driver: the

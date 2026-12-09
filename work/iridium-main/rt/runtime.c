@@ -2444,6 +2444,39 @@ void irrt_std(int32_t f, const Val *argv, int64_t argc, Val *out, uint32_t site)
         fflush(stdout);
         exit(code);
     }
+    /* string.upper / string.lower: ASCII-only. The corpus audit (the
+     * compiler sources, the ui corpus, examples — non-ASCII appears
+     * only in comments; the only call sites case-map ASCII names)
+     * found no non-ASCII case mapping, so the plan's decision applies:
+     * bytes >= 0x80 pass through unchanged, the divergence from the
+     * Rust tiers' full Unicode mapping is documented and pinned by a
+     * must_not test (rt_golden_c_case_mapping) so it can only change
+     * deliberately. */
+    if (f == RT_STRING_UPPER || f == RT_STRING_LOWER) {
+        const char *name = rt_std_full_name(f);
+        if (!(argc >= 1)) {
+            rt_std_panic(name, "missing argument 1", site);
+        }
+        if (argv[0].tag != IRR_TAG_STR) {
+            rt_std_panic(name, "argument 1 must be a string", site);
+        }
+        IrStr *p = (IrStr *)(uintptr_t)argv[0].payload;
+        char *buf = (char *)irrt_malloc(p->len ? p->len : 1);
+        for (size_t i = 0; i < p->len; i++) {
+            char b = rt_str_bytes(p)[i];
+            if (f == RT_STRING_UPPER) {
+                buf[i] = (b >= 'a' && b <= 'z') ? (char)(b - 32) : b;
+            } else {
+                buf[i] = (b >= 'A' && b <= 'Z') ? (char)(b + 32) : b;
+            }
+        }
+        IrStr *r = rt_str_new(buf, p->len);
+        free(buf);
+        *out = rt_val_nil();
+        out->tag = IRR_TAG_STR;
+        out->payload = (uint64_t)(uintptr_t)r;
+        return;
+    }
     rt_bad_op_panic("unknown std function", site);
 }
 
