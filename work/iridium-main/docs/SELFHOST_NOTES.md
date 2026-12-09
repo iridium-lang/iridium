@@ -1635,3 +1635,142 @@ before string.upper(s) — the method-call sugar would unwrap the Opt
 receiver but the dotted call on a string? local is the clearer shape
 for a golden whose source text is also the driver's embedded
 IRR_SRC.
+
+## Stage 5 slice 5b (part 4): the checked-ops layer + its battery
+
+The full checked-operation set lands in runtime.c (~470 C lines):
+irrt_add_i64..irrt_neg_i64 with the exact IR0601/IR0602 message
+shapes (the overflow expr is rebuilt per call — "{a} + {b}", the
+MIN/-1 division gets "(division)", negation gets the bare operand),
+the boxed binops (tag-exact: int/int through the checked i64 ops,
+float/float IEEE, anything else rt_bad_op's "`{op}` cannot be
+applied to {t} and {t}"), the comparisons (partial_cmp semantics:
+NaN incomparable, -0.0 == 0.0, strings byte-lexicographic), val_eq
+(structural; strings by content; records by key lookup; FUNCTION
+VALUES ARE NEVER EQUAL, mirroring ir-rt), not/truthy/len (through
+the code-point index)/neg, and rt_powi — the __powidf2 loop
+(exponentiation by squaring, truncating b/2) that f64::powi lowers
+to, because 12345^6-style inexact powers come out with DIFFERENT
+bytes under a different multiplication order. The overflow checks
+are division-based and sign-partitioned — no UB, no builtins.
+
+The battery (drv_ops.c): the "ok" case mirrors a straight-line .ir
+twin print-for-print (63 lines: the eight edge-pair int rows, ten
+div/intdiv/rem rows, six float rows incl. inf and subnormals, the
+NaN arithmetic row, sixteen pow rows, concat, 19 comparison rows,
+scalar equality incl. Opt-vs-nil, #/not/unary-minus). Legs: the
+three Rust tiers agree on the twin; the C driver and the Rust-
+runtime driver match the twin's native output byte-for-byte; ASan/
+UBSan byte-transparent everywhere. The "fail" cases drive all
+SEVENTEEN panic shapes the layer can produce — ten arithmetic
+(IR0601/IR0602, incl. every MIN/-1 variant and neg-of-MIN), plus
+the ABI-level ones the type checker makes unreachable from .ir:
+mixed-type +, concat with a non-string, < on NaN, < on mixed types,
+# on int/bool, unary minus on a string. Each byte-compares
+C-vs-Rust through the same site table (exit 101, the snippet
+rendered). "ok_eq" carries the container-equality battery
+(structural ==/~= over arrays/records/nested strings, and function
+values) driver-vs-driver.
+
+**A real finding, documented not fixed**: the twin's leak audit
+(ir build is debug-profile = leak tracking ON) exposed a pre-existing
+NATIVE-TIER CODEGEN BUG — `a == b` on arrays or records leaks BOTH
+operands (IR0620 x2, exit 101) while tree/MIR exit 0: the
+comparison's operand buffer refs are never released after the call.
+Minimal repro: `local a = {1,2,3}; local b = {4,5,6}; print(a == b)`
+(build, run). Strings, scalars, <, .., and indexing are unaffected
+(only container ==/~= leaks). NOT fixed in 5b — it is a cross-tier
+codegen fix outside this slice's scope (the C emitter of 5c faces
+the same operand-release question and the fix belongs there, with
+the user's sign-off); the twin excludes container == with a comment,
+and the ok_eq driver-vs-driver leg keeps the semantics fully pinned
+until then. This is exactly what the (b) golden's leak audit exists
+to catch: the C runtime's own battery runs with tracking on, so any
+refcount mistake in runtime.c's operand handling would report IR0620
+the same way — none did (exit 0 across every ok leg).
+
+Estimate check: runtime.c is ~3,120 lines against the plan's ~3,600
+for the whole slice, with the std library still to come — on track.
+
+## Stage 5 slice 5b (parts 5+6): the std library + the protocol battery, mutation-checked
+
+Part 5 completes irrt_std: all 49 StdFn discriminants behind the
+single dispatch (the enum now lives in runtime.h — it IS the ABI, and
+5c's emitter needs the numbers), ported arm-for-arm from stdexec +
+rtstd's special cases: the string battery (code-point-indexed sub/
+find/byte/codepoints through the lazily-built cpidx, the clamping
+rules, the trailing-"" convention, split's empty-separator and
+empty-part semantics, format's slot engine over code points with the
+{{ }} escapes, rep's byte-product limit), the math battery (wrapping
+and checked int pairs, the float functions through libm, and the
+deterministic xorshift64* PRNG — same seed, same draws), the table
+battery (insert/remove/sort/concat/contains/reverse with
+sort_cmp's tag-partitioned order and the BTreeMap-zip deep equality),
+io (read_file validates UTF-8 like Rust's read_to_string — any
+failure is nil; write_file is a bool; stderr writes raw), os
+(getenv with UTF-8 validation, getpid, remove, and os.run as
+fork/execvp/waitpid with the exec-failure pipe so a failed exec is a
+spawn failure (nil), never a phantom 127; 128+signal on signal
+deaths), and the host-state cases (os.args from the caller-owned
+irr_argc/irr_argv through array-from-owned, os.exit's flush-and-go,
+map/filter dispatching back through irr_dispatch — the driver's
+trampoline implements the three callbacks the way compiled code
+would). The two self-prefixed message quirks (string.char,
+math.random double their prefix in the rendered panic) are reproduced
+byte-for-byte. rt_powi from part 4 carries the powi window.
+
+The std battery (drv_std.c, 1,263 lines): the ok case mirrors a
+89-line .ir twin print-for-print — the three Rust tiers agree (env +
+args carried through env-aware runner variants), the C driver and the
+Rust-runtime driver match the twin's native output byte-for-byte,
+ASan is byte-transparent, and the run exits 0 under leak tracking:
+the battery doubles as a refcount audit of every arm (the driver's
+own refcount mistakes — found four by hand + one by ASan — are
+exactly what that audit exists to catch). The case selector is an
+env var so os.args observes the real process arguments like the
+twin's `ir run f.ir -- alpha beta`. 23 fail cases drive every std
+failure path, each byte-compared C-vs-Rust through the same site
+table: argument type/missing per function, domain errors, the HOF
+checks, os.exit's non-int code, os.run's non-string element.
+Two more language facts surfaced and are mirrored: array indexing
+yields T? (the twin unwraps before string.upper), and string.sub's
+arg 3 is typed int? — the trailing-"" convention is unreachable from
+.ir (only through the ABI; nil arg 3 is a runtime error, pinned as a
+fail case on all tiers).
+
+Part 6 is the protocol battery (drv_protocol.c): every panic kind
+the earlier batteries did not drive — IR0603 with the creation-site
+child diagnostic (read and append), the IR0382 family (slot read,
+array element, global store), IR0410 (record and non-record),
+IR0604's records-by-name / set-field-on / ipairs, IR0303 arity, and
+IR0605 recursion through the driver's dispatch callback (the default
+budget and IRR_MAX_DEPTH=8/100, the depth note included) — all
+driver-vs-driver byte-for-byte. The strictness symbols
+(irrt_not_a_function, irrt_abort) are C-side-only by design: the
+driver references them weakly so it links against both runtimes; the
+C leg panics (IR0304 / the abort message), the Rust leg reports the
+symbol's absence, both pinned exactly. ASan over everything found a
+REAL runtime.c bug: the unknown-field / set-field-on panics strlen()d
+the length-carried key bytes (a heap overread that plain glibc
+masked) — fixed by carrying the key length into the diagnostic, and
+a driver refcount bug (gget's out slot is a borrowed copy, not an
+owned ref).
+
+The mutation check (rt_harness_has_teeth): six targeted mutations of
+runtime.c — the add-overflow check removed, NaN respelled, upper made
+a no-op, the leak report reversed, the PRNG shifted, string.sub's
+clamp off by one — each compiled against the matching driver and run;
+every one must diverge from the golden leg. None survive: the
+batteries bite in both directions.
+
+Estimate actuals vs the plan's 5b numbers: ~4,185 lines of runtime.c
++ 275 of runtime.h vs ~3,600 estimated (+18%, inside the 50% rule;
+the overage is the diagnostic renderer and the exact-decimal float
+machinery the plan's (c) section anticipated), 2,834 lines of C
+drivers + ~900 lines of stage5.rs battery beyond the plan's ~450-line
+harness estimate — the overage is the driver-vs-driver oracle legs
+and the fail batteries the slice's own conditions required. Slice
+total: 4 commits carrying 6 logical parts (parts 5+6 landed
+bundled with part 4 when the session ran out of context after the
+tree was green — every part's content landed), 7 goldens/batteries,
+16 stage5 tests.

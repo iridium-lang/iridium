@@ -200,6 +200,10 @@ static size_t utf8_step(const char *s, size_t len, size_t i) {
 /* Decode the code point at i; *step receives its length. */
 static uint32_t utf8_decode(const char *s, size_t len, size_t i, size_t *step) {
     unsigned char b0 = (unsigned char)s[i];
+    size_t dummy;
+    if (!step) {
+        step = &dummy; /* callers that only want the code point */
+    }
     *step = utf8_step(s, len, i);
     switch (*step) {
     case 1:
@@ -1018,22 +1022,22 @@ static void rt_oob_panic(uint64_t index, uint64_t len, uint32_t at_site,
     rt_panic_diag(&d);
 }
 
-static void rt_unknown_field_record(const char *field, uint32_t site) {
+static void rt_unknown_field_record(const char *field, size_t field_len, uint32_t site) {
     RtDiag d;
     rt_diag_init(&d, "IR0410", rt_span_of(site));
     sb_puts(&d.message, "this record has no field `");
-    sb_puts(&d.message, field);
+    sb_putn(&d.message, field, field_len);
     sb_puts(&d.message, "`");
     rt_panic_diag(&d);
 }
 
-static void rt_unknown_field_on(Val v, const char *field, uint32_t site) {
+static void rt_unknown_field_on(Val v, const char *field, size_t field_len, uint32_t site) {
     RtDiag d;
     rt_diag_init(&d, "IR0410", rt_span_of(site));
     sb_puts(&d.message, "a ");
     sb_puts(&d.message, rt_type_name(&v));
     sb_puts(&d.message, " has no field `");
-    sb_puts(&d.message, field);
+    sb_putn(&d.message, field, field_len);
     sb_puts(&d.message, "`");
     rt_panic_diag(&d);
 }
@@ -1056,11 +1060,11 @@ static void rt_records_by_name(uint32_t site) {
     rt_panic_diag(&d);
 }
 
-static void rt_set_field_on(const char *field, uint32_t site) {
+static void rt_set_field_on(const char *field, size_t field_len, uint32_t site) {
     RtDiag d;
     rt_diag_init(&d, "IR0604", rt_span_of(site));
     sb_puts(&d.message, "cannot set field `");
-    sb_puts(&d.message, field);
+    sb_putn(&d.message, field, field_len);
     sb_puts(&d.message, "` on this value");
     rt_panic_diag(&d);
 }
@@ -2143,9 +2147,9 @@ void irrt_get_field(const Val *base, IrStr *key, Val *out, uint32_t site) {
             *out = rt_val_clone(v);
             return;
         }
-        rt_unknown_field_record(rt_str_bytes(key), site);
+        rt_unknown_field_record(rt_str_bytes(key), key->len, site);
     }
-    rt_unknown_field_on(*base, rt_str_bytes(key), site);
+    rt_unknown_field_on(*base, rt_str_bytes(key), key->len, site);
 }
 
 void irrt_set_field(const Val *base, IrStr *key, const Val *value, uint32_t site) {
@@ -2154,7 +2158,7 @@ void irrt_set_field(const Val *base, IrStr *key, const Val *value, uint32_t site
         rt_record_set(r, key, rt_val_clone(*value));
         return;
     }
-    rt_set_field_on(rt_str_bytes(key), site);
+    rt_set_field_on(rt_str_bytes(key), key->len, site);
 }
 
 /* ---- constructors ---- */
@@ -2195,6 +2199,532 @@ void irrt_deep_copy(const Val *v, Val *out, uint32_t site) {
     rt_set_alloc_site(site);
     *out = rt_deep_copy(v);
     rt_set_alloc_site(0xFFFFFFFFu);
+}
+
+/* ------------------------------------------------------------------ */
+/* Checked operations (ir-rt's irrt_*_i64 set, the boxed binops, the   */
+/* comparisons and val_eq — exact message shapes)                      */
+/* ------------------------------------------------------------------ */
+
+/* ir-rt rt_overflow_panic: IR0601 + the Phase 6 help, verbatim. */
+static void rt_overflow_panic(const char *what, const char *expr, uint32_t site) {
+    RtDiag d;
+    rt_diag_init(&d, "IR0601", rt_span_of(site));
+    sb_puts(&d.message, "arithmetic overflow: ");
+    sb_puts(&d.message, expr);
+    sb_puts(&d.message, " does not fit in an int (");
+    sb_puts(&d.message, what);
+    sb_puts(&d.message, ")");
+    rt_diag_help(&d, "use `math.wrapping_add(...)`-style functions if wrapping is intended (Phase 6)");
+    rt_panic_diag(&d);
+}
+
+static void rt_div_zero_panic(uint32_t site) {
+    RtDiag d;
+    rt_diag_init(&d, "IR0602", rt_span_of(site));
+    sb_puts(&d.message, "attempt to divide by zero");
+    rt_diag_help(&d, "check the divisor first: `if count ~= 0 then ... end`");
+    rt_panic_diag(&d);
+}
+
+/* "{a} {op} {b}" into an Sb the caller owns. */
+static void rt_expr_bin(Sb *e, int64_t a, const char *op, int64_t b) {
+    sb_puti(e, a);
+    sb_putc(e, ' ');
+    sb_puts(e, op);
+    sb_putc(e, ' ');
+    sb_puti(e, b);
+}
+
+int64_t irrt_add_i64(int64_t a, int64_t b, uint32_t site) {
+    if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) {
+        Sb e;
+        sb_init(&e);
+        rt_expr_bin(&e, a, "+", b);
+        rt_overflow_panic("checked arithmetic", e.buf, site);
+    }
+    return a + b;
+}
+
+int64_t irrt_sub_i64(int64_t a, int64_t b, uint32_t site) {
+    if ((b < 0 && a > INT64_MAX + b) || (b > 0 && a < INT64_MIN + b)) {
+        Sb e;
+        sb_init(&e);
+        rt_expr_bin(&e, a, "-", b);
+        rt_overflow_panic("checked arithmetic", e.buf, site);
+    }
+    return a - b;
+}
+
+/* a*b overflow without UB (division-based, sign-partitioned). */
+static bool rt_mul_overflows(int64_t a, int64_t b) {
+    if (a == 0 || b == 0) {
+        return false;
+    }
+    if (a == -1) {
+        return b == INT64_MIN;
+    }
+    if (b == -1) {
+        return a == INT64_MIN;
+    }
+    if (a > 0) {
+        if (b > 0) {
+            return a > INT64_MAX / b;
+        }
+        return b < INT64_MIN / a;
+    }
+    if (b > 0) {
+        return a < INT64_MIN / b;
+    }
+    return a < INT64_MAX / b; /* both negative: |a|*|b| vs INT64_MAX */
+}
+
+int64_t irrt_mul_i64(int64_t a, int64_t b, uint32_t site) {
+    if (rt_mul_overflows(a, b)) {
+        Sb e;
+        sb_init(&e);
+        rt_expr_bin(&e, a, "*", b);
+        rt_overflow_panic("checked arithmetic", e.buf, site);
+    }
+    return a * b;
+}
+
+int64_t irrt_div_i64(int64_t a, int64_t b, uint32_t site) {
+    if (b == 0) {
+        rt_div_zero_panic(site);
+    }
+    if (a == INT64_MIN && b == -1) {
+        Sb e;
+        sb_init(&e);
+        rt_expr_bin(&e, a, "/", b);
+        rt_overflow_panic("division", e.buf, site);
+    }
+    return a / b;
+}
+
+int64_t irrt_intdiv_i64(int64_t a, int64_t b, uint32_t site) {
+    if (b == 0) {
+        rt_div_zero_panic(site);
+    }
+    if (a == INT64_MIN && b == -1) {
+        Sb e;
+        sb_init(&e);
+        rt_expr_bin(&e, a, "//", b);
+        rt_overflow_panic("checked arithmetic", e.buf, site);
+    }
+    return a / b;
+}
+
+int64_t irrt_rem_i64(int64_t a, int64_t b, uint32_t site) {
+    if (b == 0) {
+        rt_div_zero_panic(site);
+    }
+    if (a == INT64_MIN && b == -1) {
+        Sb e;
+        sb_init(&e);
+        rt_expr_bin(&e, a, "%", b);
+        rt_overflow_panic("checked arithmetic", e.buf, site);
+    }
+    return a % b;
+}
+
+int64_t irrt_neg_i64(int64_t a, uint32_t site) {
+    if (a == INT64_MIN) {
+        Sb e;
+        sb_init(&e);
+        sb_puti(&e, a);
+        rt_overflow_panic("negation", e.buf, site);
+    }
+    return -a;
+}
+
+/* ir-rt rt_bad_op: IR0604 "`{op}` cannot be applied to {t} and {t}". */
+static void rt_bad_op(const char *op, Val l, Val r, uint32_t site) {
+    RtDiag d;
+    rt_diag_init(&d, "IR0604", rt_span_of(site));
+    sb_puts(&d.message, "`");
+    sb_puts(&d.message, op);
+    sb_puts(&d.message, "` cannot be applied to ");
+    sb_puts(&d.message, rt_type_name(&l));
+    sb_puts(&d.message, " and ");
+    sb_puts(&d.message, rt_type_name(&r));
+    rt_panic_diag(&d);
+}
+
+/* f64::powi -> llvm.powi -> compiler-rt's __powidf2: exponentiation
+ * by squaring with C's truncating b/2 — the exact multiplication
+ * order the Rust tiers' bytes depend on. */
+static double rt_powi(double a, int32_t b) {
+    const int recip = b < 0;
+    double r = 1.0;
+    for (;;) {
+        if (b & 1) {
+            r *= a;
+        }
+        b /= 2;
+        if (b == 0) {
+            break;
+        }
+        a *= a;
+    }
+    return recip ? 1.0 / r : r;
+}
+
+/* ---- the boxed binary ops (the interpreter's binop, tag-exact) ---- */
+
+void irrt_bin_add(const Val *l, const Val *r, Val *out, uint32_t site) {
+    if (l->tag == IRR_TAG_INT && r->tag == IRR_TAG_INT) {
+        irrt_val_from_int(irrt_add_i64(irrt_val_int(l), irrt_val_int(r), site), out);
+        return;
+    }
+    if (l->tag == IRR_TAG_FLOAT && r->tag == IRR_TAG_FLOAT) {
+        irrt_val_from_float(irrt_val_float(l) + irrt_val_float(r), out);
+        return;
+    }
+    rt_bad_op("+", *l, *r, site);
+}
+
+void irrt_bin_sub(const Val *l, const Val *r, Val *out, uint32_t site) {
+    if (l->tag == IRR_TAG_INT && r->tag == IRR_TAG_INT) {
+        irrt_val_from_int(irrt_sub_i64(irrt_val_int(l), irrt_val_int(r), site), out);
+        return;
+    }
+    if (l->tag == IRR_TAG_FLOAT && r->tag == IRR_TAG_FLOAT) {
+        irrt_val_from_float(irrt_val_float(l) - irrt_val_float(r), out);
+        return;
+    }
+    rt_bad_op("-", *l, *r, site);
+}
+
+void irrt_bin_mul(const Val *l, const Val *r, Val *out, uint32_t site) {
+    if (l->tag == IRR_TAG_INT && r->tag == IRR_TAG_INT) {
+        irrt_val_from_int(irrt_mul_i64(irrt_val_int(l), irrt_val_int(r), site), out);
+        return;
+    }
+    if (l->tag == IRR_TAG_FLOAT && r->tag == IRR_TAG_FLOAT) {
+        irrt_val_from_float(irrt_val_float(l) * irrt_val_float(r), out);
+        return;
+    }
+    rt_bad_op("*", *l, *r, site);
+}
+
+void irrt_bin_div(const Val *l, const Val *r, Val *out, uint32_t site) {
+    if (l->tag == IRR_TAG_INT && r->tag == IRR_TAG_INT) {
+        irrt_val_from_int(irrt_div_i64(irrt_val_int(l), irrt_val_int(r), site), out);
+        return;
+    }
+    if (l->tag == IRR_TAG_FLOAT && r->tag == IRR_TAG_FLOAT) {
+        irrt_val_from_float(irrt_val_float(l) / irrt_val_float(r), out);
+        return;
+    }
+    rt_bad_op("/", *l, *r, site);
+}
+
+void irrt_bin_intdiv(const Val *l, const Val *r, Val *out, uint32_t site) {
+    if (l->tag == IRR_TAG_INT && r->tag == IRR_TAG_INT) {
+        irrt_val_from_int(irrt_intdiv_i64(irrt_val_int(l), irrt_val_int(r), site), out);
+        return;
+    }
+    if (l->tag == IRR_TAG_FLOAT && r->tag == IRR_TAG_FLOAT) {
+        irrt_val_from_float(floor(irrt_val_float(l) / irrt_val_float(r)), out);
+        return;
+    }
+    rt_bad_op("//", *l, *r, site);
+}
+
+void irrt_bin_mod(const Val *l, const Val *r, Val *out, uint32_t site) {
+    if (l->tag == IRR_TAG_INT && r->tag == IRR_TAG_INT) {
+        irrt_val_from_int(irrt_rem_i64(irrt_val_int(l), irrt_val_int(r), site), out);
+        return;
+    }
+    if (l->tag == IRR_TAG_FLOAT && r->tag == IRR_TAG_FLOAT) {
+        double a = irrt_val_float(l), b = irrt_val_float(r);
+        irrt_val_from_float(a - b * floor(a / b), out);
+        return;
+    }
+    rt_bad_op("%", *l, *r, site);
+}
+
+void irrt_bin_pow(const Val *l, const Val *r, Val *out, uint32_t site) {
+    if (l->tag == IRR_TAG_INT && r->tag == IRR_TAG_INT) {
+        int64_t a = irrt_val_int(l), b = irrt_val_int(r);
+        if (b >= 0 && b < 32) {
+            irrt_val_from_float(rt_powi((double)a, (int32_t)b), out);
+        } else {
+            irrt_val_from_float(pow((double)a, (double)b), out);
+        }
+        return;
+    }
+    if (l->tag == IRR_TAG_FLOAT && r->tag == IRR_TAG_INT) {
+        irrt_val_from_float(rt_powi(irrt_val_float(l), (int32_t)irrt_val_int(r)), out);
+        return;
+    }
+    if (l->tag == IRR_TAG_FLOAT && r->tag == IRR_TAG_FLOAT) {
+        irrt_val_from_float(pow(irrt_val_float(l), irrt_val_float(r)), out);
+        return;
+    }
+    rt_bad_op("^", *l, *r, site);
+}
+
+void irrt_concat(const Val *l, const Val *r, Val *out, uint32_t site) {
+    if (l->tag == IRR_TAG_STR && r->tag == IRR_TAG_STR) {
+        IrStr *a = (IrStr *)(uintptr_t)l->payload;
+        IrStr *b = (IrStr *)(uintptr_t)r->payload;
+        Sb s;
+        sb_init(&s);
+        sb_putn(&s, rt_str_bytes(a), a->len);
+        sb_putn(&s, rt_str_bytes(b), b->len);
+        IrStr *p = rt_str_new(s.buf, s.len);
+        sb_free(&s);
+        *out = rt_val_nil();
+        out->tag = IRR_TAG_STR;
+        out->payload = (uint64_t)(uintptr_t)p;
+        return;
+    }
+    rt_bad_op("..", *l, *r, site);
+}
+
+/* ---- comparisons ---- */
+
+/* -1 / 0 / 1 when comparable; 2 = incomparable (bad op). Floats: NaN
+ * is incomparable with everything (partial_cmp None); -0.0 == 0.0. */
+static int rt_try_cmp(Val l, Val r) {
+    if (l.tag == IRR_TAG_INT && r.tag == IRR_TAG_INT) {
+        int64_t a = (int64_t)l.payload, b = (int64_t)r.payload;
+        return a < b ? -1 : a > b ? 1 : 0;
+    }
+    if (l.tag == IRR_TAG_FLOAT && r.tag == IRR_TAG_FLOAT) {
+        double a, b;
+        memcpy(&a, &l.payload, 8);
+        memcpy(&b, &r.payload, 8);
+        if (isnan(a) || isnan(b)) {
+            return 2;
+        }
+        return a < b ? -1 : a > b ? 1 : 0;
+    }
+    if (l.tag == IRR_TAG_STR && r.tag == IRR_TAG_STR) {
+        IrStr *a = (IrStr *)(uintptr_t)l.payload;
+        IrStr *b = (IrStr *)(uintptr_t)r.payload;
+        size_t m = a->len < b->len ? a->len : b->len;
+        int c = memcmp(rt_str_bytes(a), rt_str_bytes(b), m);
+        if (c != 0) {
+            return c < 0 ? -1 : 1;
+        }
+        return a->len < b->len ? -1 : a->len > b->len ? 1 : 0;
+    }
+    return 2;
+}
+
+/* keep: -1 = "<", 1 = ">", 0 = "<=", 2 = ">=" */
+static void rt_cmp_out(const Val *l, const Val *r, Val *out, uint32_t site,
+                       const char *op, int keep) {
+    int o = rt_try_cmp(*l, *r);
+    if (o == 2) {
+        rt_bad_op(op, *l, *r, site);
+    }
+    bool v;
+    if (keep == -1) {
+        v = (o == -1);
+    } else if (keep == 1) {
+        v = (o == 1);
+    } else if (keep == 0) {
+        v = (o != 1);
+    } else {
+        v = (o != -1);
+    }
+    *out = rt_val_bool_(v);
+}
+
+void irrt_cmp_lt(const Val *l, const Val *r, Val *out, uint32_t site) {
+    rt_cmp_out(l, r, out, site, "<", -1);
+}
+
+void irrt_cmp_gt(const Val *l, const Val *r, Val *out, uint32_t site) {
+    rt_cmp_out(l, r, out, site, ">", 1);
+}
+
+void irrt_cmp_le(const Val *l, const Val *r, Val *out, uint32_t site) {
+    rt_cmp_out(l, r, out, site, "<=", 0);
+}
+
+void irrt_cmp_ge(const Val *l, const Val *r, Val *out, uint32_t site) {
+    rt_cmp_out(l, r, out, site, ">=", 2);
+}
+
+/* Structural equality (ir-rt val_eq): tag-exact; strings by content;
+ * arrays element-wise; records by key lookup; functions NEVER equal. */
+static bool rt_val_eq(Val l, Val r) {
+    if (l.tag != r.tag) {
+        return false;
+    }
+    switch (l.tag) {
+    case IRR_TAG_NIL:
+        return true;
+    case IRR_TAG_BOOL:
+        return (l.payload != 0) == (r.payload != 0);
+    case IRR_TAG_INT:
+        return l.payload == r.payload;
+    case IRR_TAG_FLOAT: {
+        double a, b;
+        memcpy(&a, &l.payload, 8);
+        memcpy(&b, &r.payload, 8);
+        return a == b; /* IEEE: -0.0 == 0.0, NaN != NaN */
+    }
+    case IRR_TAG_STR: {
+        IrStr *a = (IrStr *)(uintptr_t)l.payload;
+        IrStr *b = (IrStr *)(uintptr_t)r.payload;
+        return a->len == b->len && memcmp(rt_str_bytes(a), rt_str_bytes(b), a->len) == 0;
+    }
+    case IRR_TAG_ARRAY: {
+        IrArray *a = (IrArray *)(uintptr_t)l.payload;
+        IrArray *b = (IrArray *)(uintptr_t)r.payload;
+        if (a->len != b->len) {
+            return false;
+        }
+        for (size_t i = 0; i < a->len; i++) {
+            if (!rt_val_eq(a->vec[i], b->vec[i])) {
+                return false;
+            }
+        }
+        return true;
+    }
+    case IRR_TAG_RECORD: {
+        IrRecord *a = (IrRecord *)(uintptr_t)l.payload;
+        IrRecord *b = (IrRecord *)(uintptr_t)r.payload;
+        if (a->len != b->len) {
+            return false;
+        }
+        for (size_t i = 0; i < a->len; i++) {
+            Val w;
+            if (!rt_rec_lookup(b, a->map[i].key, &w) || !rt_val_eq(a->map[i].val, w)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    default:
+        return false; /* function values are never equal (ir-rt) */
+    }
+}
+
+/* Deep equality (ir-rt val_deep_eq — table.contains): records compare
+ * entry-wise in pointer order (the BTreeMap zip), not by lookup. */
+static bool rt_val_deep_eq(Val l, Val r) {
+    if (l.tag != r.tag) {
+        return false;
+    }
+    switch (l.tag) {
+    case IRR_TAG_NIL:
+        return true;
+    case IRR_TAG_BOOL:
+    case IRR_TAG_INT:
+        return l.payload == r.payload;
+    case IRR_TAG_FLOAT: {
+        double a, b;
+        memcpy(&a, &l.payload, 8);
+        memcpy(&b, &r.payload, 8);
+        return a == b;
+    }
+    case IRR_TAG_STR: {
+        IrStr *a = (IrStr *)(uintptr_t)l.payload;
+        IrStr *b = (IrStr *)(uintptr_t)r.payload;
+        return a->len == b->len && memcmp(rt_str_bytes(a), rt_str_bytes(b), a->len) == 0;
+    }
+    case IRR_TAG_ARRAY: {
+        IrArray *a = (IrArray *)(uintptr_t)l.payload;
+        IrArray *b = (IrArray *)(uintptr_t)r.payload;
+        if (a->len != b->len) {
+            return false;
+        }
+        for (size_t i = 0; i < a->len; i++) {
+            if (!rt_val_deep_eq(a->vec[i], b->vec[i])) {
+                return false;
+            }
+        }
+        return true;
+    }
+    case IRR_TAG_RECORD: {
+        IrRecord *a = (IrRecord *)(uintptr_t)l.payload;
+        IrRecord *b = (IrRecord *)(uintptr_t)r.payload;
+        if (a->len != b->len) {
+            return false;
+        }
+        /* entries are sorted by key pointer == BTreeMap order */
+        for (size_t i = 0; i < a->len; i++) {
+            if (a->map[i].key != b->map[i].key
+                || !rt_val_deep_eq(a->map[i].val, b->map[i].val)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
+void irrt_cmp_eq(const Val *l, const Val *r, Val *out) {
+    *out = rt_val_bool_(rt_val_eq(*l, *r));
+}
+
+void irrt_cmp_ne(const Val *l, const Val *r, Val *out) {
+    *out = rt_val_bool_(!rt_val_eq(*l, *r));
+}
+
+void irrt_not(const Val *v, Val *out) {
+    *out = rt_val_bool_(!irrt_truthy(v));
+}
+
+bool irrt_truthy(const Val *v) {
+    if (v->tag == IRR_TAG_NIL) {
+        return false;
+    }
+    if (v->tag == IRR_TAG_BOOL) {
+        return v->payload != 0;
+    }
+    return true;
+}
+
+/* ir-rt rt_len_on / rt_un_on */
+static void rt_len_on(const Val *v, uint32_t site) {
+    RtDiag d;
+    rt_diag_init(&d, "IR0604", rt_span_of(site));
+    sb_puts(&d.message, "`#` cannot be applied to a ");
+    sb_puts(&d.message, rt_type_name(v));
+    rt_panic_diag(&d);
+}
+
+static void rt_un_on(const char *op, const Val *v, uint32_t site) {
+    RtDiag d;
+    rt_diag_init(&d, "IR0604", rt_span_of(site));
+    sb_puts(&d.message, "`");
+    sb_puts(&d.message, op);
+    sb_puts(&d.message, "` cannot be applied to a ");
+    sb_puts(&d.message, rt_type_name(v));
+    rt_panic_diag(&d);
+}
+
+int64_t irrt_len(const Val *v, uint32_t site) {
+    if (v->tag == IRR_TAG_STR) {
+        return (int64_t)rt_ensure_cpidx((IrStr *)(uintptr_t)v->payload)->n;
+    }
+    if (v->tag == IRR_TAG_ARRAY) {
+        return (int64_t)((IrArray *)(uintptr_t)v->payload)->len;
+    }
+    rt_len_on(v, site);
+    return 0; /* unreachable: rt_len_on panics */
+}
+
+void irrt_neg(const Val *v, Val *out, uint32_t site) {
+    if (v->tag == IRR_TAG_INT) {
+        irrt_val_from_int(irrt_neg_i64((int64_t)v->payload, site), out);
+        return;
+    }
+    if (v->tag == IRR_TAG_FLOAT) {
+        irrt_val_from_float(-irrt_val_float(v), out);
+        return;
+    }
+    rt_un_on("-", v, site);
 }
 
 /* ---- builtins ---- */
@@ -2334,23 +2864,7 @@ void irrt_not_a_function(uint32_t site) {
 /* silently.                                                            */
 /* ------------------------------------------------------------------ */
 
-/* StdFn discriminants (stdfn.rs ALL — the order the enum declares). */
-enum {
-    RT_STRING_LEN = 0,  RT_STRING_SUB,      RT_STRING_UPPER,    RT_STRING_LOWER,
-    RT_STRING_REP,      RT_STRING_FIND,     RT_STRING_FORMAT,   RT_STRING_BYTE,
-    RT_STRING_CHAR,     RT_STRING_STARTS,   RT_STRING_ENDS,     RT_STRING_TRIM,
-    RT_STRING_SPLIT,    RT_STRING_CODEPOINTS,
-    RT_MATH_ABS,        RT_MATH_FLOOR,      RT_MATH_CEIL,       RT_MATH_SQRT,
-    RT_MATH_MIN,        RT_MATH_MAX,        RT_MATH_POW,        RT_MATH_WRAPPING_ADD,
-    RT_MATH_WRAPPING_SUB, RT_MATH_WRAPPING_MUL, RT_MATH_CHECKED_ADD,
-    RT_MATH_CHECKED_SUB, RT_MATH_CHECKED_MUL, RT_MATH_SIN,      RT_MATH_COS,
-    RT_MATH_TAN,        RT_MATH_RANDOM,     RT_MATH_RANDOM_SEED,
-    RT_TABLE_INSERT,    RT_TABLE_REMOVE,    RT_TABLE_SORT,      RT_TABLE_CONCAT,
-    RT_TABLE_MAP,       RT_TABLE_FILTER,    RT_TABLE_CONTAINS,  RT_TABLE_REVERSE,
-    RT_IO_READ_FILE,    RT_IO_WRITE_FILE,   RT_IO_STDERR,
-    RT_OS_ARGS,         RT_OS_EXIT,         RT_OS_RUN,          RT_OS_GETENV,
-    RT_OS_GETPID,       RT_OS_REMOVE
-};
+/* the StdFn discriminant enum lives in runtime.h (the ABI) */
 
 /* ir-rt rt_std_panic: IR0604 "{full_name}: {msg}". */
 static void rt_std_panic(const char *full_name, const char *msg, uint32_t site) {
@@ -2427,40 +2941,611 @@ static const char *rt_std_full_name(int32_t f) {
     }
 }
 
+/* ---- the std call context + argument helpers (stdexec's want_*) ---- */
+
+typedef struct {
+    const Val *argv;
+    int64_t argc;
+    uint32_t site;
+    int32_t f;
+    const char *name; /* full dotted name */
+} RtStdCtx;
+
+/* IR0604 "{name}: missing argument {n}" */
+static void rt_std_panic_missing(const RtStdCtx *c, int64_t n) {
+    Sb m;
+    sb_init(&m);
+    sb_puts(&m, "missing argument ");
+    sb_puti(&m, n);
+    rt_std_panic(c->name, m.buf, c->site);
+}
+
+/* IR0604 "{name}: argument {n} must be {what}" */
+static void rt_std_panic_arg(const RtStdCtx *c, int64_t n, const char *what) {
+    Sb m;
+    sb_init(&m);
+    sb_puts(&m, "argument ");
+    sb_puti(&m, n);
+    sb_puts(&m, " must be ");
+    sb_puts(&m, what);
+    rt_std_panic(c->name, m.buf, c->site);
+}
+
+/* IR0604 "{name}: {msg}" (dynamic msg) */
+static void rt_std_panic_str(const RtStdCtx *c, const char *msg) {
+    rt_std_panic(c->name, msg, c->site);
+}
+
+static IrStr *rt_arg_str(const RtStdCtx *c, int64_t i) {
+    if (i >= c->argc) {
+        rt_std_panic_missing(c, i + 1);
+    }
+    const Val *v = &c->argv[i];
+    if (v->tag != IRR_TAG_STR) {
+        rt_std_panic_arg(c, i + 1, "a string");
+    }
+    return (IrStr *)(uintptr_t)v->payload;
+}
+
+static int64_t rt_arg_int(const RtStdCtx *c, int64_t i) {
+    if (i >= c->argc) {
+        rt_std_panic_missing(c, i + 1);
+    }
+    const Val *v = &c->argv[i];
+    if (v->tag != IRR_TAG_INT) {
+        rt_std_panic_arg(c, i + 1, "an int");
+    }
+    return (int64_t)v->payload;
+}
+
+/* want_num: float as-is, int widened, anything else an error. */
+static double rt_arg_num(const RtStdCtx *c, int64_t i) {
+    if (i >= c->argc) {
+        rt_std_panic_missing(c, i + 1);
+    }
+    const Val *v = &c->argv[i];
+    if (v->tag == IRR_TAG_FLOAT) {
+        return irrt_val_float(v);
+    }
+    if (v->tag == IRR_TAG_INT) {
+        return (double)(int64_t)v->payload;
+    }
+    rt_std_panic_arg(c, i + 1, "a number");
+    return 0.0; /* unreachable: the panic exits */
+}
+
+static const Val *rt_arg_arr(const RtStdCtx *c, int64_t i) {
+    if (i >= c->argc) {
+        rt_std_panic_missing(c, i + 1);
+    }
+    const Val *v = &c->argv[i];
+    if (v->tag != IRR_TAG_ARRAY) {
+        rt_std_panic_arg(c, i + 1, "an array");
+    }
+    return v;
+}
+
+/* ---- value builders (RtHost's mk_*) ---- */
+
+static Val rt_mk_str_owned(const char *bytes, size_t len) {
+    IrStr *p = rt_str_new(bytes, len);
+    Val v = rt_val_nil();
+    v.tag = IRR_TAG_STR;
+    v.payload = (uint64_t)(uintptr_t)p;
+    return v;
+}
+
+static Val rt_mk_str_sb(Sb *sb) {
+    Val v = rt_mk_str_owned(sb->buf ? sb->buf : "", sb->len);
+    sb_free(sb);
+    return v;
+}
+
+/* array_from_vec: TAKES the refs of items (ir-rt's raw constructor —
+ * os.args and the HOF rebuild hand owned Vals in). */
+static Val rt_array_from_owned(Val *items, size_t n) {
+    IrArray *a = (IrArray *)irrt_malloc(sizeof(IrArray));
+    a->hdr.refs = 1;
+    a->hdr.site = rt_leak_note_site(); /* u32::MAX outside brackets */
+    a->hdr.len0 = (uint32_t)n;
+    a->len = n;
+    a->cap = n;
+    a->vec = (Val *)irrt_malloc((n ? n : 1) * sizeof(Val));
+    for (size_t i = 0; i < n; i++) {
+        a->vec[i] = items[i];
+    }
+    rt_leak_on_alloc(a);
+    return rt_arr_val(a);
+}
+
+/* RtHost::mk_array: clones each item (+1), the caller keeps its refs. */
+static Val rt_mk_array(const Val *items, size_t n) {
+    Val *tmp = (Val *)irrt_malloc((n ? n : 1) * sizeof(Val));
+    for (size_t i = 0; i < n; i++) {
+        tmp[i] = rt_val_clone(items[i]);
+    }
+    Val v = rt_array_from_owned(tmp, n);
+    free(tmp);
+    return v;
+}
+
+/* ---- UTF-8 encode (string.char) + strict validation ---- */
+
+static void utf8_encode(Sb *sb, uint32_t cp) {
+    if (cp < 0x80) {
+        sb_putc(sb, (char)cp);
+    } else if (cp < 0x800) {
+        sb_putc(sb, (char)(0xC0 | (cp >> 6)));
+        sb_putc(sb, (char)(0x80 | (cp & 0x3F)));
+    } else if (cp < 0x10000) {
+        sb_putc(sb, (char)(0xE0 | (cp >> 12)));
+        sb_putc(sb, (char)(0x80 | ((cp >> 6) & 0x3F)));
+        sb_putc(sb, (char)(0x80 | (cp & 0x3F)));
+    } else {
+        sb_putc(sb, (char)(0xF0 | (cp >> 18)));
+        sb_putc(sb, (char)(0x80 | ((cp >> 12) & 0x3F)));
+        sb_putc(sb, (char)(0x80 | ((cp >> 6) & 0x3F)));
+        sb_putc(sb, (char)(0x80 | (cp & 0x3F)));
+    }
+}
+
+/* Strict UTF-8 validation (io.read_file / os.getenv parity with
+ * Rust's from_utf8 / env::var NotUnicode). */
+static bool rt_utf8_valid(const char *s, size_t len) {
+    size_t i = 0;
+    while (i < len) {
+        unsigned char b0 = (unsigned char)s[i];
+        if (b0 < 0x80) {
+            i += 1;
+            continue;
+        }
+        size_t step;
+        uint32_t cp = utf8_decode(s, len, i, &step);
+        if (step == 1) {
+            return false; /* stray continuation / invalid lead */
+        }
+        if (b0 >= 0xC0 && b0 <= 0xDF) {
+            if (cp < 0x80) {
+                return false; /* overlong */
+            }
+        } else if (b0 >= 0xE0 && b0 <= 0xEF) {
+            if (cp < 0x800) {
+                return false; /* overlong */
+            }
+            if (cp >= 0xD800 && cp <= 0xDFFF) {
+                return false; /* surrogate */
+            }
+        } else if (b0 >= 0xF0 && b0 <= 0xF7) {
+            if (cp < 0x10000 || cp > 0x10FFFF) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        i += step;
+    }
+    return true;
+}
+
+/* ---- deterministic PRNG (stdexec's xorshift64*) ---- */
+
+static uint64_t g_rng = 0x9E3779B97F4A7C15ull;
+
+static void rt_seed_random(int64_t seed) {
+    uint64_t s = (uint64_t)seed ^ 0x2545F4914F6CDD1Dull;
+    g_rng = (s == 0) ? 0x9E3779B97F4A7C15ull : s;
+}
+
+static uint64_t rt_next_random(uint64_t span) {
+    uint64_t x = g_rng;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    g_rng = x;
+    uint64_t r = x * 0x2545F4914F6CDD1Dull;
+    if (span <= 1) {
+        return 0;
+    }
+    return (uint64_t)((double)(r >> 11) / 9007199254740992.0 * (double)span);
+}
+
+/* ---- small helpers ---- */
+
+static int64_t rt_clamp_i64(int64_t v, int64_t lo, int64_t hi) {
+    if (v < lo) {
+        return lo;
+    }
+    if (v > hi) {
+        return hi;
+    }
+    return v;
+}
+
+/* first occurrence of needle in s[at..len), or (size_t)-1 */
+static size_t rt_find_bytes(const char *s, size_t len, size_t at,
+                            const char *needle, size_t nlen) {
+    if (nlen == 0) {
+        return at;
+    }
+    if (len < nlen) {
+        return (size_t)-1;
+    }
+    for (size_t i = at; i + nlen <= len; i++) {
+        if (memcmp(s + i, needle, nlen) == 0) {
+            return i;
+        }
+    }
+    return (size_t)-1;
+}
+
+/* table.sort's comparator (stdexec sort_cmp): -1/0/1, 2 = error. */
+static int rt_sort_cmp(Val a, Val b) {
+    if (a.tag == IRR_TAG_FLOAT && b.tag == IRR_TAG_FLOAT) {
+        double x = irrt_val_float(&a), y = irrt_val_float(&b);
+        if (isnan(x) || isnan(y)) {
+            return 0; /* partial_cmp().unwrap_or(Equal) */
+        }
+        return x < y ? -1 : x > y ? 1 : 0;
+    }
+    if (a.tag == IRR_TAG_STR && b.tag == IRR_TAG_STR) {
+        IrStr *x = (IrStr *)(uintptr_t)a.payload;
+        IrStr *y = (IrStr *)(uintptr_t)b.payload;
+        size_t m = x->len < y->len ? x->len : y->len;
+        int c = memcmp(rt_str_bytes(x), rt_str_bytes(y), m);
+        if (c != 0) {
+            return c < 0 ? -1 : 1;
+        }
+        return x->len < y->len ? -1 : x->len > y->len ? 1 : 0;
+    }
+    if (a.tag == IRR_TAG_INT && b.tag == IRR_TAG_INT) {
+        int64_t x = (int64_t)a.payload, y = (int64_t)b.payload;
+        return x < y ? -1 : x > y ? 1 : 0;
+    }
+    return 2;
+}
+
+/* ---- string.format's slot engine (stdexec format_slots) ---- */
+
+static Val rt_format_slots(const RtStdCtx *c, IrStr *fmt) {
+    const char *s = rt_str_bytes(fmt);
+    size_t len = fmt->len;
+    size_t nargs = (c->argc > 1) ? (size_t)(c->argc - 1) : 0;
+    Sb out;
+    sb_init(&out);
+    size_t i = 0;
+    size_t next = 0;
+    while (i < len) {
+        size_t step;
+        uint32_t cp = utf8_decode(s, len, i, &step);
+        if (cp == '{') {
+            size_t j = i + step;
+            uint32_t peek = 0;
+            size_t pstep = 0;
+            if (j < len) {
+                peek = utf8_decode(s, len, j, &pstep);
+            }
+            if (peek == '{') {
+                sb_putc(&out, '{');
+                i = j + pstep;
+            } else if (peek == '}') {
+                if (next >= nargs) {
+                    Sb m;
+                    sb_init(&m);
+                    sb_puts(&m, "not enough values for the format string: slot ");
+                    sb_putu(&m, (uint64_t)(next + 1));
+                    sb_puts(&m, " of ");
+                    sb_putu(&m, (uint64_t)nargs);
+                    rt_std_panic_str(c, m.buf);
+                }
+                rt_show(&out, &c->argv[1 + next]);
+                next++;
+                i = j + pstep;
+            } else {
+                rt_std_panic_str(c, "format string expects `{}` or `{{`");
+            }
+        } else if (cp == '}') {
+            size_t j = i + step;
+            uint32_t peek = 0;
+            size_t pstep = 0;
+            if (j < len) {
+                peek = utf8_decode(s, len, j, &pstep);
+            }
+            if (peek == '}') {
+                sb_putc(&out, '}');
+                i = j + pstep;
+            } else {
+                rt_std_panic_str(c, "a single `}` in a format string must be written `}}`");
+            }
+        } else {
+            sb_putn(&out, s + i, step);
+            i += step;
+        }
+    }
+    return rt_mk_str_sb(&out);
+}
+
+/* ---- table.map / table.filter (rtstd rt_hof): dispatch back into  */
+/* compiled user functions through irr_dispatch, element-at-a-time   */
+
+static Val rt_hof(const RtStdCtx *c) {
+    if (!(c->argc >= 1) || c->argv[0].tag != IRR_TAG_ARRAY) {
+        rt_std_panic_str(c, "the first argument must be an array");
+    }
+    if (!(c->argc >= 2) || c->argv[1].tag != IRR_TAG_FUNC) {
+        rt_std_panic_str(c, "the second argument must be a function");
+    }
+    IrArray *arr = (IrArray *)(uintptr_t)c->argv[0].payload;
+    int64_t fid = (int64_t)c->argv[1].payload;
+    bool is_filter = (c->f == RT_TABLE_FILTER);
+    size_t cap = 16, n_out = 0;
+    Val *out = (Val *)irrt_malloc(cap * sizeof(Val));
+    for (size_t i = 0; i < arr->len; i++) {
+        Val elem = arr->vec[i];
+        Val cargv[1];
+        cargv[0] = rt_val_clone(elem); /* the call owns a ref */
+        Val ret = rt_val_nil();
+        irr_dispatch(fid, 1, cargv, &ret);
+        if (is_filter) {
+            Val keep = rt_val_clone(elem);
+            bool truthy = !(ret.tag == IRR_TAG_NIL || (ret.tag == IRR_TAG_BOOL && ret.payload == 0));
+            if (truthy) {
+                if (n_out == cap) {
+                    cap *= 2;
+                    Val *no = (Val *)realloc(out, cap * sizeof(Val));
+                    if (!no) {
+                        rt_oom(cap * sizeof(Val));
+                    }
+                    out = no;
+                }
+                out[n_out++] = keep;
+            } else {
+                rt_val_drop(keep);
+            }
+        } else {
+            if (n_out == cap) {
+                cap *= 2;
+                Val *no = (Val *)realloc(out, cap * sizeof(Val));
+                if (!no) {
+                    rt_oom(cap * sizeof(Val));
+                }
+                out = no;
+            }
+            out[n_out++] = ret; /* owns the returned ref */
+        }
+        rt_val_drop(cargv[0]);
+    }
+    /* rebuild through mk_array semantics (+1 each), then release the
+     * working refs — net one ref per element, like rtstd */
+    Val result = rt_mk_array(out, n_out);
+    for (size_t i = 0; i < n_out; i++) {
+        rt_val_drop(out[i]);
+    }
+    free(out);
+    return result;
+}
+
+/* ---- io.read_file: whole file, nil on ANY failure incl. bad UTF-8 */
+
+static Val rt_read_file(IrStr *path) {
+    char *zp = (char *)irrt_malloc(path->len + 1);
+    memcpy(zp, rt_str_bytes(path), path->len);
+    zp[path->len] = 0;
+    FILE *f = fopen(zp, "rb");
+    free(zp);
+    if (!f) {
+        return rt_val_nil();
+    }
+    Sb sb;
+    sb_init(&sb);
+    char chunk[8192];
+    size_t got;
+    while ((got = fread(chunk, 1, sizeof chunk, f)) > 0) {
+        sb_putn(&sb, chunk, got);
+    }
+    bool bad = ferror(f) != 0;
+    fclose(f);
+    if (bad || !rt_utf8_valid(sb.buf ? sb.buf : "", sb.len)) {
+        sb_free(&sb);
+        return rt_val_nil();
+    }
+    return rt_mk_str_sb(&sb);
+}
+
+/* ---- os.run: fork/execvp/waitpid with the exec-failure pipe.     */
+/* nil on spawn failure, int code, 128+signal on signal death.       */
+
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
+static Val rt_int_val(int64_t i) {
+    Val v = rt_val_nil();
+    v.tag = IRR_TAG_INT;
+    v.payload = (uint64_t)i;
+    return v;
+}
+
+static Val rt_os_run(const RtStdCtx *c) {
+    IrStr *cmd = rt_arg_str(c, 0);
+    const Val *arrv = rt_arg_arr(c, 1);
+    IrArray *arr = (IrArray *)(uintptr_t)arrv->payload;
+    /* every element must be a string (element N is 1-based in the msg) */
+    for (size_t i = 0; i < arr->len; i++) {
+        if (arr->vec[i].tag != IRR_TAG_STR) {
+            Sb m;
+            sb_init(&m);
+            sb_puts(&m, "argument 2 must be an array of strings (element ");
+            sb_putu(&m, (uint64_t)(i + 1));
+            sb_puts(&m, " is not a string)");
+            rt_std_panic_str(c, m.buf);
+        }
+    }
+#if defined(__unix__) || defined(__APPLE__)
+    {
+        /* C argv[0] = cmd, then the elements, then NULL (std::process) */
+        size_t n = arr->len;
+        char **cargv = (char **)irrt_malloc((n + 2) * sizeof(char *));
+        cargv[0] = (char *)irrt_malloc(cmd->len + 1);
+        memcpy(cargv[0], rt_str_bytes(cmd), cmd->len);
+        cargv[0][cmd->len] = 0;
+        for (size_t i = 0; i < n; i++) {
+            IrStr *e = (IrStr *)(uintptr_t)arr->vec[i].payload;
+            cargv[i + 1] = (char *)irrt_malloc(e->len + 1);
+            memcpy(cargv[i + 1], rt_str_bytes(e), e->len);
+            cargv[i + 1][e->len] = 0;
+        }
+        cargv[n + 1] = NULL;
+
+        fflush(stdout); /* the child's inherited output lands after ours */
+        int pfd[2];
+        if (pipe(pfd) != 0) {
+            for (size_t i = 0; i <= n; i++) free(cargv[i]);
+            free(cargv);
+            return rt_val_nil();
+        }
+        pid_t pid = fork();
+        if (pid < 0) {
+            close(pfd[0]);
+            close(pfd[1]);
+            for (size_t i = 0; i <= n; i++) free(cargv[i]);
+            free(cargv);
+            return rt_val_nil();
+        }
+        if (pid == 0) {
+            /* child: exec; on failure tell the parent through the pipe
+             * and _exit (never flush the parent's buffers twice) */
+            close(pfd[0]);
+            execvp(cargv[0], cargv);
+            int e = errno;
+            ssize_t w = write(pfd[1], &e, sizeof e);
+            (void)w;
+            _exit(127);
+        }
+        close(pfd[1]);
+        int e = 0;
+        ssize_t got = read(pfd[0], &e, sizeof e);
+        close(pfd[0]);
+        for (size_t i = 0; i <= n; i++) free(cargv[i]);
+        free(cargv);
+        if (got > 0) {
+            /* the child could not exec: spawn failure (nil), NOT 127 */
+            int st;
+            waitpid(pid, &st, 0);
+            return rt_val_nil();
+        }
+        int st;
+        waitpid(pid, &st, 0);
+        if (WIFEXITED(st)) {
+            return rt_int_val((int64_t)WEXITSTATUS(st));
+        }
+        if (WIFSIGNALED(st)) {
+            return rt_int_val((int64_t)(128 + WTERMSIG(st)));
+        }
+        return rt_int_val(0); /* stopped/other: code().unwrap_or(0) */
+    }
+#else
+    /* non-POSIX host: the documented failure value */
+    (void)cmd;
+    return rt_val_nil();
+#endif
+}
+
 void irrt_std(int32_t f, const Val *argv, int64_t argc, Val *out, uint32_t site) {
-    (void)argv;
-    (void)argc;
-    (void)out;
-    /* os.exit (Stage 0): flush stdout, terminate. Leak tracking does
-     * NOT run — an explicit exit is not a leak (SPEC §13 os). The
-     * exit code must be an int; anything else is IR0604. */
+    RtStdCtx c;
+    c.argv = (argv && argc > 0) ? argv : NULL;
+    c.argc = (argv && argc > 0) ? argc : 0;
+    c.site = site;
+    c.f = f;
+    c.name = rt_std_full_name(f);
+
+    /* host-state cases first (rtstd's order): map/filter dispatch back
+     * into compiled code; os.args reads the caller's globals */
+    if (f == RT_TABLE_MAP || f == RT_TABLE_FILTER) {
+        *out = rt_hof(&c);
+        return;
+    }
+    if (f == RT_OS_ARGS) {
+        size_t n = (irr_argc > 1) ? (size_t)(irr_argc - 1) : 0;
+        Val *items = (Val *)irrt_malloc((n ? n : 1) * sizeof(Val));
+        for (size_t i = 0; i < n; i++) {
+            const char *a = irr_argv[1 + i];
+            items[i] = rt_mk_str_owned(a, strlen(a));
+        }
+        *out = rt_array_from_owned(items, n); /* takes the fresh refs */
+        free(items);
+        return;
+    }
     if (f == RT_OS_EXIT) {
         int32_t code = 0;
-        if (argc >= 1 && argv[0].tag == IRR_TAG_INT) {
-            code = (int32_t)argv[0].payload;
+        if (c.argc >= 1 && c.argv[0].tag == IRR_TAG_INT) {
+            code = (int32_t)c.argv[0].payload;
         } else {
-            rt_std_panic(rt_std_full_name(f), "the exit code must be an int", site);
+            rt_std_panic_str(&c, "the exit code must be an int");
         }
         fflush(stdout);
         exit(code);
     }
-    /* string.upper / string.lower: ASCII-only. The corpus audit (the
-     * compiler sources, the ui corpus, examples — non-ASCII appears
-     * only in comments; the only call sites case-map ASCII names)
-     * found no non-ASCII case mapping, so the plan's decision applies:
-     * bytes >= 0x80 pass through unchanged, the divergence from the
-     * Rust tiers' full Unicode mapping is documented and pinned by a
-     * must_not test (rt_golden_c_case_mapping) so it can only change
-     * deliberately. */
-    if (f == RT_STRING_UPPER || f == RT_STRING_LOWER) {
-        const char *name = rt_std_full_name(f);
-        if (!(argc >= 1)) {
-            rt_std_panic(name, "missing argument 1", site);
+
+    switch (f) {
+    /* ---------- string ---------- */
+    case RT_STRING_LEN: {
+        IrStr *p = rt_arg_str(&c, 0);
+        *out = rt_int_val((int64_t)rt_ensure_cpidx(p)->n);
+        return;
+    }
+    case RT_STRING_CODEPOINTS: {
+        IrStr *p = rt_arg_str(&c, 0);
+        IrCpIndex *ix = rt_ensure_cpidx(p);
+        Val *items = (Val *)irrt_malloc((ix->n ? ix->n : 1) * sizeof(Val));
+        for (uint32_t i = 0; i < ix->n; i++) {
+            items[i] = rt_int_val(
+                (int64_t)utf8_decode(rt_str_bytes(p), p->len, ix->offs[i], NULL));
         }
-        if (argv[0].tag != IRR_TAG_STR) {
-            rt_std_panic(name, "argument 1 must be a string", site);
+        *out = rt_mk_array(items, ix->n);
+        free(items);
+        return;
+    }
+    case RT_STRING_SUB: {
+        IrStr *p = rt_arg_str(&c, 0);
+        int64_t from = rt_arg_int(&c, 1);
+        bool have_to = false;
+        int64_t to = 0;
+        if (c.argc >= 3) {
+            const Val *v = &c.argv[2];
+            if (v->tag == IRR_TAG_INT) {
+                have_to = true;
+                to = (int64_t)v->payload;
+            } else if (v->tag == IRR_TAG_STR
+                       && ((IrStr *)(uintptr_t)v->payload)->len == 0) {
+                have_to = false; /* the trailing-"" convention */
+            } else {
+                rt_std_panic_str(&c, "argument 3 must be an int or empty");
+            }
         }
-        IrStr *p = (IrStr *)(uintptr_t)argv[0].payload;
+        IrCpIndex *ix = rt_ensure_cpidx(p);
+        int64_t n = (int64_t)ix->n;
+        from = rt_clamp_i64(from, 1, n + 1);
+        if (!have_to) {
+            to = n;
+        }
+        to = rt_clamp_i64(to, from - 1, n);
+        if (from > to) {
+            *out = rt_mk_str_owned("", 0);
+            return;
+        }
+        uint32_t lo = ix->offs[from - 1];
+        uint32_t hi = ix->offs[to];
+        *out = rt_mk_str_owned(rt_str_bytes(p) + lo, hi - lo);
+        return;
+    }
+    case RT_STRING_UPPER:
+    case RT_STRING_LOWER: {
+        /* ASCII-only (the corpus audit found no non-ASCII case mapping;
+         * runtime.c's header documents the divergence, the (c) golden
+         * pins it with a must_not) */
+        IrStr *p = rt_arg_str(&c, 0);
         char *buf = (char *)irrt_malloc(p->len ? p->len : 1);
         for (size_t i = 0; i < p->len; i++) {
             char b = rt_str_bytes(p)[i];
@@ -2470,12 +3555,459 @@ void irrt_std(int32_t f, const Val *argv, int64_t argc, Val *out, uint32_t site)
                 buf[i] = (b >= 'A' && b <= 'Z') ? (char)(b + 32) : b;
             }
         }
-        IrStr *r = rt_str_new(buf, p->len);
+        *out = rt_mk_str_owned(buf, p->len);
         free(buf);
-        *out = rt_val_nil();
-        out->tag = IRR_TAG_STR;
-        out->payload = (uint64_t)(uintptr_t)r;
         return;
+    }
+    case RT_STRING_REP: {
+        IrStr *p = rt_arg_str(&c, 0);
+        int64_t n = rt_arg_int(&c, 1);
+        if (n < 0) {
+            rt_std_panic_str(&c, "string.rep count cannot be negative");
+        }
+        /* Rust: s.len() as i64 * n (release: wrapping) > 1_000_000 */
+        int64_t bytes = (int64_t)((uint64_t)p->len * (uint64_t)n);
+        if (bytes > 1000000) {
+            rt_std_panic_str(&c, "string.rep result too large");
+        }
+        Sb sb;
+        sb_init(&sb);
+        for (int64_t i = 0; i < n; i++) {
+            sb_putn(&sb, rt_str_bytes(p), p->len);
+        }
+        *out = rt_mk_str_sb(&sb);
+        return;
+    }
+    case RT_STRING_FIND: {
+        IrStr *hs = rt_arg_str(&c, 0);
+        IrStr *nd = rt_arg_str(&c, 1);
+        if (nd->len == 0) {
+            *out = rt_int_val(1);
+            return;
+        }
+        /* code-point-wise search (both sides collected, like the
+         * interpreter) */
+        IrCpIndex *hx = rt_ensure_cpidx(hs);
+        IrCpIndex *nx = rt_ensure_cpidx(nd);
+        int64_t h_n = (int64_t)hx->n, n_n = (int64_t)nx->n;
+        if (n_n > h_n) {
+            *out = rt_int_val(0);
+            return;
+        }
+        for (int64_t i = 0; i + n_n <= h_n; i++) {
+            bool eq = true;
+            for (int64_t j = 0; j < n_n; j++) {
+                uint32_t a = utf8_decode(rt_str_bytes(hs), hs->len, hx->offs[i + j], NULL);
+                uint32_t b = utf8_decode(rt_str_bytes(nd), nd->len, nx->offs[j], NULL);
+                if (a != b) {
+                    eq = false;
+                    break;
+                }
+            }
+            if (eq) {
+                *out = rt_int_val(i + 1);
+                return;
+            }
+        }
+        *out = rt_int_val(0);
+        return;
+    }
+    case RT_STRING_FORMAT: {
+        IrStr *fmt = rt_arg_str(&c, 0);
+        *out = rt_format_slots(&c, fmt);
+        return;
+    }
+    case RT_STRING_BYTE: {
+        IrStr *p = rt_arg_str(&c, 0);
+        int64_t i = rt_arg_int(&c, 1);
+        IrCpIndex *ix = rt_ensure_cpidx(p);
+        int64_t n = (int64_t)ix->n;
+        if (i < 1 || i > n) {
+            Sb m;
+            sb_init(&m);
+            sb_puts(&m, "index ");
+            sb_puti(&m, i);
+            sb_puts(&m, " is out of range (this string has ");
+            sb_puti(&m, n);
+            sb_puts(&m, " character(s))");
+            rt_std_panic_str(&c, m.buf);
+        }
+        *out = rt_int_val((int64_t)utf8_decode(rt_str_bytes(p), p->len, ix->offs[i - 1], NULL));
+        return;
+    }
+    case RT_STRING_CHAR: {
+        Sb sb;
+        sb_init(&sb);
+        for (int64_t i = 0; i < c.argc; i++) {
+            int64_t cp = rt_arg_int(&c, i);
+            if (cp < 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+                Sb m;
+                sb_init(&m);
+                /* the Err text embeds its own prefix; rt_std_panic adds
+                 * the full name again — both runtimes double it */
+                sb_puts(&m, "string.char: ");
+                sb_puti(&m, cp);
+                sb_puts(&m, " is not a valid code point");
+                rt_std_panic_str(&c, m.buf);
+            }
+            utf8_encode(&sb, (uint32_t)cp);
+        }
+        *out = rt_mk_str_sb(&sb);
+        return;
+    }
+    case RT_STRING_STARTS: {
+        IrStr *s = rt_arg_str(&c, 0);
+        IrStr *p = rt_arg_str(&c, 1);
+        bool v = p->len <= s->len
+            && memcmp(rt_str_bytes(s), rt_str_bytes(p), p->len) == 0;
+        *out = rt_val_bool_(v);
+        return;
+    }
+    case RT_STRING_ENDS: {
+        IrStr *s = rt_arg_str(&c, 0);
+        IrStr *p = rt_arg_str(&c, 1);
+        bool v = p->len <= s->len
+            && memcmp(rt_str_bytes(s) + (s->len - p->len), rt_str_bytes(p), p->len) == 0;
+        *out = rt_val_bool_(v);
+        return;
+    }
+    case RT_STRING_TRIM: {
+        IrStr *p = rt_arg_str(&c, 0);
+        size_t b = 0, e = p->len;
+        ws_trim(rt_str_bytes(p), &b, &e);
+        *out = rt_mk_str_owned(rt_str_bytes(p) + b, e - b);
+        return;
+    }
+    case RT_STRING_SPLIT: {
+        IrStr *s = rt_arg_str(&c, 0);
+        IrStr *sep = rt_arg_str(&c, 1);
+        if (sep->len == 0) {
+            /* split into code points */
+            IrCpIndex *ix = rt_ensure_cpidx(s);
+            Val *items = (Val *)irrt_malloc((ix->n ? ix->n : 1) * sizeof(Val));
+            for (uint32_t i = 0; i < ix->n; i++) {
+                uint32_t lo = ix->offs[i], hi = ix->offs[i + 1];
+                items[i] = rt_mk_str_owned(rt_str_bytes(s) + lo, hi - lo);
+            }
+            *out = rt_array_from_owned(items, ix->n);
+            free(items);
+            return;
+        }
+        /* str::split: non-overlapping, left to right, empty parts kept */
+        Val *items = NULL;
+        size_t n = 0, cap = 0;
+        size_t at = 0;
+        for (;;) {
+            size_t m = rt_find_bytes(rt_str_bytes(s), s->len, at,
+                                     rt_str_bytes(sep), sep->len);
+            size_t end = (m == (size_t)-1) ? s->len : m;
+            if (n == cap) {
+                cap = cap ? cap * 2 : 8;
+                Val *ni = (Val *)realloc(items, cap * sizeof(Val));
+                if (!ni) {
+                    rt_oom(cap * sizeof(Val));
+                }
+                items = ni;
+            }
+            items[n++] = rt_mk_str_owned(rt_str_bytes(s) + at, end - at);
+            if (m == (size_t)-1) {
+                break;
+            }
+            at = m + sep->len;
+        }
+        *out = rt_array_from_owned(items, n);
+        free(items);
+        return;
+    }
+
+    /* ---------- math ---------- */
+    case RT_MATH_ABS: {
+        double r = fabs(rt_arg_num(&c, 0));
+        irrt_val_from_float(r, out);
+        return;
+    }
+    case RT_MATH_FLOOR:
+    case RT_MATH_CEIL: {
+        double x = rt_arg_num(&c, 0);
+        double r = (f == RT_MATH_FLOOR) ? floor(x) : ceil(x);
+        irrt_val_from_float(r, out);
+        return;
+    }
+    case RT_MATH_SQRT: {
+        double x = rt_arg_num(&c, 0);
+        if (x < 0.0) {
+            rt_std_panic_str(&c, "math.sqrt of a negative number");
+        }
+        irrt_val_from_float(sqrt(x), out);
+        return;
+    }
+    case RT_MATH_MIN:
+    case RT_MATH_MAX: {
+        double m = rt_arg_num(&c, 0);
+        for (int64_t i = 1; i < c.argc; i++) {
+            double x = rt_arg_num(&c, i);
+            if (f == RT_MATH_MIN ? (x < m) : (x > m)) {
+                m = x;
+            }
+        }
+        irrt_val_from_float(m, out);
+        return;
+    }
+    case RT_MATH_POW: {
+        double b = rt_arg_num(&c, 0), e = rt_arg_num(&c, 1);
+        irrt_val_from_float(pow(b, e), out);
+        return;
+    }
+    case RT_MATH_WRAPPING_ADD:
+    case RT_MATH_WRAPPING_SUB:
+    case RT_MATH_WRAPPING_MUL: {
+        int64_t a = rt_arg_int(&c, 0), b = rt_arg_int(&c, 1);
+        uint64_t r;
+        if (f == RT_MATH_WRAPPING_ADD) {
+            r = (uint64_t)a + (uint64_t)b;
+        } else if (f == RT_MATH_WRAPPING_SUB) {
+            r = (uint64_t)a - (uint64_t)b;
+        } else {
+            r = (uint64_t)a * (uint64_t)b;
+        }
+        *out = rt_int_val((int64_t)r);
+        return;
+    }
+    case RT_MATH_CHECKED_ADD:
+    case RT_MATH_CHECKED_SUB:
+    case RT_MATH_CHECKED_MUL: {
+        int64_t a = rt_arg_int(&c, 0), b = rt_arg_int(&c, 1);
+        bool ovf;
+        if (f == RT_MATH_CHECKED_ADD) {
+            ovf = (b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b);
+        } else if (f == RT_MATH_CHECKED_SUB) {
+            ovf = (b < 0 && a > INT64_MAX + b) || (b > 0 && a < INT64_MIN + b);
+        } else {
+            ovf = rt_mul_overflows(a, b);
+        }
+        if (ovf) {
+            *out = rt_val_nil(); /* mk_opt_int(None) */
+            return;
+        }
+        int64_t r = (f == RT_MATH_CHECKED_ADD) ? a + b
+            : (f == RT_MATH_CHECKED_SUB) ? a - b : a * b;
+        *out = rt_int_val(r);
+        return;
+    }
+    case RT_MATH_SIN:
+    case RT_MATH_COS:
+    case RT_MATH_TAN: {
+        double x = rt_arg_num(&c, 0);
+        double r = (f == RT_MATH_SIN) ? sin(x) : (f == RT_MATH_COS) ? cos(x) : tan(x);
+        irrt_val_from_float(r, out);
+        return;
+    }
+    case RT_MATH_RANDOM: {
+        int64_t lo, hi;
+        if (c.argc >= 2) {
+            lo = rt_arg_int(&c, 0);
+            hi = rt_arg_int(&c, 1);
+        } else {
+            lo = 1;
+            hi = rt_arg_int(&c, 0);
+        }
+        if (lo > hi) {
+            Sb m;
+            sb_init(&m);
+            /* self-prefixed Err (doubled by rt_std_panic) — both tiers */
+            sb_puts(&m, "math.random: empty range ");
+            sb_puti(&m, lo);
+            sb_puts(&m, "..");
+            sb_puti(&m, hi);
+            rt_std_panic_str(&c, m.buf);
+        }
+        uint64_t span = (uint64_t)hi - (uint64_t)lo + 1;
+        uint64_t r = rt_next_random(span);
+        *out = rt_int_val((int64_t)((uint64_t)lo + r));
+        return;
+    }
+    case RT_MATH_RANDOM_SEED: {
+        rt_seed_random(rt_arg_int(&c, 0));
+        *out = rt_val_nil();
+        return;
+    }
+
+    /* ---------- table ---------- */
+    case RT_TABLE_INSERT: {
+        const Val *xsv = rt_arg_arr(&c, 0);
+        if (!(c.argc >= 2)) {
+            rt_std_panic_str(&c, "missing value to insert");
+        }
+        IrArray *xs = (IrArray *)(uintptr_t)xsv->payload;
+        rt_array_push(xs, rt_val_clone(c.argv[1])); /* the one +1 */
+        *out = rt_val_nil();
+        return;
+    }
+    case RT_TABLE_REMOVE: {
+        const Val *xsv = rt_arg_arr(&c, 0);
+        int64_t i = rt_arg_int(&c, 1);
+        IrArray *xs = (IrArray *)(uintptr_t)xsv->payload;
+        int64_t n = (int64_t)xs->len;
+        if (i < 1 || i > n) {
+            Sb m;
+            sb_init(&m);
+            sb_puts(&m, "index ");
+            sb_puti(&m, i);
+            sb_puts(&m, " is out of range (this array has ");
+            sb_puti(&m, n);
+            sb_puts(&m, " element(s))");
+            rt_std_panic_str(&c, m.buf);
+        }
+        /* the removed element's ref transfers to the caller */
+        Val removed = xs->vec[i - 1];
+        memmove(xs->vec + (i - 1), xs->vec + i, (size_t)(n - i) * sizeof(Val));
+        xs->len--;
+        *out = removed;
+        return;
+    }
+    case RT_TABLE_SORT: {
+        const Val *xsv = rt_arg_arr(&c, 0);
+        IrArray *xs = (IrArray *)(uintptr_t)xsv->payload;
+        /* stable insertion sort through the shared order (Rust sorts a
+         * clone then swaps it in — observationally identical) */
+        for (size_t i = 1; i < xs->len; i++) {
+            Val v = xs->vec[i];
+            size_t j = i;
+            while (j > 0) {
+                int o = rt_sort_cmp(xs->vec[j - 1], v);
+                if (o == 2) {
+                    rt_std_panic_str(
+                        &c, "table.sort can only order numbers or strings of one kind");
+                }
+                if (o != 1) { /* not greater: stable — stop */
+                    break;
+                }
+                xs->vec[j] = xs->vec[j - 1];
+                j--;
+            }
+            xs->vec[j] = v;
+        }
+        *out = rt_val_nil();
+        return;
+    }
+    case RT_TABLE_CONCAT: {
+        const Val *xsv = rt_arg_arr(&c, 0);
+        IrStr *sep = NULL;
+        if (c.argc >= 2 && c.argv[1].tag == IRR_TAG_STR) {
+            sep = (IrStr *)(uintptr_t)c.argv[1].payload;
+        }
+        int64_t from = 1;
+        if (c.argc >= 3 && c.argv[2].tag == IRR_TAG_INT) {
+            from = (int64_t)c.argv[2].payload;
+        }
+        IrArray *xs = (IrArray *)(uintptr_t)xsv->payload;
+        int64_t n = (int64_t)xs->len;
+        from = rt_clamp_i64(from, 1, n + 1);
+        Sb sb;
+        sb_init(&sb);
+        for (int64_t i = from - 1; i < n; i++) {
+            if (i > from - 1 && sep) {
+                sb_putn(&sb, rt_str_bytes(sep), sep->len);
+            }
+            rt_show(&sb, &xs->vec[i]);
+        }
+        *out = rt_mk_str_sb(&sb);
+        return;
+    }
+    case RT_TABLE_CONTAINS: {
+        const Val *xsv = rt_arg_arr(&c, 0);
+        if (!(c.argc >= 2)) {
+            rt_std_panic_str(&c, "missing value to look for");
+        }
+        IrArray *xs = (IrArray *)(uintptr_t)xsv->payload;
+        bool found = false;
+        for (size_t i = 0; i < xs->len && !found; i++) {
+            found = rt_val_deep_eq(xs->vec[i], c.argv[1]);
+        }
+        *out = rt_val_bool_(found);
+        return;
+    }
+    case RT_TABLE_REVERSE: {
+        const Val *xsv = rt_arg_arr(&c, 0);
+        IrArray *xs = (IrArray *)(uintptr_t)xsv->payload;
+        for (size_t i = 0, j = xs->len; i + 1 < j; i++, j--) {
+            Val t = xs->vec[i];
+            xs->vec[i] = xs->vec[j - 1];
+            xs->vec[j - 1] = t;
+        }
+        *out = rt_val_nil();
+        return;
+    }
+
+    /* ---------- io ---------- */
+    case RT_IO_READ_FILE: {
+        IrStr *path = rt_arg_str(&c, 0);
+        *out = rt_read_file(path);
+        return;
+    }
+    case RT_IO_WRITE_FILE: {
+        IrStr *path = rt_arg_str(&c, 0);
+        IrStr *text = rt_arg_str(&c, 1);
+        /* create-or-truncate; success is a bool (errors are values) */
+        char *zp = (char *)irrt_malloc(path->len + 1);
+        memcpy(zp, rt_str_bytes(path), path->len);
+        zp[path->len] = 0;
+        FILE *fh = fopen(zp, "wb");
+        free(zp);
+        bool ok = false;
+        if (fh) {
+            size_t w = text->len ? fwrite(rt_str_bytes(text), 1, text->len, fh) : 0;
+            ok = (text->len == 0 || w == text->len) && fclose(fh) == 0;
+        }
+        *out = rt_val_bool_(ok);
+        return;
+    }
+    case RT_IO_STDERR: {
+        IrStr *text = rt_arg_str(&c, 0);
+        /* raw write, NO newline (the caller formats) */
+        if (text->len) {
+            fwrite(rt_str_bytes(text), 1, text->len, stderr);
+        }
+        *out = rt_val_nil();
+        return;
+    }
+
+    /* ---------- os ---------- */
+    case RT_OS_RUN: {
+        *out = rt_os_run(&c);
+        return;
+    }
+    case RT_OS_GETENV: {
+        IrStr *name = rt_arg_str(&c, 0);
+        char *zn = (char *)irrt_malloc(name->len + 1);
+        memcpy(zn, rt_str_bytes(name), name->len);
+        zn[name->len] = 0;
+        const char *v = getenv(zn);
+        free(zn);
+        if (!v || !rt_utf8_valid(v, strlen(v))) {
+            *out = rt_val_nil(); /* unset or not valid UTF-8: nil */
+            return;
+        }
+        *out = rt_mk_str_owned(v, strlen(v));
+        return;
+    }
+    case RT_OS_GETPID: {
+        *out = rt_int_val((int64_t)getpid());
+        return;
+    }
+    case RT_OS_REMOVE: {
+        IrStr *path = rt_arg_str(&c, 0);
+        char *zp = (char *)irrt_malloc(path->len + 1);
+        memcpy(zp, rt_str_bytes(path), path->len);
+        zp[path->len] = 0;
+        bool ok = unlink(zp) == 0;
+        free(zp);
+        *out = rt_val_bool_(ok);
+        return;
+    }
+
+    default:
+        break;
     }
     rt_bad_op_panic("unknown std function", site);
 }

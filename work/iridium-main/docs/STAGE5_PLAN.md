@@ -395,6 +395,41 @@ over its estimate, stop and report):
   that exercises every irrt_* surface and byte-compares
   stdout/stderr/exit against checked-in goldens; float-format unit
   tests vs Rust formatting for the curated set. *Also independent.*
+  [STATUS: 5b BANKED — four commits carrying six logical parts
+  (parts 5+6 landed bundled inside the part-4 commit when the
+  session ran out of context after the tree was green; every
+  part's content is in), stronger than the plan's shape:
+  the goldens are LIVE Rust oracles (the three tiers on equivalent
+  .ir twins, and driver-vs-driver — the same hand-written C driver
+  linked against rt/runtime.c and against libir_rt.a itself), never
+  checked-in bytes. Part 1: the core (~2,650 lines: values,
+  refcounts, cpidx strings, records, the full rustc-shaped
+  diagnostic renderer with the source-map-per-render wart, the leak
+  registry, globals, depth, boot) + risk-area (a), the float
+  golden (3,000+ candidates, four legs). Part 2: risk-area (b), the
+  leak-order golden (five cases; strings never report — site u32::MAX
+  by construction; header-only renders are byte-identical so leaks
+  2..N are order-unobservable in this format — the pin is the first
+  live allocation across cases). Part 3: risk-area (c) — ASCII-only
+  upper/lower per the audit (no non-ASCII case mapping anywhere),
+  pinned as a documented divergence (must_not: C != Rust on >= 20
+  Unicode lines, agrees on >= 20 no-mapping lines). Part 4: the
+  checked-op layer incl. rt_powi (__powidf2's multiplication order)
+  + the 17-shape fail battery; found the native-tier container-==
+  operand leak (pre-existing codegen bug, documented not fixed —
+  5c's emitter faces the same operand-release question). Parts 5+6:
+  the complete irrt_std (all 49, the two self-prefixed quirks
+  byte-identical; os.run = fork/execvp/waitpid + the exec-failure
+  pipe) + the 23-case std fail battery, the protocol battery (every
+  remaining panic kind incl. IRR_MAX_DEPTH recursion; the strictness
+  symbols weakly referenced, C-side-only by design), and the
+  mutation check (six runtime.c mutations, none survive). ASan
+  caught one real runtime.c bug (field-name panics strlen'd the
+  length-carried key bytes — fixed). Actuals: ~4,460 C + 275 header
+  vs ~3,600 (+18%, inside the 50% rule; the overage is the renderer
+  and the exact-decimal float machinery) and ~2,834 C drivers +
+  ~1,000 test lines vs ~450 (the overage is the driver-vs-driver
+  legs and fail batteries the slice's conditions required).]
 - **5c — compiler/cgen.ir + cgen-driver.ir + `irc build`** (~2,200
   .ir, ~450 Rust harness). Emitter over the mir.ir arena (the (b)
   table), `--emit=c`, the wrapper path, build.rs materializing

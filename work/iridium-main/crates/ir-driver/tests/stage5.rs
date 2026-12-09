@@ -1144,3 +1144,791 @@ end
         "the panic message text"
     );
 }
+
+/// The checked-ops battery: the ok half mirrors a straight-line .ir
+/// twin print-for-print (the twin lives in this test as TWIN — the
+/// C driver drv_ops.c computes the same 65 lines through the ABI:
+/// irrt_add_i64..neg_i64, the boxed binops incl. pow's powi/powf
+/// split, concat, all comparisons, val_eq over arrays/records/Opt,
+/// #/not/unary minus). The fail half drives every panic shape the
+/// layer can produce — including the ABI-level ones the type checker
+/// makes unreachable from .ir (mixed-type `+`, concat with a
+/// non-string, `#` on int/bool, unary minus on a string).
+///
+/// Legs: the three Rust tiers agree on the twin; the C driver and the
+/// Rust-runtime driver (identical caller bytes) match the twin's
+/// native output byte-for-byte; ASan/UBSan is byte-transparent on
+/// everything; every fail case byte-compares C-vs-Rust (same site
+/// table over the same synthetic source) with exit 101.
+#[test]
+fn rt_ops_battery_matches_rust() {
+    let dir = Dir::new("rt_ops");
+    let twin = r#"-- checked-ops battery twin (drv_ops.c, "ok" cases)
+local MAX = 9223372036854775807
+local MIN = 0
+local ms = math.checked_sub(0, MAX)
+if ms ~= nil then
+    MIN = ms - 1
+end
+print(0, MAX, 0 + MAX, 0 - MAX, 0 * MAX, -0)
+print(1, MAX - 1, 1 + (MAX - 1), 1 - (MAX - 1), 1 * (MAX - 1), -1)
+print(-1, MIN + 1, -1 + (MIN + 1), -1 - (MIN + 1), -1 * (MIN + 1), 1)
+print(2, 4294967296, 2 + 4294967296, 2 - 4294967296, 2 * 4294967296, -2)
+print(7, 2147483647, 7 + 2147483647, 7 - 2147483647, 7 * 2147483647, -7)
+print(46341, 46341, 46341 + 46341, 46341 - 46341, 46341 * 46341, -46341)
+print(3, -5, 3 + -5, 3 - -5, 3 * -5, -3)
+print(1000000007, 1000000009, 1000000007 + 1000000009, 1000000007 - 1000000009, 1000000007 * 1000000009, -1000000007)
+print(7, 2, 7 / 2, 7 // 2, 7 % 2)
+print(-7, 2, -7 / 2, -7 // 2, -7 % 2)
+print(7, -2, 7 / -2, 7 // -2, 7 % -2)
+print(-7, -2, -7 / -2, -7 // -2, -7 % -2)
+print(1, 3, 1 / 3, 1 // 3, 1 % 3)
+print(-1, 3, -1 / 3, -1 // 3, -1 % 3)
+print(MAX, MAX, MAX / MAX, MAX // MAX, MAX % MAX)
+print(MIN + 1, -1, (MIN + 1) / -1, (MIN + 1) // -1, (MIN + 1) % -1)
+print(0, 5, 0 / 5, 0 // 5, 0 % 5)
+print(5, 7, 5 / 7, 5 // 7, 5 % 7)
+print(0.1, 0.2, 0.1 + 0.2, 0.1 - 0.2, 0.1 * 0.2, 0.1 / 0.2, 0.1 // 0.2, 0.1 % 0.2)
+print(1.0, 3.0, 1.0 + 3.0, 1.0 - 3.0, 1.0 * 3.0, 1.0 / 3.0, 1.0 // 3.0, 1.0 % 3.0)
+print(-0.0, 0.0, -0.0 + 0.0, -0.0 - 0.0, -0.0 * 0.0, -0.0 / 0.0, -0.0 // 0.0, -0.0 % 0.0)
+print(1e308, 1e308, 1e308 + 1e308, 1e308 - 1e308, 1e308 * 1e308, 1e308 / 1e308, 1e308 // 1e308, 1e308 % 1e308)
+print(5e-324, 2.0, 5e-324 + 2.0, 5e-324 - 2.0, 5e-324 * 2.0, 5e-324 / 2.0, 5e-324 // 2.0, 5e-324 % 2.0)
+print(0.0, 0.0, 0.0 + 0.0, 0.0 - 0.0, 0.0 * 0.0, 0.0 / 0.0, 0.0 // 0.0, 0.0 % 0.0)
+local n = tonumber("nan")
+if n ~= nil then
+    print(n, n + 1.0, n * 2.0, n / 2.0, n == n, n ~= n)
+end
+print(2 ^ 10)
+print(3 ^ 5)
+print(10 ^ 20)
+print(2 ^ 62)
+print(2 ^ 63)
+print(2 ^ -3)
+print(10 ^ 40)
+print(12345 ^ 6)
+print(-3 ^ 9)
+print(0 ^ 0)
+print(1 ^ 1000000)
+print(2.5 ^ 7)
+print(2.5 ^ -3)
+print(2.0 ^ 0.5)
+print(9.0 ^ 0.5)
+print(1.5 ^ 1.5)
+print("a" .. "b", "" .. "", "x" .. "y" .. "z")
+print(1 < 2, 1 <= 2, 1 > 2, 1 >= 2, 1 == 2, 1 ~= 2)
+print(2 < 1, 2 <= 1, 2 > 1, 2 >= 1, 2 == 1, 2 ~= 1)
+print(1 < 1, 1 <= 1, 1 > 1, 1 >= 1, 1 == 1, 1 ~= 1)
+print(-1 < 1, -1 <= 1, -1 > 1, -1 >= 1, -1 == 1, -1 ~= 1)
+print(MIN + 1 < MAX, MIN + 1 <= MAX, MIN + 1 > MAX, MIN + 1 >= MAX, MIN + 1 == MAX, MIN + 1 ~= MAX)
+local inf = 1e308 * 10.0
+print(-0.0 < 0.0, -0.0 <= 0.0, -0.0 > 0.0, -0.0 >= 0.0, -0.0 == 0.0, -0.0 ~= 0.0)
+print(inf < 1e308, inf <= 1e308, inf > 1e308, inf >= 1e308, inf == 1e308, inf ~= 1e308)
+print(0.1 < 0.1 + 0.2, 0.1 <= 0.1 + 0.2, 0.1 > 0.1 + 0.2, 0.1 >= 0.1 + 0.2, 0.1 == 0.1 + 0.2, 0.1 ~= 0.1 + 0.2)
+print(5e-324 < 1e-323, 5e-324 <= 1e-323, 5e-324 > 1e-323, 5e-324 >= 1e-323, 5e-324 == 1e-323, 5e-324 ~= 1e-323)
+print("abc" < "abd", "abc" <= "abd", "abc" > "abd", "abc" >= "abd", "abc" == "abd", "abc" ~= "abd")
+print("ab" < "abc", "ab" <= "abc", "ab" > "abc", "ab" >= "abc", "ab" == "abc", "ab" ~= "abc")
+print("" < "a", "" <= "a", "" > "a", "" >= "a", "" == "a", "" ~= "a")
+print("a" < "a", "a" <= "a", "a" > "a", "a" >= "a", "a" == "a", "a" ~= "a")
+print("z" < "z", "z" <= "z", "z" > "z", "z" >= "z", "z" == "z", "z" ~= "z")
+-- (container == is driven driver-vs-driver in the "ok_eq" case: the
+-- native tier leaks the operands of == on arrays/records today — a
+-- pre-existing codegen bug this battery's leak audit surfaced)
+print("abc" == "abc", "abc" == "abd", "" == "")
+print(true == true, false == false, true == false)
+print(-0.0 == 0.0, 0.1 == 0.1 + 0.2)
+local miss = tonumber("x")
+local hit = tonumber("5")
+print(miss == nil, hit ~= nil)
+print(#"hello", #"héllo", #"", #"𐐨x", #{1, 2, 3}, #{}, #{{1}, {2, 3}})
+print(not true, not false)
+print(-0, -1, -(MIN + 1), -0.0, -1.5)
+"#;
+    dir.write("prog.ir", twin);
+    let tree = run_interp(dir.path(), "prog.ir", false, &[]);
+    let mir = run_interp(dir.path(), "prog.ir", true, &[]);
+    let native = run_native(dir.path(), "prog.ir", &[]);
+    assert_tiers_agree(&tree, &mir, &native);
+    assert_eq!(tree.code, 0, "stderr: {}", tree.stderr);
+    assert_eq!(tree.stdout.lines().count(), 63, "one line per twin print");
+
+    let c_exe = cc_driver(dir.path(), "drv_ops.c", "drv_ops_c", "", &[]).expect("cc drv_ops (C)");
+    let rust_exe = cc_driver_rt(dir.path(), "drv_ops.c", "drv_ops_rust").expect("cc drv_ops (Rust)");
+    let asan_exe = cc_driver(dir.path(), "drv_ops.c", "drv_ops_asan", "asan", &[]).expect("cc drv_ops (asan)");
+
+    let c_ok = run_exe(dir.path(), &c_exe, &["ok"], &[]);
+    assert_eq!(
+        (c_ok.code, c_ok.stdout.clone(), c_ok.stderr.clone()),
+        (native.code, native.stdout.clone(), native.stderr.clone()),
+        "the C driver must match the twin's native output byte-for-byte"
+    );
+    let r_ok = run_exe(dir.path(), &rust_exe, &["ok"], &[]);
+    assert_eq!(
+        (r_ok.code, r_ok.stdout.clone(), r_ok.stderr.clone()),
+        (native.code, native.stdout.clone(), native.stderr.clone()),
+        "the Rust-runtime driver must match the twin's native output"
+    );
+    let a_ok = run_exe(dir.path(), &asan_exe, &["ok"], &[("ASAN_OPTIONS", "detect_leaks=0")]);
+    assert_eq!(
+        (a_ok.code, a_ok.stdout.clone(), a_ok.stderr.clone()),
+        (c_ok.code, c_ok.stdout.clone(), c_ok.stderr.clone()),
+        "ASan must be byte-transparent on the ok battery"
+    );
+
+    // container equality (structural ==/~= over arrays, records,
+    // nested strings, function values): driver-vs-driver only — the
+    // .ir twin cannot carry it until the native tier's container-==
+    // operand leak is fixed (documented in SELFHOST_NOTES 5b part 4).
+    let c_eq = run_exe(dir.path(), &c_exe, &["ok_eq"], &[]);
+    let r_eq = run_exe(dir.path(), &rust_exe, &["ok_eq"], &[]);
+    assert_eq!(
+        (c_eq.code, c_eq.stdout.clone(), c_eq.stderr.clone()),
+        (r_eq.code, r_eq.stdout.clone(), r_eq.stderr.clone()),
+        "ok_eq: the C runtime and the Rust runtime disagree"
+    );
+    assert_eq!(c_eq.code, 0, "stderr: {}", c_eq.stderr);
+    // arrays: copy equal, distinct last element unequal, self equal;
+    // records: copy AND fresh-with-same-content equal (structural);
+    // nested string arrays equal by content; functions never equal
+    assert_eq!(
+        c_eq.stdout,
+        "true\tfalse\ttrue\tfalse\ttrue\ntrue\ttrue\tfalse\tfalse\ntrue\tfalse\nfalse\ttrue\n"
+    );
+    let a_eq = run_exe(dir.path(), &asan_exe, &["ok_eq"], &[("ASAN_OPTIONS", "detect_leaks=0")]);
+    assert_eq!(
+        (a_eq.code, a_eq.stdout.clone(), a_eq.stderr.clone()),
+        (c_eq.code, c_eq.stdout.clone(), c_eq.stderr.clone()),
+        "ok_eq: ASan must be byte-transparent"
+    );
+
+    // non-triviality pins, computed from the Rust oracle's own math:
+    // the powi-sensitive values (a different multiplication order
+    // gives different bytes), the overflow-edge products, inf/nan.
+    // the pin formatter is Iridium's own rule (never exponent form):
+    // show_like_ir from the (a) battery. Substring match (values can
+    // sit mid-line, tab-followed, in the battery rows).
+    let pin = |v: f64| show_like_ir(v);
+    for p in [
+        12345f64.powi(6),  /* inexact through powi */
+        2.5f64.powi(7),    /* float^int powi */
+        2.5f64.powi(-3),   /* powi reciprocal path */
+        0.1 + 0.2,
+    ] {
+        assert!(c_ok.stdout.contains(&pin(p)), "pin {p:?} missing from the C output");
+    }
+    // the 1e308 row: +inf, 0.0, inf (mul), 1.0, 1.0, 0.0 — IEEE all
+    // the way; the NaN row: arithmetic stays NaN, == is false, ~= true
+    assert!(c_ok.stdout.contains("\tinf\t0.0\tinf\t1.0\t1.0\t0.0\n"), "the inf row missing");
+    assert!(c_ok.stdout.contains("NaN\tNaN\tNaN\tNaN\tfalse\ttrue\n"), "the nan row missing");
+    assert!(c_ok.stdout.contains("-9223372036854775808\t9223372036854775806\t9223372036854775807"),
+        "the MIN-edge row missing");
+
+    // the fail battery: every panic shape, C vs Rust byte-for-byte
+    let fails = [
+        ("fail_add", "error[IR0601]: arithmetic overflow: 9223372036854775807 + 1 does not fit in an int (checked arithmetic)"),
+        ("fail_sub", "error[IR0601]: arithmetic overflow: -9223372036854775808 - 1 does not fit in an int (checked arithmetic)"),
+        ("fail_mul", "error[IR0601]: arithmetic overflow: 9223372036854775807 * 2 does not fit in an int (checked arithmetic)"),
+        ("fail_div0", "error[IR0602]: attempt to divide by zero"),
+        ("fail_intdiv0", "error[IR0602]: attempt to divide by zero"),
+        ("fail_rem0", "error[IR0602]: attempt to divide by zero"),
+        ("fail_div_min", "error[IR0601]: arithmetic overflow: -9223372036854775808 / -1 does not fit in an int (division)"),
+        ("fail_intdiv_min", "error[IR0601]: arithmetic overflow: -9223372036854775808 // -1 does not fit in an int (checked arithmetic)"),
+        ("fail_rem_min", "error[IR0601]: arithmetic overflow: -9223372036854775808 % -1 does not fit in an int (checked arithmetic)"),
+        ("fail_neg_min", "error[IR0601]: arithmetic overflow: -9223372036854775808 does not fit in an int (negation)"),
+        ("fail_bin_add_mix", "error[IR0604]: `+` cannot be applied to int and float"),
+        ("fail_concat_mix", "error[IR0604]: `..` cannot be applied to string and int"),
+        ("fail_cmp_nan", "error[IR0604]: `<` cannot be applied to float and float"),
+        ("fail_cmp_mix", "error[IR0604]: `<` cannot be applied to int and string"),
+        ("fail_len_int", "error[IR0604]: `#` cannot be applied to a int"),
+        ("fail_len_bool", "error[IR0604]: `#` cannot be applied to a bool"),
+        ("fail_neg_str", "error[IR0604]: `-` cannot be applied to a string"),
+    ];
+    for (case, expect_head) in fails {
+        let c = run_exe(dir.path(), &c_exe, &[case], &[]);
+        let r = run_exe(dir.path(), &rust_exe, &[case], &[]);
+        assert_eq!(
+            (c.code, c.stdout.clone(), c.stderr.clone()),
+            (r.code, r.stdout.clone(), r.stderr.clone()),
+            "case {case}: the C runtime and the Rust runtime disagree"
+        );
+        assert_eq!(c.code, 101, "case {case}: exit code");
+        assert!(
+            c.stderr.starts_with(expect_head),
+            "case {case}: message text\nwant: {expect_head}\ngot:  {}",
+            c.stderr.lines().next().unwrap_or("")
+        );
+        assert!(c.stderr.contains("--> main.ir:"), "case {case}: the snippet renders");
+        // ASan leg, byte-transparent
+        let a = run_exe(dir.path(), &asan_exe, &[case], &[("ASAN_OPTIONS", "detect_leaks=0")]);
+        assert_eq!(
+            (a.code, a.stdout.clone(), a.stderr.clone()),
+            (c.code, c.stdout.clone(), c.stderr.clone()),
+            "case {case}: ASan must be byte-transparent"
+        );
+    }
+}
+
+/// Env-aware variants of the 5a runners (the std battery's getenv and
+/// os.args cases need both).
+fn run_native_env(dir: &Path, src: &str, prog_args: &[&str], envs: &[(&str, &str)]) -> RunOut {
+    let out_name = format!("stage5_native_env_{}", src.replace('.', "_"));
+    let build = run_ir(dir, &["build", src, &format!("--out={out_name}")]);
+    assert!(build.code == 0, "ir build failed for {src}:\n{}{}", build.stdout, build.stderr);
+    let exe = dir.join(&out_name);
+    let mut c = Command::new(&exe);
+    c.args(prog_args).current_dir(dir).env("NO_COLOR", "1");
+    for (k, v) in envs {
+        c.env(k, v);
+    }
+    let out = c.output().expect("run native exe");
+    let r = RunOut {
+        stdout: norm(&String::from_utf8_lossy(&out.stdout)),
+        stderr: norm(&String::from_utf8_lossy(&out.stderr)),
+        code: out.status.code().unwrap_or(-1),
+    };
+    let _ = std::fs::remove_file(&exe);
+    let _ = std::fs::remove_file(dir.join(format!("{out_name}.o")));
+    r
+}
+
+/// The std battery: every std function and builtin through the ABI,
+/// compared against the Rust tiers on an equivalent .ir twin.
+///
+/// The "ok" case mirrors the twin print-for-print (89 lines: the
+/// string battery incl. clamps and the trailing-"" convention, math
+/// incl. the deterministic PRNG (same seed, same draws), table
+/// insert/remove/sort/concat/contains/reverse, map/filter through the
+/// driver's dispatch callbacks (compiled-code stand-ins), io
+/// write/read/stderr/directory, os args/getenv/getpid/remove/run (incl.
+/// a child exit code, a spawn failure, inherited stdio), and the
+/// copy/tostring/tonumber/type_of builtins). Legs: the three Rust
+/// tiers agree on the twin (env + args carried); the C driver and the
+/// Rust-runtime driver match the twin's native output byte-for-byte;
+/// ASan/UBSan is byte-transparent. The run exits 0 under leak
+/// tracking: the battery doubles as a refcount audit of every irrt_std
+/// arm (a leaked or double-dropped ref reports IR0620 or crashes).
+///
+/// The fail cases (IRR_STD_CASE=fail_*) drive every std failure path:
+/// argument type/missing errors per function, domain errors (rep
+/// negative/too large, byte OOB, char invalid/surrogate, sqrt
+/// negative, random empty range, format brace/args), the HOF argument
+/// checks, os.exit's non-int code, os.run's non-string element —
+/// including the two self-prefixed message quirks (string.char,
+/// math.random double their "string.char:"/"math.random:" prefix).
+/// Each byte-compares C-vs-Rust through the same site table.
+#[test]
+fn rt_std_battery_matches_rust() {
+    let dir = Dir::new("rt_std");
+    let twin = r#"-- std-library battery twin (drv_std.c): every namespace, ok paths.
+-- Straight-line so every operand is a plain local/literal.
+local MAX = 9223372036854775807
+
+-- string.len (code points)
+print(string.len("hello"), string.len("héllo"), string.len(""), string.len("𐐨"))
+-- string.sub (1-based, clamped, the trailing-"" convention)
+print(string.sub("checksum", 1, 5))
+print(string.sub("hello", 2))
+print(string.sub("hello", 2, 4))
+print(string.sub("hello", 0, 3))
+print(string.sub("hello", 4, 2))
+print(string.sub("héllo", 2, 3))
+print(string.sub("hello", 99))
+print(string.sub("hello", -3))
+-- string.rep
+print(string.rep("ab", 3), string.rep("x", 0), string.rep("", 5), #string.rep("z", 4))
+-- string.find (code-point index)
+print(string.find("checksum", "sum"), string.find("checksum", "x"), string.find("abc", ""), string.find("héllo", "llo"), string.find("abc", "abcd"))
+-- string.format ({} slots, {{ }} escapes)
+print(string.format("{} {}", "a", "b"))
+print(string.format("{{}}"))
+print(string.format("no slots"))
+print(string.format("{}", 1), string.format("{}", 2.5), string.format("{}", true), string.format("{}", nil))
+print(string.format("{} and {} and {}", "x", 7, false))
+-- string.byte
+print(string.byte("A", 1), string.byte("é", 1), string.byte("hello", 5))
+-- string.char (variadic)
+print(string.char(72, 101, 108, 108, 111))
+print(string.char(233))
+-- string.starts / ends
+print(string.starts("hello", "he"), string.starts("hello", "lo"), string.starts("hello", ""))
+print(string.ends("hello", "lo"), string.ends("hello", "he"), string.ends("hello", ""))
+-- string.trim (Unicode White_Space)
+print("[" .. string.trim("  hi  ") .. "]")
+print("[" .. string.trim("\t\n x \r\n") .. "]")
+print("[" .. string.trim("") .. "]")
+print("[" .. string.trim("a b") .. "]")
+-- string.split (non-empty sep keeps empty parts; empty sep = code points)
+print(#string.split("a:b:c", ":"), string.split("a:b:c", ":")[1])
+print(#string.split("a::c", ":"))
+print(#string.split(":a:", ":"))
+print(#string.split("", ":"))
+print(#string.split("abc", ""))
+print(#string.split("no sep", "-"))
+-- string.codepoints
+local cps = string.codepoints("ABé")
+print(#cps, cps[1], cps[2], cps[3])
+print(#string.codepoints(""))
+
+-- math (number params: ints widen)
+print(math.abs(5), math.abs(-2.5), math.abs(0.0))
+print(math.floor(2.718), math.floor(-2.1), math.ceil(2.1), math.ceil(-2.9))
+print(math.sqrt(144.0), math.sqrt(2.0), math.sqrt(0.0))
+print(math.min(1, 9, 4), math.max(1, 9, 4))
+print(math.min(-0.5, 0))
+print(math.pow(2, 10), math.pow(2.0, 0.5), math.pow(9, 0.5))
+print(math.wrapping_add(9223372036854775807, 1))
+print(math.wrapping_sub(0, 9223372036854775807))
+print(math.wrapping_mul(9223372036854775807, 2))
+local ovf = math.checked_add(9223372036854775807, 1)
+if ovf == nil then
+    print("checked_add nil")
+end
+print(math.checked_add(2, 3), math.checked_sub(0, MAX), math.checked_mul(3, 4))
+local ovf2 = math.checked_mul(9223372036854775807, 2)
+if ovf2 == nil then
+    print("checked_mul nil")
+end
+print(math.sin(0.0), math.cos(0.0), math.tan(0.0))
+print(math.sin(1.0), math.tan(0.5))
+-- deterministic PRNG: same seed, same draws on every tier
+math.random_seed(42)
+print(math.random(1, 6), math.random(1, 6), math.random(1, 6))
+math.random_seed(42)
+print(math.random(1, 6))
+print(math.random(5))
+print(math.random(3, 3))
+
+-- table: insert/remove/sort/concat/contains/reverse (in place)
+local xs = {5, 3, 9, 1}
+table.insert(xs, 7)
+print(#xs)
+table.sort(xs)
+print(table.concat(xs, " < "))
+local last = table.remove(xs, #xs)
+print("removed " .. tostring(last))
+print(table.concat(xs, ","))
+table.reverse(xs)
+print(table.concat(xs, ","))
+print(table.contains(xs, 5), table.contains(xs, 99))
+local words = {"pear", "fig", "apple"}
+table.sort(words)
+print(table.concat(words, ","))
+local nested = {{1, 2}, {1, 2}}
+print(table.contains(nested, {1, 2}))
+print(table.concat(xs))
+print(table.concat(xs, ",", 2))
+
+-- table.map / table.filter with local functions
+local function double(x)
+    return x * 2
+end
+local ys = table.map({1, 2, 3}, double)
+print(#ys, ys[1], ys[2], ys[3])
+local function positive(x)
+    return x > 0
+end
+local zs = table.filter({-1, 2, -3, 4}, positive)
+print(#zs, zs[1], zs[2])
+local function sizer(s)
+    return #s
+end
+local ss = table.map({"a", "bb", "ccc"}, sizer)
+print(#ss, ss[1], ss[2], ss[3])
+
+-- io: write, read back, missing file, bad target (errors are values)
+print(io.write_file("t.txt", "héllo 42\n"))
+local content = io.read_file("t.txt")
+if content ~= nil then
+    print("[" .. content .. "]")
+end
+local miss = io.read_file("missing-xyz.txt")
+print(miss == nil)
+print(io.write_file("/nonexistent-dir-xyz/x", "y"))
+io.stderr("E: io.stderr has no newline")
+print(io.read_file("."))
+
+-- os: args (run with -- alpha beta), getenv, getpid sign, remove, run
+local args = os.args()
+print(#args, args[1], args[2])
+local env = os.getenv("IRR_STD_BATTERY_ENV")
+if env ~= nil then
+    print("env=" .. env)
+end
+print(os.getenv("IRR_STD_BATTERY_UNSET") == nil)
+print(os.getpid() > 0)
+print(os.remove("t.txt"))
+print(os.remove("t.txt"))
+print(os.remove("."))
+print(os.run("/bin/echo", {"hello", "world"}))
+print(os.run("/bin/false", {}))
+print(os.run("definitely-not-a-real-cmd-xyz", {}))
+local code = os.run("/bin/sh", {"-c", "exit 7"})
+print(code)
+
+-- builtins: copy / tostring / tonumber / typeof over every shape
+-- (copy vs == on containers is driver-vs-driver only: the native
+-- tier leaks container-== operands today; see SELFHOST_NOTES 5b-4)
+local deep = {1, 2, 3}
+local dc = copy(deep)
+print(#dc, table.contains(dc, 2), table.contains(dc, 99))
+print(tostring(42), tostring(2.5), tostring(true), tostring(nil), tostring("s"))
+print(tostring({1, 2}))
+print(tostring({x = 1, y = "s"}))
+print(type_of(1), type_of(1.5), type_of(true), type_of(nil), type_of("s"), type_of({}), type_of({x = 1}))
+local n1 = tonumber("3.5")
+if n1 ~= nil then
+    print(n1)
+end
+print(tonumber("nope") == nil, tonumber(7))
+"#;
+    dir.write("prog.ir", twin);
+    let envs = [("IRR_STD_BATTERY_ENV", "hello-env")];
+
+    let tree = run_interp_env(dir.path(), "prog.ir", false, &["alpha", "beta"], &envs);
+    let mir = run_interp_env(dir.path(), "prog.ir", true, &["alpha", "beta"], &envs);
+    let native = run_native_env(dir.path(), "prog.ir", &["alpha", "beta"], &envs);
+    assert_tiers_agree(&tree, &mir, &native);
+    assert_eq!(tree.code, 0, "stderr: {}", tree.stderr);
+    assert_eq!(tree.stdout.lines().count(), 89, "one line per twin print");
+
+    let c_exe = cc_driver(dir.path(), "drv_std.c", "drv_std_c", "", &[]).expect("cc drv_std (C)");
+    let rust_exe = cc_driver_rt(dir.path(), "drv_std.c", "drv_std_rust").expect("cc drv_std (Rust)");
+    let asan_exe = cc_driver(dir.path(), "drv_std.c", "drv_std_asan", "asan", &[]).expect("cc drv_std (asan)");
+
+    let ok_env = [
+        ("IRR_STD_CASE", "ok"),
+        ("IRR_STD_BATTERY_ENV", "hello-env"),
+    ];
+    let c_ok = run_exe(dir.path(), &c_exe, &["alpha", "beta"], &ok_env);
+    assert_eq!(
+        (c_ok.code, c_ok.stdout.clone(), c_ok.stderr.clone()),
+        (native.code, native.stdout.clone(), native.stderr.clone()),
+        "the C driver must match the twin's native output byte-for-byte"
+    );
+    let r_ok = run_exe(dir.path(), &rust_exe, &["alpha", "beta"], &ok_env);
+    assert_eq!(
+        (r_ok.code, r_ok.stdout.clone(), r_ok.stderr.clone()),
+        (native.code, native.stdout.clone(), native.stderr.clone()),
+        "the Rust-runtime driver must match the twin's native output"
+    );
+    let asan_env = [
+        ("IRR_STD_CASE", "ok"),
+        ("IRR_STD_BATTERY_ENV", "hello-env"),
+        ("ASAN_OPTIONS", "detect_leaks=0"),
+    ];
+    let a_ok = run_exe(dir.path(), &asan_exe, &["alpha", "beta"], &asan_env);
+    assert_eq!(
+        (a_ok.code, a_ok.stdout.clone(), a_ok.stderr.clone()),
+        (c_ok.code, c_ok.stdout.clone(), c_ok.stderr.clone()),
+        "ASan must be byte-transparent on the std battery"
+    );
+
+    // non-triviality pins on the C leg's own bytes
+    assert!(c_ok.stdout.contains("1 < 3 < 5 < 7 < 9\n"), "the sorted concat");
+    assert!(c_ok.stdout.contains("removed 9\n"), "table.remove transfers the element");
+    assert!(c_ok.stdout.contains("3\t65\t66\t233\n"), "codepoints of AB\u{e9}");
+    assert!(c_ok.stdout.contains("env=hello-env\n"), "getenv through harness env");
+    assert!(c_ok.stdout.contains("hello world\n0\n1\n"), "os.run: child stdio, false's 1");
+    assert!(c_ok.stderr == "E: io.stderr has no newline", "io.stderr writes raw, no newline");
+
+    // the fail battery: every std failure shape, C vs Rust byte-for-byte
+    let fails = [
+        ("fail_len_int", "error[IR0604]: string.len: argument 1 must be a string"),
+        ("fail_len_missing", "error[IR0604]: string.len: missing argument 1"),
+        ("fail_sub_nil", "error[IR0604]: string.sub: argument 3 must be an int or empty"),
+        ("fail_sub_arg3", "error[IR0604]: string.sub: argument 3 must be an int or empty"),
+        ("fail_rep_neg", "error[IR0604]: string.rep: string.rep count cannot be negative"),
+        ("fail_rep_big", "error[IR0604]: string.rep: string.rep result too large"),
+        ("fail_fmt_brace", "error[IR0604]: string.format: format string expects `{}` or `{{`"),
+        ("fail_fmt_close", "error[IR0604]: string.format: a single `}` in a format string must be written `}}`"),
+        ("fail_fmt_args", "error[IR0604]: string.format: not enough values for the format string: slot 2 of 1"),
+        ("fail_byte_oob", "error[IR0604]: string.byte: index 99 is out of range (this string has 1 character(s))"),
+        ("fail_char_bad", "error[IR0604]: string.char: string.char: 1114112 is not a valid code point"),
+        ("fail_char_surrogate", "error[IR0604]: string.char: string.char: 55296 is not a valid code point"),
+        ("fail_insert_missing", "error[IR0604]: table.insert: missing value to insert"),
+        ("fail_remove_oob", "error[IR0604]: table.remove: index 99 is out of range (this array has 1 element(s))"),
+        ("fail_sort_mixed", "error[IR0604]: table.sort: table.sort can only order numbers or strings of one kind"),
+        ("fail_contains_missing", "error[IR0604]: table.contains: missing value to look for"),
+        ("fail_map_arr", "error[IR0604]: table.map: the first argument must be an array"),
+        ("fail_map_fn", "error[IR0604]: table.map: the second argument must be a function"),
+        ("fail_sqrt_neg", "error[IR0604]: math.sqrt: math.sqrt of a negative number"),
+        ("fail_random_range", "error[IR0604]: math.random: math.random: empty range 5..1"),
+        ("fail_read_missing", "error[IR0604]: io.read_file: missing argument 1"),
+        ("fail_exit_str", "error[IR0604]: os.exit: the exit code must be an int"),
+        ("fail_run_elem", "error[IR0604]: os.run: argument 2 must be an array of strings (element 1 is not a string)"),
+    ];
+    for (case, expect_head) in fails {
+        let env = [("IRR_STD_CASE", case)];
+        let c = run_exe(dir.path(), &c_exe, &[], &env);
+        let r = run_exe(dir.path(), &rust_exe, &[], &env);
+        assert_eq!(
+            (c.code, c.stdout.clone(), c.stderr.clone()),
+            (r.code, r.stdout.clone(), r.stderr.clone()),
+            "case {case}: the C runtime and the Rust runtime disagree"
+        );
+        assert_eq!(c.code, 101, "case {case}: exit code");
+        assert!(
+            c.stderr.starts_with(expect_head),
+            "case {case}: message text\nwant: {expect_head}\ngot:  {}",
+            c.stderr.lines().next().unwrap_or("")
+        );
+    }
+
+    // ASan transparency on a representative fail subset (every family)
+    for case in [
+        "fail_len_int", "fail_sub_nil", "fail_rep_big", "fail_fmt_brace", "fail_byte_oob",
+        "fail_char_bad", "fail_insert_missing", "fail_sort_mixed", "fail_map_arr",
+        "fail_sqrt_neg", "fail_random_range", "fail_read_missing", "fail_exit_str",
+        "fail_run_elem",
+    ] {
+        let env = [("IRR_STD_CASE", case), ("ASAN_OPTIONS", "detect_leaks=0")];
+        let a = run_exe(dir.path(), &asan_exe, &[], &env);
+        let env2 = [("IRR_STD_CASE", case)];
+        let c = run_exe(dir.path(), &c_exe, &[], &env2);
+        assert_eq!(
+            (a.code, a.stdout.clone(), a.stderr.clone()),
+            (c.code, c.stdout.clone(), c.stderr.clone()),
+            "case {case}: ASan must be byte-transparent"
+        );
+    }
+}
+
+/// The emitted-code protocol battery: every panic kind the earlier
+/// batteries do not already drive, plus the non-panicking sides of
+/// the same protocol. All driver-vs-driver (identical caller bytes,
+/// same site table over the same synthetic source): C vs Rust
+/// byte-for-byte, exit codes included.
+#[test]
+fn rt_protocol_battery_matches_rust() {
+    let dir = Dir::new("rt_protocol");
+    let c_exe = cc_driver(dir.path(), "drv_protocol.c", "drv_proto_c", "", &[])
+        .expect("cc drv_protocol (C)");
+    let rust_exe = cc_driver_rt(dir.path(), "drv_protocol.c", "drv_proto_rust")
+        .expect("cc drv_protocol (Rust)");
+    let asan_exe = cc_driver(dir.path(), "drv_protocol.c", "drv_proto_asan", "asan", &[])
+        .expect("cc drv_protocol (asan)");
+
+    // ok cases: OOB reads yield nil (0 is the panic), append works,
+    // the moved marker poisons exactly its slot, globals round-trip
+    for case in ["ok_oob_reads", "ok_append", "ok_moved_poison", "ok_globals"] {
+        let c = run_exe(dir.path(), &c_exe, &[case], &[]);
+        let r = run_exe(dir.path(), &rust_exe, &[case], &[]);
+        assert_eq!(
+            (c.code, c.stdout.clone(), c.stderr.clone()),
+            (r.code, r.stdout.clone(), r.stderr.clone()),
+            "case {case}: the C runtime and the Rust runtime disagree"
+        );
+        assert_eq!(c.code, 0, "case {case} must be leak-free (refcount audit)");
+    }
+
+    // the panic kinds: IR0603 (read + append, with the creation-site
+    // note), IR0382 (slot, array element, global), IR0410 (record +
+    // non-record), IR0604 (records-by-name, set-field-on, ipairs),
+    // IR0303 (arity), IR0605 (recursion — default budget and
+    // IRR_MAX_DEPTH)
+    let mut pairs = Vec::new();
+    for case in [
+        "fail_oob_read_zero", "fail_oob_write", "fail_moved_slot", "fail_moved_element",
+        "fail_moved_global", "fail_unknown_field", "fail_unknown_field_on",
+        "fail_records_by_name", "fail_set_field_on", "fail_ipairs", "fail_wrong_argc",
+        "fail_depth",
+    ] {
+        pairs.push((case.to_string(), Vec::<(&str, &str)>::new()));
+    }
+    for (case, envs) in &pairs {
+        let c = run_exe(dir.path(), &c_exe, &[case], envs);
+        let r = run_exe(dir.path(), &rust_exe, &[case], envs);
+        assert_eq!(
+            (c.code, c.stdout.clone(), c.stderr.clone()),
+            (r.code, r.stdout.clone(), r.stderr.clone()),
+            "case {case}: the C runtime and the Rust runtime disagree"
+        );
+        assert_eq!(c.code, 101, "case {case}: exit code");
+        assert!(c.stderr.contains("--> main.ir:"), "case {case}: the snippet renders");
+    }
+
+    // the depth budget through IRR_MAX_DEPTH on both runtimes
+    for depth in ["8", "100"] {
+        let env = [("IRR_MAX_DEPTH", depth)];
+        let c = run_exe(dir.path(), &c_exe, &["fail_depth"], &env);
+        let r = run_exe(dir.path(), &rust_exe, &["fail_depth"], &env);
+        assert_eq!(
+            (c.code, c.stdout.clone(), c.stderr.clone()),
+            (r.code, r.stdout.clone(), r.stderr.clone()),
+            "IRR_MAX_DEPTH={depth}: the runtimes disagree"
+        );
+        assert!(c.stderr.contains(&format!(
+            "called itself more than {depth} times without returning"
+        )));
+        assert!(c.stderr.contains(&format!("note: nested call depth: {depth}")));
+    }
+
+    // the strictness symbols are C-side-only by design: the C leg
+    // panics (IR0304 / the abort message), the Rust leg reports the
+    // symbol's absence — both legs pinned exactly.
+    let naf = run_exe(dir.path(), &c_exe, &["fail_not_a_function"], &[]);
+    assert_eq!(naf.code, 101);
+    assert!(naf.stderr.contains("error[IR0304]: this function could not be resolved"));
+    let naf_r = run_exe(dir.path(), &rust_exe, &["fail_not_a_function"], &[]);
+    assert_eq!((naf_r.code, naf_r.stdout.clone()), (0, "strictness symbol undefined on this runtime\n".to_string()));
+
+    let ab = run_exe(dir.path(), &c_exe, &["fail_abort"], &[]);
+    assert_eq!(ab.code, 101);
+    assert!(ab.stderr.contains("error[IR0604]: this branch should be unreachable"));
+    let ab_r = run_exe(dir.path(), &rust_exe, &["fail_abort"], &[]);
+    assert_eq!((ab_r.code, ab_r.stdout.clone()), (0, "strictness symbol undefined on this runtime\n".to_string()));
+
+    // the IR0603 shape with the creation-site child diagnostic
+    let oob = run_exe(dir.path(), &c_exe, &["fail_oob_read_zero"], &[]);
+    assert!(oob.stderr.contains("index 0 is out of range (the array has 2 elements, valid 1..2)"));
+    assert!(oob.stderr.contains("the array was created here"));
+    assert!(oob.stderr.contains("note: the array was created with 2 elements"));
+
+    // ASan transparency across a representative subset
+    for case in [
+        "ok_oob_reads", "ok_append", "ok_moved_poison", "ok_globals", "fail_oob_read_zero",
+        "fail_oob_write", "fail_moved_slot", "fail_unknown_field", "fail_records_by_name",
+        "fail_ipairs", "fail_wrong_argc", "fail_not_a_function", "fail_abort", "fail_depth",
+    ] {
+        let env = [("ASAN_OPTIONS", "detect_leaks=0")];
+        let a = run_exe(dir.path(), &asan_exe, &[case], &env);
+        let c = run_exe(dir.path(), &c_exe, &[case], &[]);
+        assert_eq!(
+            (a.code, a.stdout.clone(), a.stderr.clone()),
+            (c.code, c.stdout.clone(), c.stderr.clone()),
+            "case {case}: ASan must be byte-transparent"
+        );
+    }
+}
+
+/// Mutation-check the harness: each mutation is a small, targeted
+/// semantic change to rt/runtime.c; the driver battery built against
+/// the MUTANT must diverge from the golden leg. A mutation that
+/// survives means the harness has a blind spot. (Non-triviality made
+/// mechanical: the pins above already assert specific oracle-derived
+/// values; this test proves the comparisons themselves bite.)
+#[test]
+fn rt_harness_has_teeth() {
+    let dir = Dir::new("rt_mut");
+    let src = std::fs::read_to_string(rt_runtime_c()).expect("read runtime.c");
+
+    // compile one driver against a MUTATED runtime in dir
+    let cc_mut = |driver: &str, mutated: &str, out: &str| -> Result<PathBuf, String> {
+        let rt_src = dir.path().join("runtime_mut.c");
+        std::fs::write(&rt_src, mutated).unwrap();
+        let exe = dir.path().join(out);
+        let outp = Command::new("cc")
+            .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic", "-O1"])
+            .arg("-I")
+            .arg(rt_root().join("rt"))
+            .arg(rt_drivers().join(driver))
+            .arg(&rt_src)
+            .args(["-lm", "-lpthread"])
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .map_err(|e| format!("spawn cc: {e}"))?;
+        if !outp.status.success() {
+            return Err(format!(
+                "mutant does not compile:\n{}{}",
+                String::from_utf8_lossy(&outp.stdout),
+                String::from_utf8_lossy(&outp.stderr)
+            ));
+        }
+        Ok(exe)
+    };
+
+    // (name, find, replace, driver, case, envs)
+    struct Mut<'a> {
+        name: &'a str,
+        find: &'a str,
+        repl: &'a str,
+        driver: &'a str,
+        case: &'a str,
+        envs: Vec<(&'a str, &'a str)>,
+    }
+    let mutations = [
+        Mut {
+            name: "add-overflow check removed (IR0601 must fire)",
+            find: "if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) {",
+            repl: "if (0) {",
+            driver: "drv_ops.c",
+            case: "fail_add",
+            envs: vec![],
+        },
+        Mut {
+            name: "NaN spelling changed (float golden must catch)",
+            find: "        sb_puts(out, \"NaN\");",
+            repl: "        sb_puts(out, \"nan\");",
+            driver: "drv_ops.c",
+            case: "ok",
+            envs: vec![],
+        },
+        Mut {
+            name: "string.upper made a no-op (case golden must catch)",
+            find: "                buf[i] = (b >= 'a' && b <= 'z') ? (char)(b - 32) : b;",
+            repl: "                buf[i] = b;",
+            driver: "drv_c_case.c",
+            case: "ok",
+            envs: vec![],
+        },
+        Mut {
+            name: "leak report reversed (order golden must catch)",
+            find: "    for (size_t i = 0; i < rt_live.len; i++) {\n        if (rt_live.sites[i] == 0xFFFFFFFFu) {",
+            repl: "    for (size_t i = rt_live.len; i-- > 0;) {\n        if (rt_live.sites[i] == 0xFFFFFFFFu) {",
+            driver: "drv_b_leaks.c",
+            case: "order",
+            envs: vec![],
+        },
+        Mut {
+            name: "PRNG advanced differently (std battery must catch)",
+            find: "    g_rng = x;",
+            repl: "    g_rng = x ^ 1;",
+            driver: "drv_std.c",
+            case: "ok",
+            envs: vec![("IRR_STD_CASE", "ok"), ("IRR_STD_BATTERY_ENV", "hello-env")],
+        },
+        Mut {
+            name: "string.sub clamp off by one (std battery must catch)",
+            find: "        from = rt_clamp_i64(from, 1, n + 1);",
+            repl: "        from = rt_clamp_i64(from, 2, n + 1);",
+            driver: "drv_std.c",
+            case: "ok",
+            envs: vec![("IRR_STD_CASE", "ok"), ("IRR_STD_BATTERY_ENV", "hello-env")],
+        },
+    ];
+
+    // the golden legs (unmutated): build once per driver
+    let mut goldens: std::collections::HashMap<&str, (PathBuf, Vec<(&str, &str)>, String)> =
+        std::collections::HashMap::new();
+    for m in &mutations {
+        let key = m.driver;
+        if !goldens.contains_key(key) {
+            let exe = cc_driver(dir.path(), m.driver, &format!("gold_{}", key.replace('.', "_")), "", &[])
+                .expect("golden build");
+            // the input file the (c) driver needs
+            if key == "drv_c_case.c" {
+                std::fs::write(dir.path().join("input.txt"), "iridium\nMiXeD\n").unwrap();
+            }
+            let run = run_exe(dir.path(), &exe, &[m.case], &m.envs);
+            goldens.insert(key, (exe, m.envs.clone(), format!("{:?}|{}|{}", run.code, run.stdout, run.stderr)));
+        }
+    }
+
+    for m in &mutations {
+        let mutated = src.replace(m.find, m.repl);
+        assert!(
+            mutated != src,
+            "mutation {}: find-string not in runtime.c",
+            m.name
+        );
+        let exe = cc_mut(m.driver, &mutated, &format!("mut_{}", m.name.len())).expect(m.name);
+        let run = run_exe(dir.path(), &exe, &[m.case], &m.envs);
+        let golden = &goldens.get(m.driver).unwrap();
+        let mutant_sig = format!("{:?}|{}|{}", run.code, run.stdout, run.stderr);
+        assert_ne!(
+            mutant_sig, golden.2,
+            "mutation SURVIVED the harness: {}",
+            m.name
+        );
+    }
+}

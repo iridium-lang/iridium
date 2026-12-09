@@ -215,6 +215,24 @@ void irrt_tonumber(const Val *v, Val *out);
 void irrt_typeof(const Val *v, Val *out);
 void irrt_ipairs(const Val *v, Val *out, uint32_t site);
 
+/* StdFn discriminants (stdfn.rs ALL — the order the enum declares). */
+enum {
+    RT_STRING_LEN = 0,  RT_STRING_SUB,      RT_STRING_UPPER,    RT_STRING_LOWER,
+    RT_STRING_REP,      RT_STRING_FIND,     RT_STRING_FORMAT,   RT_STRING_BYTE,
+    RT_STRING_CHAR,     RT_STRING_STARTS,   RT_STRING_ENDS,     RT_STRING_TRIM,
+    RT_STRING_SPLIT,    RT_STRING_CODEPOINTS,
+    RT_MATH_ABS,        RT_MATH_FLOOR,      RT_MATH_CEIL,       RT_MATH_SQRT,
+    RT_MATH_MIN,        RT_MATH_MAX,        RT_MATH_POW,        RT_MATH_WRAPPING_ADD,
+    RT_MATH_WRAPPING_SUB, RT_MATH_WRAPPING_MUL, RT_MATH_CHECKED_ADD,
+    RT_MATH_CHECKED_SUB, RT_MATH_CHECKED_MUL, RT_MATH_SIN,      RT_MATH_COS,
+    RT_MATH_TAN,        RT_MATH_RANDOM,     RT_MATH_RANDOM_SEED,
+    RT_TABLE_INSERT,    RT_TABLE_REMOVE,    RT_TABLE_SORT,      RT_TABLE_CONCAT,
+    RT_TABLE_MAP,       RT_TABLE_FILTER,    RT_TABLE_CONTAINS,  RT_TABLE_REVERSE,
+    RT_IO_READ_FILE,    RT_IO_WRITE_FILE,   RT_IO_STDERR,
+    RT_OS_ARGS,         RT_OS_EXIT,         RT_OS_RUN,          RT_OS_GETENV,
+    RT_OS_GETPID,       RT_OS_REMOVE
+};
+
 /* The std library: `f` is a StdFn discriminant (ir-hir stdfn.rs ALL,
  * 0..=48). argv is borrowed; out is owned by the caller. */
 void irrt_std(int32_t f, const Val *argv, int64_t argc, Val *out,

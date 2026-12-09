@@ -1,3 +1,83 @@
+## [Unreleased] — Stage 5, slice 5b (parts 5+6): the std library, the protocol battery, mutation checks — 5b COMPLETE
+
+irrt_std completes: all 49 StdFn discriminants (the enum moved into
+runtime.h — it is the ABI and 5c's emitter needs the numbers),
+ported arm-for-arm from stdexec + rtstd's special cases — the string
+battery (code-point sub/find/byte/codepoints, clamping, the
+trailing-"" convention, split semantics, format's slot engine, rep's
+byte limit), math (wrapping/checked pairs, libm floats, the
+deterministic xorshift64* PRNG), table (sort_cmp's tag-partitioned
+order, the BTreeMap-zip deep equality), io (read_file validates
+UTF-8, any failure nil; write_file bool; stderr raw), os (getenv
+UTF-8-validated, getpid, remove, os.run as fork/execvp/waitpid with
+the exec-failure pipe so a failed exec is a spawn failure (nil),
+never a phantom 127; 128+signal on deaths), and the host-state cases
+(os.args from the caller-owned globals, os.exit, map/filter back
+through irr_dispatch). The two self-prefixed message quirks
+(string.char, math.random) reproduce byte-for-byte. The std battery
+(drv_std.c): the ok case mirrors an 89-line .ir twin print-for-print
+— three Rust tiers agree, both drivers match the native twin
+byte-for-byte, ASan transparent, exit 0 under leak tracking (the
+battery doubles as a refcount audit of every arm); 23 fail cases,
+each byte-compared C-vs-Rust: every std failure path incl. the
+doubled prefixes. Two language facts mirrored: indexing yields T?,
+and string.sub's arg-3 is typed int? so the trailing-"" convention
+is ABI-only (nil arg 3 is a runtime error, pinned on all tiers).
+The protocol battery (drv_protocol.c): every remaining panic kind —
+IR0603 with the creation-site child note, the IR0382 family (slot,
+element, global), IR0410 both shapes, IR0604 records-by-name /
+set-field-on / ipairs, IR0303 arity, IR0605 recursion with
+IRR_MAX_DEPTH=8/100 — driver-vs-driver byte-for-byte; the strictness
+symbols are weakly referenced (C-side-only by design: the C leg
+panics, the Rust leg reports the absence, both pinned). ASan found a
+real runtime.c bug — the unknown-field panics strlen()d the
+length-carried key bytes (heap overread masked by plain glibc);
+fixed by carrying the length. The mutation check: six targeted
+runtime.c mutations (overflow check removed, NaN respelled, upper
+no-op, leak order reversed, PRNG shifted, sub clamp off-by-one) —
+none survive the batteries. Estimate actuals: ~4,460 C + ~900 test
+lines vs the plan's ~3,600 + ~450 (the overage: the diagnostic
+renderer, the exact-decimal float machinery, the driver-vs-driver
+legs and fail batteries the conditions required; +18% on the
+runtime, inside the 50% rule). Also documented in part 4: the
+native-tier container-== operand leak (pre-existing codegen bug,
+5c's operand-release question). 5b COMPLETE.
+
+## [Unreleased] — Stage 5, slice 5b (part 4): the checked-ops layer + its battery
+
+The full checked-operation set in runtime.c (~470 lines): the
+irrt_*_i64 ops with exact IR0601/IR0602 message shapes (per-call
+"{a} + {b}" exprs, "(division)" for MIN/-1, the bare operand for
+negation), the boxed binops (tag-exact; int/int checked, float/float
+IEEE, else rt_bad_op), the comparisons (partial_cmp: NaN
+incomparable, -0.0 == 0.0, strings byte-lexicographic), val_eq
+(structural, content-compared strings, key-lookup records, functions
+never equal), not/truthy/len/neg, and rt_powi — the __powidf2
+exponentiation-by-squaring loop f64::powi lowers to, because
+inexact int^small-int powers depend on the multiplication ORDER.
+Overflow checks are division-based and sign-partitioned: no UB, no
+builtins. The battery (drv_ops.c): "ok" mirrors a 63-line
+straight-line .ir twin print-for-print (edge-pair ints, div/rem
+signs, inf/subnormal/NaN floats, sixteen pow rows, concat, 19
+comparison rows, scalar equality, #/not/minus) — three Rust tiers
+agree, both drivers match the native twin byte-for-byte, ASan
+byte-transparent; "fail" drives all seventeen panic shapes (ten
+arithmetic incl. every MIN/-1 variant, plus the ABI-level ones the
+type checker makes unreachable from .ir: mixed-type +, concat with
+a non-string, < on NaN or mixed, # on int/bool, - on a string),
+each byte-compared C-vs-Rust through the same site table; "ok_eq"
+pins container equality (arrays, records, nested strings, function
+values) driver-vs-driver. FINDING (documented, not fixed): the
+battery's leak audit exposed a pre-existing native-tier codegen bug
+— ==/~= on arrays or records leaks both operands (IR0620, exit 101;
+tree/MIR exit 0; the comparison's operand buffer refs are never
+released). Repro: local a = {1,2,3}; local b = {4,5,6}; print(a ==
+b). Strings/scalars/</../indexing unaffected. The fix is a
+cross-tier codegen change outside 5b (5c's emitter faces the same
+operand-release question); the twin excludes container == with a
+comment and ok_eq keeps the semantics pinned. runtime.c ~3,120
+lines vs the plan's ~3,600 with the std library still to come.
+
 ## [Unreleased] — Stage 5, slice 5b (part 3): risk area (c), the case-mapping golden
 
 string.upper/lower (irrt_std's second live arm) are ASCII-only per
