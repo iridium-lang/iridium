@@ -29,7 +29,7 @@ and the `.ir` side must run on **all three tiers**:
 | 2 | `compiler/lexer.ir` (port of crates/ir-lexer) + `ir lex` stable dump + three-tier differential (`tests/stage2.rs`) | done |
 | 3 | `compiler/ast.ir` + `compiler/parser.ir` (port of crates/ir-parser lib.rs + ast.rs) + `ir parse` stable AST dump + differential (`tests/stage3.rs`) | done (6 commits + 2 prep) |
 | 4 | HIR + semantic analysis (`compiler/ty.ir`, `compiler/analyze.ir`, `compiler/modules.ir`, `compiler/stdfn.ir`, `compiler/mir.ir`), `ir check --emit=resolve-stable/types-stable` dumps, differential (`tests/stage4.rs`) | plan approved with amendments (docs/STAGE4_PLAN.md). **4a done**: name resolution, scopes and module expansion. **4b done**: types and inference — `compiler/ty.ir` (the type arena) + the 4b analyzer surface + `ir check --emit=types-stable` + the 4b differential (both dumps, three tiers, 74-case battery, the self-check). **4c done**: flow narrowing (SPEC §2.5), the narrowing-region filter deleted. **4d done**: stdlib call validation (check_std_args, IR0383, the ipairs misuse), the std-shape carve-out deleted — every diagnostic the plan assigns to 4a–4d is now compared in full on all three tiers. **NEXT: the decision gate** (docs/STAGE4_GATE.md) on 4e (MIR lowering + the four analyses) vs stopping at the front-end milestone; 4f (moveck/modes) only after that decision. The Rust analyzer stays the default everywhere; the .ir analysis runs only behind the harness and drivers. **GATE DECIDED**: the front-end milestone is banked first — `irc check` (crates/ir-driver/src/irc.rs, tests/stage4_milestone.rs, tag `selfhost-frontend-milestone`) runs the self-hosted front end and delegates only the MIR-level analyses to Rust, byte-identical to `ir check` — then one profiling/cleanup unit, then slice 4e-1 (mir.ir + lowering + the --emit=mir byte-diff), stopping after each. **4e done** (4e-1 mir.ir + the printer; 4e-2 definite-init + partial moves; 4e-3 iterator invalidation + borrow conflicts — all four MIR analyses of analysis.rs self-hosted, in emission order). **4f done**: the moveck/mode port, the last harness carve-outs deleted (FULL stdout/stderr/exit comparison, no phantom rule), `irc check` fully self-hosted with no handover — **Stage 4 COMPLETE** (docs/STAGE4_DONE.md, tag `selfhost-stage4-done`) |
-| 5 | self-compilation: the C backend (`compiler/cgen.ir` consuming mir.ir) + the C runtime (`rt/runtime.c`, replicating ir-rt + stdexec) + `irc build`/`irc run` + the stage1/2/3 bootstrap fixpoint | **Part A scoped** (docs/STAGE5_PLAN.md, this commit) — awaiting approval. The interpreter and ir-rt are NOT ported to .ir; they are replaced on the bootstrap path by C emission + runtime.c. One language addition proposed (needs approval): `os.run`/`os.getenv`/`os.getpid`/`os.remove`. Slices 5a–5f, stop after each; the 50% .ir-estimate rule carries. |
+| 5 | self-compilation: the C backend (`compiler/cgen.ir` consuming mir.ir) + the C runtime (`rt/runtime.c`, replicating ir-rt + stdexec) + `irc build`/`irc run` + the stage1/2/3 bootstrap fixpoint | **Plan approved with conditions** (os.run: argv arrays only, exit code int / 128+signal / nil on spawn failure, identical on all tiers with failure-case tests). **5a done** (two commits): the MIR print-streaming fix + the four os.* builtins (StdFn 46-49, semantics shared through stdexec — identical by construction —, stdfn.ir rows, SPEC §13/USAGE, the 9-test battery + 3 ui corpus cases). Estimate flags: .ir +14/+12 net (est ~60, under); Rust impl+docs ~245 (est ~250, on the nose); tests (~520) and the streaming fix (~60) were outside the estimate — total slice ~830 lines, flagged to the user per the 50% rule. **NEXT: 5b** (rt/runtime.c + runtime.h, tested standalone with cc-compiled goldens) — independent of 5a/5c ordering. |
 
 Approvals so far: Stage 1.5 approved Stage 2; Stage 2 approved Stage 3;
 Stage 3 approved Stage 4 scoping; the Stage 4 plan was approved with
@@ -1425,3 +1425,54 @@ STAGE5_FULL=1 reserved for the later slices' slow differentials)
 pins the merged stdout+stderr write order on all three tiers via a
 shared-file redirect, with the pre-fix MIR stream recorded as the
 non-triviality check.
+
+**Second commit: the four builtins themselves.** os.run, os.getenv,
+os.getpid and os.remove land as StdFn variants 46-49 (stdfn.rs's
+ALL + from_parts/ns/name/arity/params/ret_ty) with the matching
+pinned rows in compiler/stdfn.ir (STD_NS/NAME/RET/ARITY/MIN/MAX/
+PARAMS/MUTATES — .ir +14 lines, +12 net, vs the plan's ~60, under). The key
+design decision: the semantics live ONCE in ir-hir/stdexec.rs —
+none of the four needs host state, unlike os.args/os.exit — so the
+tree interpreter, the MIR interpreter and the native runtime all
+execute literally the same code through their existing StdHost
+adapters. Identical-by-construction is the strongest form of the
+approval's "work identically on tree, MIR and native tiers"
+condition. os.run: std::process spawn with the argv array (PATH
+lookup, stdio inherited, the parent's stdout flushed before the
+spawn so child output lands in write order), the exit code as an
+int — 128+signal on signal deaths (cfg(unix)) — and nil on any
+spawn failure; a non-string argv element is a runtime IR0604 panic
+("argument 2 must be an array of strings (element N is not a
+string)"). os.getenv: string?, nil on unset or non-UTF-8.
+os.getpid: int. os.remove: bool, unlink only (directories fail,
+io.write_file's errors-as-values style). SPEC §13 and USAGE.md
+document all four.
+
+The battery (tests/stage5.rs, 9 tests total): exit codes incl. an
+`ir run` child that os.exit(101)s and a SIGKILL death (137), argv
+literalism (`;`/`|`/spaces stay literal — never a shell), child
+stdio interleaving (the streaming fix's observable), the runtime
+arg panic rendered identically on every tier (modulo the source
+path), getenv set/unset through harness-controlled env, getpid
+type/sign, remove success/missing/missing-dir/directory, and the
+9-error compile battery (IR0303). Every behavioral test runs all
+three tiers in one scratch dir and asserts EXACT strings, with
+non-triviality pins (a stub or off-by-one os.run fails them). The
+standing corpus grows three cases — ui/run-pass/os-process-builtins
+(the read-only subset; the corpus must not write into the checkout;
+needs /bin/true,/bin/false,/bin/echo, machine-local like the native
+tier), ui/panics/os-run-args (the IR0604 render) and
+ui/compile-fail/os-builtin-signatures (all nine misuses) — which
+diff_backends and diff_native pick up automatically. Also verified
+by hand: the natively built self-hosted front end (the
+STAGE4_DONE irc-frontend recipe) resolves and checks os.* calls
+identically (std rows + IR0303) with no new .ir code beyond the
+table rows.
+
+Estimate actuals vs the plan's 5a numbers, flagged per the 50%
+rule: .ir +14 added, +12 net (est ~60, under); Rust
+implementation+docs ~245 (est ~250, on the nose); the battery
+(~520 test lines) and the streaming fix (~60) were not inside the
+plan's ~250 — total slice ~830 lines. The overage is tests and a
+plumbing fix the approval conditions required, not implementation
+sprawl; the implementation itself landed on the estimate.

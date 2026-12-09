@@ -99,6 +99,18 @@ no extra Iridium libraries are needed at link time.
 | `2` | command-line misuse (bad command or option) |
 | `101` | runtime panic (overflow, out-of-bounds, divide by zero, …) |
 
+### Running subprocesses (`os.run`)
+
+Programs can run child processes with `os.run(cmd, args)` (SPEC §13):
+`cmd` is an executable, `args` an **argv array of strings** — never a
+shell string, so there is no quoting or injection surface. The child
+inherits stdio (its output interleaves with `print` in write order),
+and the call returns the child's exit code as an `int?`: `nil` when
+the child could not be spawned at all, `128 + signal` when it died by
+a signal. `os.getenv`, `os.getpid` and `os.remove` round out the
+process services; all four behave identically on the tree, MIR and
+native tiers.
+
 ## Token dump (`ir lex`)
 
 `ir lex FILE` tokenizes one file and prints the stream in the **stable

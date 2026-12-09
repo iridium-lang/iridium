@@ -525,6 +525,21 @@ the EBNF is the reference shape.)
   convention). `exit(code: int)` — never returns; flushes output and
   terminates the process with `code` (the OS keeps the low 8 bits on
   Unix). An explicit exit does not run the exit-time leak report.
+  Stage 5 adds four process services (identical on every tier — one
+  shared implementation): `run(cmd: string, args: string[]) -> int?`
+  — execute `cmd` with the **argv array** `args` (never a shell
+  string; no injection surface by construction; PATH lookup like
+  std::process), stdio inherited (the child writes to the parent's
+  stdout/stderr in write order). Returns the exit code (`int`) on
+  normal termination, `128 + signal` if the child died by signal N,
+  and `nil` if the child could not be spawned at all (ENOENT, EACCES,
+  ...) — errors are values, like io's. A non-string element in the
+  argv array is a runtime IR0604 panic (the declared shape can only
+  say "array"). `getenv(name: string) -> string?` — the environment
+  variable, `nil` when unset (or not valid UTF-8).
+  `getpid() -> int` — the process id. `remove(path: string) -> bool`
+  — unlink the file, `false` on any failure (missing, permission, a
+  directory — directories are not supported).
 - `fs`, `env`, `time`, `process`, `random`.
 - `test` (for `ir test`), `fmt` (formatting, `%`-free, `{}` slots).
 

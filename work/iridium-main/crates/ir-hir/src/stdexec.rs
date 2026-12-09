@@ -464,10 +464,81 @@ pub fn call_std<H: StdHost>(h: &H, f: StdFn, argv: &[H::Val]) -> Result<H::Val, 
             eprint!("{text}");
             Ok(h.mk_nil())
         }
-        // os.* is host state (process arguments, exit), not a pure
-        // stdexec function — each tier special-cases them before
+        // os.args/os.exit are host state (process arguments, exit
+        // unwinding) — each tier special-cases them before
         // dispatching here. Reaching this arm is a wiring bug.
         OsArgs | OsExit => Err("internal: os functions are host-provided".to_string()),
+        // ---------- os (Stage 5, process services) ----------
+        // These need no host state, so they live HERE — one
+        // implementation shared by every tier (tree, MIR, native),
+        // which is what makes them byte-identical everywhere.
+        // os.run(cmd, args): spawn cmd with the argv array (NEVER a
+        // shell string — no injection surface by construction; PATH
+        // lookup like std::process). stdio is inherited: the child
+        // writes to the parent's stdout/stderr directly. Errors are
+        // values: nil when the child could not be spawned at all
+        // (ENOENT, EACCES, ...); the exit code (int) on normal
+        // termination; 128 + signal when the child died by signal.
+        OsRun => {
+            let cmd = want_str(0)?;
+            let arr = want_arr(1)?;
+            let items = h.as_array(arr).unwrap_or_default();
+            let mut argv: Vec<String> = Vec::with_capacity(items.len());
+            for (i, v) in items.iter().enumerate() {
+                match h.as_str(v) {
+                    Some(s) => argv.push(s),
+                    None => {
+                        return Err(format!(
+                            "argument 2 must be an array of strings (element {} is not a string)",
+                            i + 1
+                        ))
+                    }
+                }
+            }
+            // flush the parent's buffered stdout so the child's
+            // inherited-stdio output lands AFTER what the parent has
+            // already printed (print flushes per line on every tier,
+            // so this is belt-and-braces, but it keeps the ordering
+            // guarantee in one place)
+            {
+                use std::io::Write;
+                let _ = std::io::stdout().flush();
+            }
+            match std::process::Command::new(&cmd).args(&argv).status() {
+                Ok(st) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::process::ExitStatusExt;
+                        if let Some(sig) = st.signal() {
+                            return Ok(h.mk_int(128 + sig as i64));
+                        }
+                    }
+                    Ok(h.mk_int(st.code().unwrap_or(0) as i64))
+                }
+                // any spawn failure (ENOENT, EACCES, not executable)
+                // is nil — the caller decides what to do
+                Err(_) => Ok(h.mk_nil()),
+            }
+        }
+        // os.getenv(name): the environment variable, nil when unset
+        // (or not valid UTF-8 — indistinguishable, like io.read_file's
+        // any-error-is-nil)
+        OsGetenv => {
+            let name = want_str(0)?;
+            match std::env::var(&name) {
+                Ok(v) => Ok(h.mk_str(v)),
+                Err(_) => Ok(h.mk_nil()),
+            }
+        }
+        // os.getpid(): the process id (unique temp names)
+        OsGetpid => Ok(h.mk_int(std::process::id() as i64)),
+        // os.remove(path): unlink the file; false on any failure
+        // (missing, permission, a directory — directories are not
+        // supported). io.write_file's errors-as-values style.
+        OsRemove => {
+            let path = want_str(0)?;
+            Ok(h.mk_bool(std::fs::remove_file(&path).is_ok()))
+        }
     }
 }
 

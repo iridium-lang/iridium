@@ -16,6 +16,10 @@
 -- The pin test (crates/ir-driver/tests/stage4.rs) prints the whole
 -- table and matches it against Rust's StdFn::ALL exhaustively, so the
 -- two sides cannot drift.
+--
+-- Stage 5 (slice 5a) grows the table by four os rows (run, getenv,
+-- getpid, remove — discriminants 46-49): the process services the
+-- self-hosted driver needs. Same pin test, same discipline.
 
 STD_NS = {
     -- 14 string
@@ -31,8 +35,9 @@ STD_NS = {
     "table", "table", "table", "table",
     -- 3 io
     "io", "io", "io",
-    -- 2 os
+    -- 6 os (2 Stage 0 + 4 Stage 5)
     "os", "os",
+    "os", "os", "os", "os",
 }
 
 STD_NAME = {
@@ -48,6 +53,7 @@ STD_NAME = {
     "contains", "reverse",
     "read_file", "write_file", "stderr",
     "args", "exit",
+    "run", "getenv", "getpid", "remove",
 }
 
 -- The std namespace list (StdFn::NAMESPACES; the analysis only needs
@@ -83,8 +89,9 @@ STD_RET = {
     "bool", "nil",                  -- contains reverse
     -- 3 io
     "string?", "bool", "nil",       -- read_file write_file stderr
-    -- 2 os
+    -- 6 os
     "string[]", "nil",              -- args exit
+    "int?", "string?", "int", "bool",   -- run getenv getpid remove
 }
 
 -- The arity triple, one row per discriminant (slice 4d):
@@ -105,6 +112,7 @@ STD_ARITY = {
     2, 1,                             -- contains reverse
     1, 2, 1,                          -- read_file write_file stderr
     0, 1,                             -- args exit
+    2, 1, 0, 1,                       -- run getenv getpid remove
 }
 
 STD_MIN = {
@@ -117,6 +125,7 @@ STD_MIN = {
     2, 1,                             -- contains reverse
     1, 2, 1,                          -- read_file write_file stderr
     0, 1,                             -- args exit
+    2, 1, 0, 1,                       -- run getenv getpid remove
 }
 
 STD_MAX = {
@@ -129,6 +138,7 @@ STD_MAX = {
     2, 1,                             -- contains reverse
     1, 2, 1,                          -- read_file write_file stderr
     0, 1,                             -- args exit
+    2, 1, 0, 1,                       -- run getenv getpid remove
 }
 
 -- Parameter shapes (StdFn::params), one string per discriminant, one
@@ -153,6 +163,7 @@ STD_PARAMS = {
     "ay", "ay", "ay", "a",            -- map filter contains reverse
     "s", "ss", "s",                   -- read_file write_file stderr
     "", "i",                          -- args exit
+    "sa", "s", "", "s",               -- run getenv getpid remove
 }
 
 -- Param kind ids (Rust's Param enum, discriminant order).
@@ -177,6 +188,7 @@ STD_MUTATES = {
     false, false, false, true,           -- map filter contains reverse (40)
     false, false, false,                 -- io (43)
     false, false,                        -- os (45)
+    false, false, false, false,          -- os.run/getenv/getpid/remove (46-49)
 }
 
 function count(): int

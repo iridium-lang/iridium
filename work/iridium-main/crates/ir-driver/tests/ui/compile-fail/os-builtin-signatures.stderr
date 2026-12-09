@@ -1,0 +1,46 @@
+error[IR0303]: `os.run` takes 2 arguments, but 0 were given
+  --> crates/ir-driver/tests/ui/compile-fail/os-builtin-signatures.ir:5:11
+   |
+ 5 | local a = os.run()
+   |           ^^^^^^^
+error[IR0303]: `os.run` takes 2 arguments, but 1 was given
+  --> crates/ir-driver/tests/ui/compile-fail/os-builtin-signatures.ir:6:11
+   |
+ 6 | local b = os.run("x")
+   |           ^^^^^^^^^^
+error[IR0303]: `os.run` takes 2 arguments, but 3 were given
+  --> crates/ir-driver/tests/ui/compile-fail/os-builtin-signatures.ir:7:11
+   |
+ 7 | local c = os.run("x", {}, "extra")
+   |           ^^^^^^^^^^^^^^^^^^^^^^^
+error[IR0303]: `os.run` expects array for argument 2, found string
+  --> crates/ir-driver/tests/ui/compile-fail/os-builtin-signatures.ir:8:23
+   |
+ 8 | local d = os.run("x", "y")
+   |                       ^^ this is a string
+error[IR0303]: `os.getenv` takes 1 argument, but 0 were given
+  --> crates/ir-driver/tests/ui/compile-fail/os-builtin-signatures.ir:9:11
+   |
+ 9 | local e = os.getenv()
+   |           ^^^^^^^^^^
+error[IR0303]: `os.getenv` expects string for argument 1, found int
+  --> crates/ir-driver/tests/ui/compile-fail/os-builtin-signatures.ir:10:21
+   |
+10 | local f = os.getenv(42)
+   |                     ^ this is a int
+error[IR0303]: `os.getpid` takes 0 arguments, but 1 was given
+  --> crates/ir-driver/tests/ui/compile-fail/os-builtin-signatures.ir:11:11
+   |
+11 | local g = os.getpid(1)
+   |           ^^^^^^^^^^^
+error[IR0303]: `os.remove` takes 1 argument, but 0 were given
+  --> crates/ir-driver/tests/ui/compile-fail/os-builtin-signatures.ir:12:11
+   |
+12 | local h = os.remove()
+   |           ^^^^^^^^^^
+error[IR0303]: `os.remove` expects string for argument 1, found float
+  --> crates/ir-driver/tests/ui/compile-fail/os-builtin-signatures.ir:13:21
+   |
+13 | local i = os.remove(1.5)
+   |                     ^^ this is a float
+error: could not compile due to 9 previous errors

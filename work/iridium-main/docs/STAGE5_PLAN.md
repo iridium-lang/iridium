@@ -372,6 +372,24 @@ over its estimate, stop and report):
   codes incl. a child exiting 101 and a signal death, spawn-failure
   nil, getenv unset, remove-missing false) + corpus re-green.
   *Approvable independently of everything else.*
+  [STATUS: 5a BANKED — two commits. Part 1: the MIR interpreter
+  streams print per line (its old end-of-run buffering reordered
+  prints against io.stderr and os.run child output; run_* now take
+  a Send callback invoked per line, pinned by the merged-stream
+  test in the new tests/stage5.rs). Part 2: the four builtins as
+  StdFn 46-49 + the pinned stdfn.ir rows, semantics implemented
+  ONCE in stdexec (no host state needed) so tree/MIR/native execute
+  the same code — identical by construction; SPEC §13 + USAGE
+  updated; the 9-test battery (exit codes incl. an os.exit(101)
+  child and SIGKILL=137, argv literalism, interleaving, the
+  IR0604 argv panic, getenv, getpid, remove, the 9-error compile
+  battery) + 3 ui corpus cases. Actuals: .ir +14 added, +12 net (est
+  ~60, under); Rust impl+docs ~245 (est ~250, on the nose); the
+  battery (~520 test lines) and the streaming fix (~60) sit outside
+  the plan's 250 — total slice ~830 lines; flagged to the user per
+  the 50% rule. The self-hosted front end handles the new calls with
+  no .ir changes beyond the rows (verified with the STAGE4_DONE
+  irc-frontend recipe).]
 - **5b — rt/runtime.c + runtime.h** (~3,600 C lines, no .ir).
   Tested standalone: a Rust test cc-compiles a golden harness main
   that exercises every irrt_* surface and byte-compares

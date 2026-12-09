@@ -62,6 +62,12 @@ pub enum StdFn {
     // os (Stage 0 bootstrap surface; host-provided — not in stdexec)
     OsArgs,
     OsExit,
+    // os (Stage 5 bootstrap surface; process services, shared by
+    // every host through stdexec — the driver pieces 5c/5e need)
+    OsRun,
+    OsGetenv,
+    OsGetpid,
+    OsRemove,
 }
 
 impl StdFn {
@@ -114,6 +120,10 @@ impl StdFn {
             ("io", "stderr") => IoStderr,
             ("os", "args") => OsArgs,
             ("os", "exit") => OsExit,
+            ("os", "run") => OsRun,
+            ("os", "getenv") => OsGetenv,
+            ("os", "getpid") => OsGetpid,
+            ("os", "remove") => OsRemove,
             _ => return None,
         })
     }
@@ -157,7 +167,7 @@ impl StdFn {
             TableInsert | TableRemove | TableSort | TableConcat | TableMap | TableFilter
             | TableContains | TableReverse => "table",
             IoReadFile | IoWriteFile | IoStderr => "io",
-            OsArgs | OsExit => "os",
+            OsArgs | OsExit | OsRun | OsGetenv | OsGetpid | OsRemove => "os",
         }
     }
 
@@ -209,6 +219,10 @@ impl StdFn {
             IoStderr => "stderr",
             OsArgs => "args",
             OsExit => "exit",
+            OsRun => "run",
+            OsGetenv => "getenv",
+            OsGetpid => "getpid",
+            OsRemove => "remove",
         }
     }
 
@@ -230,6 +244,10 @@ impl StdFn {
             IoStderr => 1,
             OsArgs => 0,
             OsExit => 1,
+            OsRun => 2,
+            OsGetenv => 1,
+            OsGetpid => 0,
+            OsRemove => 1,
             StringFormat | StringChar => usize::MAX, // 1+ / 2+ variadic
             MathAbs | MathFloor | MathCeil | MathSqrt => 1,
             MathSin | MathCos | MathTan => 1,
@@ -300,6 +318,13 @@ impl StdFn {
             IoStderr => &[Str],
             OsArgs => &[],
             OsExit => &[Int],
+            // the argv array — never a shell string; elements are
+            // runtime-checked to be strings (the declared shape can
+            // only say "array")
+            OsRun => &[Str, Arr],
+            OsGetenv => &[Str],
+            OsGetpid => &[],
+            OsRemove => &[Str],
         }
     }
 
@@ -337,6 +362,14 @@ impl StdFn {
             OsArgs => Ty::Array(Box::new(Ty::Str)),
             // never returns (typed nil so callers need no special case)
             OsExit => Ty::Nil,
+            // the child's exit code (int) — 128+signal on signal
+            // deaths, nil when the child could not be spawned
+            OsRun => Ty::Opt(Box::new(Ty::Int)),
+            // the variable's value, nil when unset (or not UTF-8)
+            OsGetenv => Ty::Opt(Box::new(Ty::Str)),
+            OsGetpid => Ty::Int,
+            // unlink succeeded (io.write_file's errors-as-values style)
+            OsRemove => Ty::Bool,
         }
     }
 
@@ -421,4 +454,8 @@ pub const ALL: &[StdFn] = &[
     StdFn::IoStderr,
     StdFn::OsArgs,
     StdFn::OsExit,
+    StdFn::OsRun,
+    StdFn::OsGetenv,
+    StdFn::OsGetpid,
+    StdFn::OsRemove,
 ];

@@ -1,3 +1,43 @@
+## [Unreleased] — Stage 5, slice 5a (part 2): os.run/os.getenv/os.getpid/os.remove on every tier
+
+The four process builtins the self-hosted driver needs — the one
+language addition of Stage 5, approved with the plan under the
+conditions applied: os.run(cmd, args) takes an ARGV ARRAY (never a
+shell string; PATH lookup; stdio inherited; the parent's stdout is
+flushed before the spawn so the child's output interleaves in write
+order) and returns the exit code as an int? — the code on normal
+termination, 128+signal on signal deaths, nil when the child could
+not be spawned at all; a non-string element in the argv array is a
+runtime IR0604 panic ("argument 2 must be an array of strings
+(element N is not a string)"). os.getenv(name) -> string? (nil when
+unset or not valid UTF-8), os.getpid() -> int, os.remove(path) ->
+bool (unlink; directories are not supported). The semantics live
+ONCE in ir-hir/stdexec.rs — none of the four needs host state, so
+the tree interpreter, the MIR interpreter and the native runtime
+execute the same code through their StdHost adapters: identical by
+construction, not merely by testing. StdFn variants 46-49 with the
+pinned compiler/stdfn.ir rows (the stage4 pin test extends to 49
+functions automatically); SPEC §13 and USAGE.md document the
+surface. tests/stage5.rs grows the 5a battery: exit codes incl. an
+`ir run` child that os.exit(101)s and a SIGKILL death (137), argv
+literalism, child stdio interleaving, the runtime arg panic
+rendered identically on all tiers, getenv set/unset, getpid
+type/sign, remove success/missing/dir, and the 9-error compile
+battery (IR0303) — every behavioral test runs tree+MIR+native in
+one scratch dir with exact-string assertions and non-triviality
+pins (stub/off-by-one implementations fail). The standing corpus
+adds ui/run-pass/os-process-builtins.ir (read-only subset; needs
+/bin/true, /bin/false, /bin/echo — machine-local like the native
+tier), ui/panics/os-run-args.ir and
+ui/compile-fail/os-builtin-signatures.ir, picked up automatically
+by diff_backends and diff_native. The natively built self-hosted
+front end resolves and checks the new calls identically with no
+new .ir code beyond the table rows. Estimate actuals: .ir +14
+added, +12 net (plan ~60, under); Rust impl+docs ~245 (plan ~250,
+on the nose); the battery (~520 test lines) and the streaming fix
+(~60) sit outside the estimate — total slice ~830 lines, flagged
+per the 50% rule.
+
 ## [Unreleased] — Stage 5, slice 5a (part 1): the MIR interpreter streams print per line
 
 A plumbing fix the os.* approval forces into the open: the MIR
