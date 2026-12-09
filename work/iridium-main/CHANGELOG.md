@@ -1,3 +1,21 @@
+## [Unreleased] — Stage 5, slice 5a (part 1): the MIR interpreter streams print per line
+
+A plumbing fix the os.* approval forces into the open: the MIR
+interpreter buffered every print line and forwarded them after the
+run (a Send workaround for its interpreter thread), which reorders
+them against io.stderr writes (immediate on every tier) and — once
+os.run lands — against child processes writing to the inherited
+stdio mid-run. ir_mir::interp's run/run_with_args/run_with_budget/
+run_full now take `&mut (dyn FnMut(&str) + Send)` and invoke the
+callback per line from the interpreter thread, so the merged
+stdout+stderr WRITE ORDER is identical on tree, MIR and native.
+The new tests/stage5.rs (slice 5a's home; quick mode by default,
+STAGE5_FULL=1 reserved for later slices) pins that order on all
+three tiers through a shared-file redirect and records the pre-fix
+MIR stream as the non-triviality check. No language change in this
+commit; behavior is identical for programs that print and do
+nothing else concurrent (all existing goldens unchanged).
+
 ## [Unreleased] — Stage 5, Part A: the self-compilation scoping report (no code)
 
 docs/STAGE5_PLAN.md: the plan for `irc` compiling .ir — including

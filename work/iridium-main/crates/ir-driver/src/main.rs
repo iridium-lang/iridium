@@ -496,7 +496,12 @@ impl Cli {
                     Backend::Tree => ir_interp::run_full(&analysis, file, &prog_args, max_steps, max_depth, print),
                     Backend::Mir => {
                         let mir = ir_mir::lower::lower_program(&analysis);
-                        match ir_mir::interp::run_full(&mir, &analysis, &prog_args, max_steps, max_depth, &mut |l: &str| print(l)) {
+                        // the forwarding closure only borrows `print`
+                        // (itself non-capturing), so it is Send and the
+                        // MIR runner can stream lines per line from its
+                        // interpreter thread
+                        let mut fwd = |l: &str| print(l);
+                        match ir_mir::interp::run_full(&mir, &analysis, &prog_args, max_steps, max_depth, &mut fwd) {
                             ir_mir::interp::Outcome::Ok => ir_interp::Outcome::Ok,
                             ir_mir::interp::Outcome::Panic(d) => ir_interp::Outcome::Panic(d),
                             ir_mir::interp::Outcome::Exit(c) => ir_interp::Outcome::Exit(c),

@@ -1399,3 +1399,29 @@ a single battery hunk; splitting would have manufactured untested
 intermediate states. The baseline re-verified before this plan's
 commit: cargo test --workspace, 29 suites / 240 tests green (the
 stage4 suite 30 tests, 1,587 s in debug mode on this container).
+
+## Stage 5 slice 5a: the os.* builtins (approved with conditions)
+
+The plan was approved with the os.run conditions pinned by the user:
+argv arrays ONLY (never a shell string), the exit code as an int
+(128+signal on signal deaths, nil on spawn failure), identical
+behavior on tree/MIR/native with tests for each, failure cases
+included. 5a lands the builtins on the three Rust hosts (the C
+runtime gets them in 5b as part of runtime.c).
+
+**First commit: a plumbing fix the approval forces.** The MIR
+interpreter buffered every print line in a Vec and forwarded them
+after the run (a Send workaround). That reorders output against
+io.stderr writes (immediate) and, once os.run exists, against child
+processes writing to the inherited stdio mid-run — the MIR tier
+would disagree with tree/native on interleaved streams.
+ir_mir::interp::{run,run_with_args,run_with_budget,run_full} now
+take `&mut (dyn FnMut(&str) + Send)` and call the callback per line
+from the interpreter thread (the buffer is gone; run_with_budget's
+old with_budget_inner shim is dead and deleted). Callers needed no
+change beyond the driver naming its forwarding closure. The new
+tests/stage5.rs (this slice's home, quick mode by default,
+STAGE5_FULL=1 reserved for the later slices' slow differentials)
+pins the merged stdout+stderr write order on all three tiers via a
+shared-file redirect, with the pre-fix MIR stream recorded as the
+non-triviality check.

@@ -50,8 +50,9 @@ use std::rc::Rc;
 pub enum Outcome {
     Ok,
     Panic(Diagnostic),
-    /// `os.exit(code)`: the runner flushes buffered prints, then the
-    /// process exits with `code` (the driver performs the exit).
+    /// `os.exit(code)`: prints have already streamed per line (like
+    /// the tree tier); the process exits with `code` (the driver
+    /// performs the exit).
     Exit(i32),
 }
 
@@ -221,10 +222,6 @@ impl<'a> MirVm<'a> {
     pub fn with_budget(mut self, budget: u64) -> Self {
         self.max_steps = budget;
         self
-    }
-
-    fn with_budget_inner(self, budget: u64) -> Self {
-        self.with_budget(budget)
     }
 
     /// Map a run result to an [`Outcome`], honoring a pending
@@ -1282,10 +1279,12 @@ const NATIVE_STACK: usize = 256 * 1024 * 1024;
 
 /// Run a program end-to-end (helper mirroring `ir_interp::run`).
 /// Executes on a dedicated large-stack thread (see [`NATIVE_STACK`]).
+/// The print callback must be `Send`: it is moved into the
+/// interpreter thread and called per line (see [`run_full`]).
 pub fn run(
     prog: &MirProgram,
     an: &Analysis,
-    print: &mut dyn FnMut(&str),
+    print: &mut (dyn FnMut(&str) + Send),
 ) -> Outcome {
     run_with_budget(prog, an, MAX_STEPS, print)
 }
@@ -1296,79 +1295,69 @@ pub fn run_with_args(
     prog: &MirProgram,
     an: &Analysis,
     args: &[String],
-    print: &mut dyn FnMut(&str),
+    print: &mut (dyn FnMut(&str) + Send),
 ) -> Outcome {
     run_full(prog, an, args, MAX_STEPS, MAX_CALL_DEPTH, print)
 }
 
 /// Fully configured run: program arguments plus the resource budgets
 /// (`ir run --max-steps N --max-depth N --backend=mir`).
+///
+/// Print lines STREAM per line across the thread boundary: the
+/// `Send` callback is moved into the interpreter thread and invoked
+/// as each line is produced. Until Stage 5 this runner buffered all
+/// lines in a Vec and forwarded them after the run — harmless while
+/// nothing else wrote to the process stdio mid-run, but wrong the
+/// moment something can: `io.stderr` writes immediately, and an
+/// `os.run` child inherits stdio and writes while the parent is
+/// still executing. Buffered prints would land AFTER that output on
+/// this tier, reordered against the tree and native tiers.
+/// Per-line streaming makes all three agree.
 pub fn run_full(
     prog: &MirProgram,
     an: &Analysis,
     args: &[String],
     max_steps: u64,
     max_depth: usize,
-    print: &mut dyn FnMut(&str),
+    print: &mut (dyn FnMut(&str) + Send),
 ) -> Outcome {
-    // print closure must cross the thread boundary: buffer lines and
-    // forward them after (ordering preserved; the volumes are small)
-    let mut lines: Vec<String> = Vec::new();
-    let outcome = {
-        let lines = std::sync::Mutex::new(&mut lines);
-        let mut sink = move |l: &str| lines.lock().unwrap().push(l.to_string());
-        let args: Vec<String> = args.to_vec();
-        let res = std::thread::scope(|scope| {
-            let handle = std::thread::Builder::new()
-                .stack_size(NATIVE_STACK)
-                .spawn_scoped(scope, move || {
-                    let mut vm = MirVm::new(prog, an, &mut sink);
-                    vm.args = args;
-                    vm.max_steps = max_steps;
-                    vm.max_depth = max_depth;
-                    vm.finish(vm.run())
-                })
-                .expect("spawn interpreter thread");
-            handle.join().expect("interpreter thread panicked")
-        });
-        res
-    };
-    for l in lines {
-        print(&l);
-    }
-    outcome
+    run_on_thread(prog, an, args.to_vec(), max_steps, max_depth, print)
 }
 
-/// Budgeted variant for tests/fuzzing.
+/// Budgeted variant for tests/fuzzing. Print lines stream per line
+/// (see [`run_full`]).
 pub fn run_with_budget(
     prog: &MirProgram,
     an: &Analysis,
     budget: u64,
-    print: &mut dyn FnMut(&str),
+    print: &mut (dyn FnMut(&str) + Send),
 ) -> Outcome {
-    // print closure must cross the thread boundary: buffer lines and
-    // forward them after (ordering preserved; the volumes are small)
-    let mut lines: Vec<String> = Vec::new();
-    let outcome = {
-        let lines = std::sync::Mutex::new(&mut lines);
-        let mut sink = move |l: &str| lines.lock().unwrap().push(l.to_string());
-        let res = std::thread::scope(|scope| {
-            let handle = std::thread::Builder::new()
-                .stack_size(NATIVE_STACK)
-                .spawn_scoped(scope, move || {
-                    let vm = MirVm::new(prog, an, &mut sink);
-                    let vm = vm.with_budget_inner(budget);
-                    vm.finish(vm.run())
-                })
-                .expect("spawn interpreter thread");
-            handle.join().expect("interpreter thread panicked")
-        });
-        res
-    };
-    for l in lines {
-        print(&l);
-    }
-    outcome
+    run_on_thread(prog, an, Vec::new(), budget, MAX_CALL_DEPTH, print)
+}
+
+/// The shared runner body: execute on a [`NATIVE_STACK`] thread,
+/// streaming each print line through `print` as it is produced.
+fn run_on_thread(
+    prog: &MirProgram,
+    an: &Analysis,
+    args: Vec<String>,
+    max_steps: u64,
+    max_depth: usize,
+    print: &mut (dyn FnMut(&str) + Send),
+) -> Outcome {
+    std::thread::scope(|scope| {
+        let handle = std::thread::Builder::new()
+            .stack_size(NATIVE_STACK)
+            .spawn_scoped(scope, move || {
+                let mut vm = MirVm::new(prog, an, print);
+                vm.args = args;
+                vm.max_steps = max_steps;
+                vm.max_depth = max_depth;
+                vm.finish(vm.run())
+            })
+            .expect("spawn interpreter thread");
+        handle.join().expect("interpreter thread panicked")
+    })
 }
 
 fn op_text(op: ir_parser::BinOp) -> &'static str {
