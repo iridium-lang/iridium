@@ -1,0 +1,20 @@
+-- Calling a FUNCTION-VALUED GLOBAL resolves statically on every
+-- tier. Pinned after the type-flow fix (5c): the assignment `G = inc`
+-- used to leave G's inferred type Unknown, so the call lowered to
+-- the unresolved-callee sentinel — the MIR tier panicked IR0304
+-- ("this function could not be resolved"), the native tier failed to
+-- LINK (irrt_not_a_function is C-runtime-only), and only the tree
+-- tier worked. (Monomorphic shapes only: a fn-typed binding that can
+-- hold DIFFERENT functions at runtime dispatches dynamically on the
+-- tree tier but statically from the inferred type's payload on
+-- MIR/native — a documented, unfixed divergence; see SELFHOST_NOTES
+-- 5c layer 3.)
+function inc(x: int): int
+    return x + 1
+end
+G = inc
+print(G(41))
+local f = G
+print(f(1))
+H = inc
+print(H(H(0)))

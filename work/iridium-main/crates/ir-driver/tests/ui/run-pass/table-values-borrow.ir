@@ -1,0 +1,26 @@
+-- Table-constructor values are BORROWING reads (the tree tier's
+-- eval clones; ir-interp's Expr::Table arm): the source stays usable
+-- after the literal, on every tier. Pinned after the 5c fix — the
+-- MIR/native lowering used MOVING reads, so `local t = {a = x}`
+-- poisoned x on those tiers (unreachable before 5c's global
+-- type-flow fix because table-literal globals read as Unknown).
+local xs = { 1, 2, 3 }
+local holder = { inner = xs, tag = "t" }
+print(#xs, xs[1], holder.tag)
+print(#holder.inner)
+
+local nested = { rows = { "a", "b", "c" } }
+print(#nested.rows, #xs)
+
+function build(): int
+    local x = { 7, 8 }
+    local t = { a = x }
+    return #x + #t.a
+end
+print(build())
+
+-- moving assignment reads still poison (the pinned Stage-1 rule):
+-- assignment RHS is a MOVING use, unlike table values
+y = { 4, 5 }
+local sink = y
+print(#sink)

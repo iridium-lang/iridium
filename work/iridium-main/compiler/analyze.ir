@@ -2139,6 +2139,20 @@ function nf_add(fr, kd: int, row: int, ty: int)
     table.insert(fr.ty, ty)
 end
 
+-- Append every entry of `src` into `dst` (the and-chain merge of
+-- narrow_from_cond; analysis.rs's BTreeMap::extend — a duplicate key
+-- is impossible to observe: the same variable narrows to the same
+-- inner type both times). Returns the running entry count.
+function nf_merge(dst, src): int
+    local j = 1
+    local n = #src.kd
+    while j <= n do
+        nf_add(dst, P.id_at(src.kd, j), P.id_at(src.row, j), P.id_at(src.ty, j))
+        j += 1
+    end
+    return #dst.kd
+end
+
 -- The slot row of a local/global res record (locals: b; globals: a).
 function res_row_of(res): int
     if res.k == RK_LOCAL then
@@ -2213,6 +2227,32 @@ function narrow_from_cond(an, p, cond: int, inv: int)
         else
             neg = 0
         end
+    end
+    -- `A and B` in a THEN arm proves BOTH (short-circuit: the body
+    -- runs only when every operand was truthy), so every operand's
+    -- own nil-test narrows. Under inversion nothing individual is
+    -- proven, so the chain narrows nothing there. (Added in 5c,
+    -- mirroring analysis.rs — the sole-comparison pattern was all
+    -- that worked; stdfn.ir's std_full hit the gap the moment
+    -- global type-flow started typing STD_NS/STD_NAME.)
+    if P.kind_of(p, c) == A.BIN and P.ival_of(p, c) == A.BIN_AND then
+        if neg == 1 then
+            return nil
+        end
+        local fr = nf_new()
+        local n = 0
+        local s1 = narrow_from_cond(an, p, P.child_a(p, c), 0)
+        if s1 ~= nil then
+            n = nf_merge(fr, s1)
+        end
+        local s2 = narrow_from_cond(an, p, P.child_b(p, c), 0)
+        if s2 ~= nil then
+            n = nf_merge(fr, s2)
+        end
+        if n == 0 then
+            return nil
+        end
+        return fr
     end
     if P.kind_of(p, c) == A.BIN then
         local op = P.ival_of(p, c)
@@ -2868,6 +2908,24 @@ function check_assign(an, p, stmt: int)
                         end
                         if TY.ty_eq(an.t, P.id_at(an.loc_ty, res.b), TY.T_UNKNOWN) then
                             an.loc_ty[res.b] = ft
+                        end
+                    end
+                end
+                -- ...and an Unknown GLOBAL takes the first value's type
+                -- too (Stage 5c): a function-valued global used to stay
+                -- Unknown forever, so calling it lowered to the
+                -- unresolved-callee sentinel — the MIR tier panicked
+                -- IR0304, the native tier failed to LINK, and only the
+                -- tree tier worked (analysis.rs's matching fix)
+                if res.k == RK_GLOBAL then
+                    local first = values_head
+                    if first ~= 0 then
+                        local ft = expr_ty(an, p, first)
+                        if ft == 0 then
+                            ft = TY.T_UNKNOWN
+                        end
+                        if TY.ty_eq(an.t, P.id_at(an.glob_ty, res.a), TY.T_UNKNOWN) then
+                            an.glob_ty[res.a] = ft
                         end
                     end
                 end

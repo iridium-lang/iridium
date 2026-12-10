@@ -1055,6 +1055,23 @@ fn check_stmt(cx: &mut Cx, stmt: &a::Stmt) {
                                 }
                             }
                         }
+                        // ...and an Unknown GLOBAL takes the first
+                        // value's type too (Stage 5c): a function-valued
+                        // global used to stay Unknown forever, so calling
+                        // it lowered to the unresolved-callee sentinel —
+                        // the MIR tier panicked IR0304 ("could not be
+                        // resolved"), the native tier failed to LINK
+                        // (irrt_not_a_function is C-runtime-only), and
+                        // only the tree tier worked. Found by Stage 5c's
+                        // C-backend corpus (l3-drop calling G(20)).
+                        if let Res::Global(idx) = res {
+                            if let Some(v) = values.first() {
+                                let vt = cx.expr_ty(v).unwrap_or(Ty::Unknown);
+                                if cx.globals[idx].ty == Ty::Unknown {
+                                    cx.globals[idx].ty = vt;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1320,6 +1337,31 @@ fn narrow_from_cond(cx: &Cx, cond: &a::Expr, invert: bool) -> Option<BTreeMap<(O
     if let a::Expr::Un { op: UnOp::Not, operand, .. } = c {
         c = operand;
         neg = !neg;
+    }
+    // `A and B` in a THEN arm proves BOTH (short-circuit: the body
+    // runs only when every operand was truthy), so every operand's
+    // own nil-test narrows. Under inversion nothing individual is
+    // proven (`not (A and B)` is `not A or not B`), so the chain
+    // still narrows nothing there. (Added in 5c: the sole-comparison
+    // pattern was all that worked; the compiler's own sources never
+    // noticed because their and-chain locals were Unknown-typed,
+    // which wildcards every use — stdfn.ir's std_full hit it the
+    // moment global type-flow started typing STD_NS/STD_NAME.)
+    if let a::Expr::Bin { op: BinOp::And, lhs, rhs, .. } = c {
+        if neg {
+            return None;
+        }
+        let mut m = BTreeMap::new();
+        if let Some(a) = narrow_from_cond(cx, lhs, false) {
+            m.extend(a);
+        }
+        if let Some(b) = narrow_from_cond(cx, rhs, false) {
+            m.extend(b);
+        }
+        if m.is_empty() {
+            return None;
+        }
+        return Some(m);
     }
     if let a::Expr::Bin { op, lhs, rhs, .. } = c {
         let (var, is_eq) = match (op, lhs.as_ref(), rhs.as_ref()) {

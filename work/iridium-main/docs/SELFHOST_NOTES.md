@@ -1978,3 +1978,72 @@ the sanitizers, exit 101 byte-identical). The strict typing the
 corpus surfaced while being written (and/or are bool-only, concat
 is string-only, ordering needs matching kinds, ^ is always float)
 is pinned by the cases themselves.
+
+## Stage 5 (5c, layer 3 prelude): three front-end bugs the C corpus flushed out
+
+Writing the L3 corpus (functions) drove three REAL compiler bugs out
+of the shared front end — each a cross-tier divergence or a link
+failure, each fixed on both sides (Rust + the .ir port) with a
+regression, per the 5c mandate.
+
+**(1) Global type-flow was missing.** `G = inc` left G's inferred
+type Unknown forever — the Assign arm's type-flow updated LOCALS but
+not globals (analysis.rs / check_assign). A function-valued global
+called as `G(41)` then lowered to the unresolved-callee sentinel:
+the tree tier worked (runtime lookup), the MIR tier panicked
+IR0304 "this function could not be resolved", and the native tier
+failed to LINK (irrt_not_a_function is C-runtime-only by the 5b
+ABI split). Fixed: an Unknown global takes the first value's type,
+exactly like locals. Regression: ui/run-pass/global-fn-var.ir
+(monomorphic shapes; see (3) for why).
+
+**(2) and-chain nil-tests did not narrow.** `if a ~= nil and b ~=
+nil` left BOTH optional — narrow_from_cond handled only a sole
+comparison, so the arm body saw `a`/`b` as T? and rejected `a .. b`.
+Undetected for twelve slices because every and-chain local in the
+compiler's own sources was Unknown-typed (the Unknown wildcard
+admits every operation); the moment fix (1) started typing
+STD_NS/STD_NAME, stdfn.ir's std_full stopped compiling — on BOTH
+compilers, which is how the .ir port proved it shares the bug.
+Fixed: an and-chain in a THEN arm proves every operand
+(short-circuit), so each operand's own nil-test narrows (merged into
+one frame; under inversion nothing individual is proven, so `not (a
+and b)` still narrows nothing). Regression:
+ui/run-pass/narrow-and-chain.ir (locals, three-operands chains,
+globals, record fields; all three Rust tiers byte-identical).
+
+**(3) Table-constructor values were MOVING reads on MIR/native.**
+With globals now typed, a table-literal global (`X = {1, 2}` in a
+module) became an owning type, and the Table lowering's
+`self.expr(value)` produced `move modN_X` in the module-export
+tables built at EVERY require site — the second require of a module
+moved an already-moved global (a span-less IR0382 inside the
+compiler's own front end, while the tree tier ran it fine). The root
+cause is a TIER DIVERGENCE in the Table arm, older than this slice:
+the tree interpreter's constructor evaluates field values with a
+BORROWING read (`eval` → Rc clone; ir-interp's Expr::Table), so
+`local t = {a = x}` leaves x usable — but both lowerings emitted
+MOVING reads (expr / b_expr), poisoning x on MIR/native. The move
+shape was unreachable before (1) only because table-literal globals
+read as Unknown = is_copy; function-local owning values hit it too
+(`local x = {1}; local t = {a = x}; #x` panicked on MIR, printed on
+tree — no corpus case had the shape). Fixed in both lowerings: the
+Table arm's Pos/Named/Indexed values lower as BORROWED reads
+(expr_borrow / b_expr_borrow) on every tier, matching the tree
+oracle. MOVING assignment reads (`local sink = x`) still poison —
+the pinned Stage-1 rule, re-verified by
+stage1's global_move_poisons_the_store_on_every_tier. Regression:
+ui/run-pass/table-values-borrow.ir (globals, function locals,
+nested literals, and the still-poisoning assignment shape). The
+fixes also expose the fn-dispatch boundary: a fn-typed binding that
+can hold DIFFERENT functions at runtime (polymorphic through an if)
+dispatches dynamically on tree but statically from the inferred
+type's payload on MIR/native — a DOCUMENTED, unfixed divergence
+(feature-shaped: it needs a dynamic-dispatch value representation);
+the global-fn-var regression is deliberately monomorphic, and the
+l3 corpus case carries a comment.
+
+Also: stdfn.ir's std_param rewritten from `if s == nil or i > #s` to
+two sole-condition early-exit guards — the supported narrowing
+subset (an or-chain would need intra-or narrowing, which the
+analyzer does not do and this slice does not add).

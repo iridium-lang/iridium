@@ -903,16 +903,29 @@ impl<'a> Builder<'a> {
                 let mut named: Vec<(String, Operand)> = Vec::new();
                 for f in fields {
                     match f {
-                        a::TableField::Pos(v) => positional.push(self.expr(v)),
+                        // The tree tier's Table constructor evaluates
+                        // field values with a BORROWING read (eval →
+                        // Rc clone; ir-interp's Expr::Table arm) — the
+                        // source stays usable after the literal. The
+                        // moving reads here poisoned the source on
+                        // MIR/native for owning values: `local t = {a
+                        // = x}` left x unusable on those tiers while
+                        // tree printed `#x` fine. (The move shape was
+                        // unreachable until 5c's global type-flow fix
+                        // started typing table-literal globals; the
+                        // module-export tables then poisoned every
+                        // multi-required module's globals — the
+                        // Stage 5c corpus caught the divergence.)
+                        a::TableField::Pos(v) => positional.push(self.expr_borrow(v)),
                         a::TableField::Named { name, value } => {
-                            named.push((name.name.clone(), self.expr(value)))
+                            named.push((name.name.clone(), self.expr_borrow(value)))
                         }
                         a::TableField::Indexed { key, value } => {
                             // sparse array literal: lower as named with
                             // numeric key note; Phase 3 MVP treats these
                             // as positional in order
                             let _ = key;
-                            positional.push(self.expr(value));
+                            positional.push(self.expr_borrow(value));
                         }
                     }
                 }

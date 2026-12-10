@@ -1,3 +1,29 @@
+## [Unreleased] — Stage 5 (5c, layer-3 prelude): three front-end bugs fixed, regressions pinned
+
+Writing the L3 corpus flushed three real compiler bugs out of the
+shared front end, fixed on both sides (Rust + .ir port) per the 5c
+mandate: (1) global type-flow was missing — `G = inc` left G
+Unknown, so calling a function-valued global lowered to the
+unresolved-callee sentinel (tree worked, MIR panicked IR0304,
+native failed to LINK); (2) and-chain nil-tests did not narrow —
+`if a ~= nil and b ~= nil` left both optional (invisible for twelve
+lices because the compiler's own and-chain locals were
+Unknown-wildcarded; fix (1) typing STD_NS/STD_NAME exposed stdfn.ir
+on both compilers at once); (3) table-constructor values
+were MOVING reads on MIR/native — the tree tier's constructor
+borrows (eval → clone), so `local t = {a = x}` poisoned x on
+MIR/native while tree printed #x fine; with globals newly typed, the
+module-export tables' `move` poisoned every multi-required module's
+globals (a span-less IR0382 inside the compiler's own front end).
+Fixed: the Table arm lowers Pos/Named/Indexed values as borrowed
+reads on both sides; moving assignment reads still poison (the
+pinned Stage-1 rule). Regressions: ui/run-pass/global-fn-var.ir
+(monomorphic), ui/run-pass/narrow-and-chain.ir, and
+ui/run-pass/table-values-borrow.ir; stdfn.ir's std_param rewritten
+to the supported sole-guard narrowing subset; the polymorphic
+fn-dispatch tree-vs-MIR/native divergence is documented, not fixed
+(feature-shaped).
+
 ## [Unreleased] — Stage 5, slice 5c (layer 2): expressions
 
 The L2 emitter arms in cgen.ir: ST_BIN (checked int fast path, raw

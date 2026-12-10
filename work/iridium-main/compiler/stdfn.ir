@@ -285,7 +285,13 @@ function std_param(id: int, i: int): int
         return 0
     end
     local s = STD_PARAMS[id]
-    if s == nil or i > #s then
+    -- two sole-condition early-exit guards (the supported narrowing
+    -- subset — an `s == nil or i > #s` chain would need intra-or
+    -- narrowing, which the analyzer does not do)
+    if s == nil then
+        return 0
+    end
+    if i > #s then
         return 0
     end
     local c = string.sub(s, i, i)

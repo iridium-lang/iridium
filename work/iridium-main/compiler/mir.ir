@@ -1338,7 +1338,9 @@ function b_expr_to_place(c, b, e: int): int
         while f ~= 0 do
             local fk = P.kind_of(p, f)
             if fk == KA.TABLE_POS then
-                local v = b_expr(c, b, P.child_a(p, f))
+                -- table values BORROW (the tree tier's eval clones;
+                -- see the Table arm note in lower.rs)
+                local v = b_expr_borrow(c, b, P.child_a(p, f))
                 local row = ol_cons(m, 0, v, "")
                 if pos_head == 0 then
                     pos_head = row
@@ -1350,7 +1352,7 @@ function b_expr_to_place(c, b, e: int): int
                 pos_count += 1
             elseif fk == KA.TABLE_NAMED then
                 local nm = P.child_a(p, f)
-                local v = b_expr(c, b, P.child_b(p, f))
+                local v = b_expr_borrow(c, b, P.child_b(p, f))
                 local row = ol_cons(m, 0, v, P.name_text(p, nm))
                 if named_head == 0 then
                     named_head = row
@@ -1362,7 +1364,7 @@ function b_expr_to_place(c, b, e: int): int
                 named_count += 1
             elseif fk == KA.TABLE_INDEXED then
                 -- sparse literal: treated as positional (Rust's MVP)
-                local v = b_expr(c, b, P.child_b(p, f))
+                local v = b_expr_borrow(c, b, P.child_b(p, f))
                 local row = ol_cons(m, 0, v, "")
                 if pos_head == 0 then
                     pos_head = row
