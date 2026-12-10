@@ -3072,7 +3072,13 @@ fn diff_miran_battery() {
         ),
         (
             "390-short-circuit-rhs",
-            "local c = true\nif c and g then\n    print(1)\nend\ng = 1\n".into(),
+            // g is a BOOL here: since the 5c global type-flow fix, an
+            // int assignment would type g as int and `c and g` would
+            // be a compile-time IR0604 (bool and int) before the
+            // IR0390 analysis ever runs — the case went vacuous. The
+            // bool assignment keeps the short-circuit-RHS shape
+            // well-typed, so the definite-init read still reports.
+            "local c = true\nif c and g then\n    print(1)\nend\ng = true\n".into(),
             vec!["IR0390"],
             vec![],
         ),
