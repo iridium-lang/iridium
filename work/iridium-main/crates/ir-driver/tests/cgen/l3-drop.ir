@@ -1,0 +1,24 @@
+-- explicit drops (the slot-drop protocol: irrt_drop + marker
+-- copy-back; the global drop: marker into the store) and scope-exit
+-- drops (the epilogue's reverse-order release)
+function inc(x: int): int
+    return x + 1
+end
+local f = inc
+print(f(10))
+drop f
+print("local-dropped")
+G = inc
+print(G(20))
+drop G
+print("global-dropped")
+local h = inc
+drop h
+local k = inc
+print(k(0))
+while true do
+    local inner = inc
+    print(inner(1))
+    break
+end
+print("scope-drops-ok")

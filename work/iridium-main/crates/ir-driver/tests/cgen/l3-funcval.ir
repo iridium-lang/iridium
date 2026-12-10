@@ -1,0 +1,27 @@
+-- function VALUES (no closures): named fns as locals, args, results.
+-- Monomorphic shapes only — a fn-typed binding that can hold
+-- DIFFERENT functions at runtime dispatches dynamically on the tree
+-- tier but statically from the inferred type's payload on
+-- MIR/native (documented divergence, SELFHOST_NOTES 5c layer 3);
+-- the C tier follows the native tier.
+function inc(x: int): int
+    return x + 1
+end
+function dec(x: int): int
+    return x - 1
+end
+function apply_dec(f, n: int): int
+    local r = dec(n)
+    return r
+end
+local g = inc
+print(g(41))
+local h = g
+print(h(1))
+function pass_through(f)
+    return f
+end
+local m = pass_through(inc)
+print(m(5))
+local k = inc
+print(k(k(0)))

@@ -164,11 +164,11 @@ impl CgenHome {
             .filter(|p| {
                 let n = p.file_name().unwrap().to_string_lossy().into_owned();
                 p.extension().and_then(|e| e.to_str()) == Some("ir")
-                    && (n.starts_with("l1-") || n.starts_with("l2-"))
+                    && (n.starts_with("l1-") || n.starts_with("l2-") || n.starts_with("l3-"))
             })
             .collect();
         v.sort();
-        assert!(!v.is_empty(), "no l1-*/l2-* corpus cases found");
+        assert!(!v.is_empty(), "no l1-*/l2-*/l3-* corpus cases found");
         v
     }
 
@@ -329,7 +329,15 @@ fn check_case(home: &CgenHome, case: &Path, tag: &str) {
     let _ = std::fs::remove_file(&obin);
     let _ = std::fs::remove_file(&exe);
 
-    // 4. the four-way diff
+    // 4. the four-way diff. The C tier's CONTRACT is the Rust native
+    // tier (it is compile.rs arm for arm), so native is compared
+    // strictly on all three streams. The interpreter tiers are
+    // compared strictly on stdout + exit; their stderr joins only
+    // when it already agrees with native's — the native tier has a
+    // documented divergence there (the depth panic's span is the fn
+    // DECL site, irrt_check_depth's argument, while the interpreters
+    // report the recursion CALL site — SELFHOST_NOTES 5c layer 3),
+    // and the C tier follows the native shape.
     assert_eq!(
         c_run.code, o_tree.code,
         "{name}/{tag}: exit code differs C({}) vs tree({})",
@@ -352,21 +360,24 @@ fn check_case(home: &CgenHome, case: &Path, tag: &str) {
     assert_eq!(c_run.stdout, o_nat.stdout, "{name}/{tag}: stdout differs C vs native");
     assert_eq!(
         norm_stderr(&c_run.stderr),
-        norm_stderr(&o_tree.stderr),
-        "{name}/{tag}: stderr differs C vs tree\n--C--\n{}\n--tree--\n{}",
-        c_run.stderr, o_tree.stderr
-    );
-    assert_eq!(
-        norm_stderr(&c_run.stderr),
-        norm_stderr(&o_mir.stderr),
-        "{name}/{tag}: stderr differs C vs mir"
-    );
-    assert_eq!(
-        norm_stderr(&c_run.stderr),
         norm_stderr(&o_nat.stderr),
-        "{name}/{tag}: stderr differs C vs native"
+        "{name}/{tag}: stderr differs C vs native\n--C--\n{}\n--native--\n{}",
+        c_run.stderr, o_nat.stderr
     );
-    // non-triviality: every L1 case prints something
+    if norm_stderr(&o_tree.stderr) == norm_stderr(&o_nat.stderr) {
+        assert_eq!(
+            norm_stderr(&c_run.stderr),
+            norm_stderr(&o_tree.stderr),
+            "{name}/{tag}: stderr differs C vs tree\n--C--\n{}\n--tree--\n{}",
+            c_run.stderr, o_tree.stderr
+        );
+        assert_eq!(
+            norm_stderr(&c_run.stderr),
+            norm_stderr(&o_mir.stderr),
+            "{name}/{tag}: stderr differs C vs mir"
+        );
+    }
+    // non-triviality: every corpus case prints something
     assert!(
         !o_tree.stdout.is_empty(),
         "{name}/{tag}: the oracle printed nothing (bad corpus case)"

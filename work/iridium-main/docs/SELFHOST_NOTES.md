@@ -2047,3 +2047,44 @@ Also: stdfn.ir's std_param rewritten from `if s == nil or i > #s` to
 two sole-condition early-exit guards — the supported narrowing
 subset (an or-chain would need intra-or narrowing, which the
 analyzer does not do and this slice does not add).
+## Stage 5 slice 5c (layer 3): functions — calls, recursion, drops
+
+The L3 emitter arms in compiler/cgen.ir: CL_FUNC (the consuming
+call — the argv buffer holds owned values via call_argv(…, false):
+Copy = +1 clones, Move = transfers, the callee's param unpack takes
+the refs and its epilogue releases them; the return ref transfers
+through write_place), the FID_MAX sentinel (irrt_not_a_function —
+unreachable from a well-typed program: the type checker resolves
+every callee, but the arm keeps the ABI complete), and ST_DROP (the
+5b protocol table: a slot drop = irrt_drop + the moved-marker
+copy-back into the slot; a global drop = irrt_val_moved into the
+store through gset; projection drops never appear in the arena —
+the front end only lowers drop-of-a-name).
+
+Two C-shape findings the -Werror gauntlet produced: (a) a DIRECT
+self-call needs a provably-dead `if (argc != -1)` guard — GCC 12+'s
+-Winfinite-recursion (a -Wall member) cannot see that the runtime
+depth check bounds the recursion (the IR0605 depth panic IS the
+specified base case; Cranelift has no such lint, so compile.rs
+emits the bare call); (b) user fns need forward declarations in the
+preamble — compile.rs declares every function before compiling any
+body, and a static C definition is not visible before its site
+(mutual recursion where the callee's row comes later in source
+order failed to compile).
+
+The harness's four-way diff gained its oracle policy: the C tier's
+CONTRACT is the Rust native tier (compile.rs arm for arm), so native
+is compared strictly on all three streams; the interpreter tiers
+join the stderr comparison only when they already agree with
+native's (the documented depth-panic divergence: native/C report
+the fn DECL site — irrt_check_depth's argument — while the
+interpreters report the recursion CALL site).
+
+Corpus: tests/cgen/l3-*.ir (5 cases) — plain calls/multiple
+returns/mode inference, mutual recursion + a 100-deep counted
+recursion, the runaway-recursion IR0605 depth panic through the C
+renderer (exit 101, decl-site span, byte-identical to the Rust
+native tier), explicit local/global/scope drops, and monomorphic
+function values (locals, args, results, pass-through; the
+polymorphic shape is the documented tree-vs-MIR/native divergence,
+noted in the case).

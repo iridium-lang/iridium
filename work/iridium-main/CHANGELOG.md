@@ -1,3 +1,27 @@
+## [Unreleased] — Stage 5, slice 5c (layer 3): functions — calls, recursion, drops
+
+The L3 emitter arms in cgen.ir: CL_FUNC (the consuming call — the
+argv buffer holds owned values: Copy = +1 clones, Move = transfers,
+the callee's param unpack takes the refs and its epilogue releases
+them), the FID_MAX sentinel (irrt_not_a_function — unreachable from
+a well-typed program, kept for ABI completeness), and ST_DROP (the
+5b protocol table: slot drop = irrt_drop + the moved-marker
+copy-back; global drop = irrt_val_moved into the store through
+gset). Two C-shape findings from the -Werror gauntlet: direct
+self-calls need a provably-dead `if (argc != -1)` guard (GCC 12+'s
+-Winfinite-recursion cannot see that the runtime depth check is the
+specified base case — Cranelift has no such lint), and user fns
+need forward declarations (compile.rs declares every function
+before compiling any body; a static C definition is invisible
+before its site). The harness's four-way diff gained its oracle
+policy: the C tier's contract is the Rust native tier, strict on
+all three streams; the interpreters join the stderr comparison only
+when they already agree with native's (the documented depth-panic
+span divergence: decl site on native/C, call site on the
+interpreters). Corpus: tests/cgen/l3-*.ir (5 cases — calls/modes,
+mutual recursion, the IR0605 depth panic through the C renderer,
+explicit local/global/scope drops, monomorphic function values).
+
 ## [Unreleased] — Stage 5 (5c, layer-3 prelude): three front-end bugs fixed, regressions pinned
 
 Writing the L3 corpus flushed three real compiler bugs out of the

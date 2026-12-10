@@ -60,7 +60,7 @@
 --       return/abort), prologue/epilogue, data symbols, dispatch,
 --       main shim, the emission-time globals rewrite.
 --   L2: Bin/Un/Cmp/Concat/Len with the typed fast paths (DONE).
---   L3: user calls (borrow-vs-consume), Drop, move poisoning.
+--   L3: user calls (borrow-vs-consume), Drop, move poisoning (DONE).
 --   L4: Array/Record constructors, Get/SetField, Get/SetIndex,
 --       DeepCopy, the std surface.
 -- Statement or place shapes a layer has not implemented emit a loud
@@ -981,7 +981,7 @@ function emit_stmt(g, mf: int, row: int)
         return
     end
     if k == ST_DROP then
-        emit_unsupported(g, "Drop")
+        emit_drop(g, mf, row)
         return
     end
     if k == ST_DEEPCOPY then
@@ -1168,6 +1168,39 @@ function emit_len(g, mf: int, row: int)
     end
 end
 
+-- ST_DROP (compile.rs's Drop arm — the 5b protocol table): a slot
+-- drop goes through irrt_drop and copies the moved marker BACK into
+-- the slot; a global drop writes the marker into the store (gset
+-- releases the old value itself). Projection drops never appear in
+-- the arena (the front end only lowers drop-of-a-name; a
+-- drop x.y produces no row). Scalars drop nothing.
+function emit_drop(g, mf: int, row: int)
+    local site = stmt_site(g, row)
+    local prow = id_at(g.lc.m.st_place, row)
+    local k = place_view(g, mf, prow)
+    if k == PL_LOCAL then
+        local l = id_at(g.lc.m.pl_slot, prow)
+        if slot_kind(g, mf, l) == KIND_BOXED then
+            local t = tvar(g, "d")
+            table.insert(g.out.body, "    Val " .. t .. " = {0};")
+            table.insert(g.out.body, "    irrt_drop(&" .. slot_var(l) ..
+                 ", &" .. t .. ", " .. tostring(site) .. "u);")
+            table.insert(g.out.body, "    " .. slot_var(l) .. " = " .. t .. ";")
+        end
+        return
+    end
+    if k == PL_GLOBAL then
+        local i = id_at(g.lc.m.pl_slot, prow)
+        local t = tvar(g, "d")
+        table.insert(g.out.body, "    Val " .. t .. " = {0};")
+        table.insert(g.out.body, "    irrt_val_moved(" .. tostring(site) ..
+             "u, &" .. t .. ");")
+        table.insert(g.out.body, "    irrt_gset(" .. tostring(i) .. ", &" .. t .. ");")
+        return
+    end
+    emit_unsupported(g, "a projection drop")
+end
+
 -- ---------------------------------------------------------------------------
 -- Calls (compile.rs emit_call)
 -- ---------------------------------------------------------------------------
@@ -1290,7 +1323,45 @@ function emit_call(g, mf: int, row: int)
         emit_unsupported(g, "std calls")
         return
     end
-    emit_unsupported(g, "user function calls")
+    -- CL_FUNC: the consuming call — the argv buffer holds owned
+    -- values (operand_ptr: Copy = +1 clones, Move = transfers, the
+    -- callee's param unpack takes the refs and its epilogue releases
+    -- them), and the return value's ref transfers to the destination
+    -- through write_place
+    local fid = callee
+    if fid == -1 then
+        -- the FID_MAX sentinel (Rust's usize::MAX): the callee never
+        -- resolved — the runtime panics IR0304 and the nil result
+        -- keeps the place well-formed for the unreachable fallback
+        table.insert(g.out.body, "    irrt_not_a_function(" ..
+             tostring(site) .. "u);")
+        local t = tvar(g, "t")
+        table.insert(g.out.body, "    Val " .. t .. " = {0};")
+        place_write(g, mf, place, "&" .. t)
+        return
+    end
+    local buf = call_argv(g, mf, ops, false)
+    local t = tvar(g, "t")
+    table.insert(g.out.body, "    Val " .. t .. " = {0};")
+    -- a DIRECT self-call gets a provably-dead guard: GCC 12+'s
+    -- -Winfinite-recursion (a -Wall member) flags a function whose
+    -- every path calls itself, but it cannot see that the runtime
+    -- depth check bounds the recursion (the depth budget IS the
+    -- base case — the IR0605 panic is the specified behavior).
+    -- argc is always the exact param count after the arity check,
+    -- never -1, so the guard never fires. Cranelift has no such
+    -- lint, so compile.rs emits the bare call.
+    local self_fid = id_at(g.lc.m.mf_fid, mf) - 1
+    if fid == self_fid then
+        table.insert(g.out.body, "    if (argc != -1) {")
+        table.insert(g.out.body, "        irrf_" .. tostring(fid) .. "(" ..
+             tostring(#ops) .. ", " .. buf .. ", &" .. t .. ");")
+        table.insert(g.out.body, "    }")
+    else
+        table.insert(g.out.body, "    irrf_" .. tostring(fid) .. "(" ..
+             tostring(#ops) .. ", " .. buf .. ", &" .. t .. ");")
+    end
+    place_write(g, mf, place, "&" .. t)
 end
 
 -- ---------------------------------------------------------------------------
@@ -1635,6 +1706,22 @@ function emit_preamble(g)
         f += 1
     end
     table.insert(g.out.head, "")
+
+    -- forward declarations of every user fn (compile.rs declares all
+    -- functions before compiling any body: cross calls and mutual
+    -- recursion where the callee's mf row comes later in source
+    -- order — a static C definition is not visible before its site)
+    f = 1
+    while f <= nf do
+        if id_at(g.lc.m.mf_fid, f) ~= 0 then
+            table.insert(g.out.head, "static void " .. fn_c_name(g, f) ..
+                "(const int32_t argc, const Val *argv, Val *ret);")
+        end
+        f += 1
+    end
+    if nf > 1 then
+        table.insert(g.out.head, "")
+    end
 
     -- string constants (first-use order)
     local i = 1
