@@ -1,3 +1,19 @@
+## [Unreleased] — Stage 5, slice 5c (layer 4): containers and the std surface
+
+The L4 emitter arms in cgen.ir: ST_ARRAY, ST_RECORD (the packed
+RecPair buffer with interned key pointers), ST_GETFIELD/
+ST_GETINDEX, ST_SETFIELD/ST_SETINDEX, ST_DEEPCOPY, and CL_STD
+(irrt_std with a borrowed argv; the discriminant is the RK_STD row
+minus one). One ABI finding caught by ASan: IRR_KEYS_PTRS is a
+pointer variable (runtime.c loads the symbol and indexes through
+it), so the emitter publishes `IrStr **IRR_KEYS_PTRS = irr_key_slots`
+over static storage — an array definition segfaulted boot's key
+interning. Corpus: tests/cgen/l4-*.ir (7 cases — literals, copies,
+equality, nested containers through nil-narrowing guards, the
+out-of-range panic, and the string/math/table/io std battery incl.
+the higher-order map/filter calls). 28 corpus cases through the
+full gauntlet; stage5c 4/4.
+
 ## [Unreleased] — Stage 5, slice 5c (layer 3): functions — calls, recursion, drops
 
 The L3 emitter arms in cgen.ir: CL_FUNC (the consuming call — the

@@ -2088,3 +2088,81 @@ native tier), explicit local/global/scope drops, and monomorphic
 function values (locals, args, results, pass-through; the
 polymorphic shape is the documented tree-vs-MIR/native divergence,
 noted in the case).
+
+## Stage 5 slice 5c: position after layer 3 (continuation anchor)
+
+Committed green through L3 (HEAD b7ecc94): L1 hello/pipeline, the
+container-== compile.rs fix (requirement 3), L2 expressions, the
+layer-3 prelude front-end fixes (global type-flow, and-chain
+narrowing, table-value borrows), L3 functions/drops, and the
+390-short-circuit-rhs battery follow-up. Full suite 260/0. The
+stage5c harness runs 21 corpus cases (l1-*/l2-*/l3-*) through
+three-tier emitter text parity + -Werror -pedantic compile + the
+four-way differential (native = the strict stderr oracle) + ASan.
+
+REMAINING for 5c, in order:
+* L4 — cgen.ir arms: ST_ARRAY (item buffer + irrt_array_new),
+  ST_RECORD (RecPair buffer + irrt_record_new — key ptrs through
+  IRR_KEYS_PTRS[k-1]), ST_GETFIELD/ST_GETINDEX (place_val's
+  field/index logic as statements: get_field/index + write_place),
+  ST_SETFIELD/ST_SETINDEX, ST_DEEPCOPY (borrowing base: place read
+  or const + release), CL_STD (irrt_std(disc, argv, argc, out,
+  site) — the discriminant is st_callee MINUS 1: the analyzer's
+  RK_STD rows are 1-based). Corpus l4-*: array/record literals,
+  indexing, field access, nested containers, the full std surface
+  (string.*/math.*/table.*/io.stderr), method-call sugar, math.pi.
+  compile.rs refs: the Array/Record/Get/Set arms around lines 755-
+  1010; emit_call's Callee::Std arm (borrowed argv). The RecPair
+  layout: {key: u64, val: Val} 24 bytes packed.
+* L5 — control-flow edges + the panic/leak parity battery: the
+  ui/panics corpus through the C tier (exact spans/messages/exit
+  101), the leak-report behavior (debug tracking on, IR0620 count/
+  order), require modules (multi-file: the C driver must emit for
+  module-expanded programs — smap's file ids), num-for/iter-for
+  edges, break/continue in nested loops. Corpus l5-* + the ui
+  run-pass/panics walks.
+* L6 — irc build/run wiring: irc.rs gains `build FILE -o OUT` and
+  `run FILE` subcommands driving the natively built cgen-driver via
+  os.run + cc (IRR_CC), temp files, cc error surfacing, exit codes;
+  the milestone layout (cgen-driver built next to irc-frontend).
+  Then the 10-line summary and STOP for 5d.
+
+Session hazards reconfirmed this slice: the sandbox recycle AMENDS
+uncommitted work into HEAD (it happened twice — 5b and L3; use the
+reflog, split with reset --soft + per-file restore, verify with git
+show HEAD:file), and ~/.cargo + target/ are wiped on recycle
+(rustup minimal reinstall takes ~4 min; full suite ~50 min).
+
+## Stage 5 slice 5c (layer 4): containers and the std surface
+
+The L4 emitter arms in cgen.ir: ST_ARRAY (a Val item buffer filled
+with OWNED operands, then irrt_array_new takes every element's ref),
+ST_RECORD (a packed RecPair buffer — key at +0 as the interned
+pointer from IRR_KEYS_PTRS, val at +8; irrt_record_new takes the
+value refs), ST_GETFIELD/ST_GETINDEX (borrowed base place read; the
+index operand is owned and released after the read-only call),
+ST_SETFIELD/ST_SETINDEX (the value's ref transfers into the
+container; the index is released after), ST_DEEPCOPY (a borrowing
+base read, or a const allocated fresh and released), and CL_STD —
+irrt_std(disc, argv, argc, out, site) with a BORROWED argv (the std
+host clones what it keeps), the discriminant being the arena's
+RK_STD row minus one (the analyzer's rows are 1-based).
+
+One ABI finding, caught by ASan before any output: IRR_KEYS_PTRS is
+a POINTER VARIABLE (runtime.c's `extern IrStr **` LOADS the symbol
+and indexes through it), not an array definition — the emitter now
+publishes `IrStr **IRR_KEYS_PTRS = irr_key_slots;` over static
+storage (the array definition made runtime.c load the first
+element — NULL before boot — as the base and segfault writing the
+first interned key).
+
+Corpus: tests/cgen/l4-*.ir (7 cases) — array/record literals with
+reads and writes, copy vs identity equality, nested containers
+through proper nil-narrowing guards (and-chains), the out-of-range
+IR0602 panic through the C renderer, and the std surface: the
+string.* battery (len/sub/upper/lower/rep/find/format/byte/char/
+starts/ends/trim/split/codepoints), math.* (abs/floor/ceil/sqrt/
+min/max/pow/wrapping_add/checked_add/sin/cos/tan/random+seed/pi),
+table.* (sort/concat/contains/map/filter/insert/reverse/remove with
+the higher-order calls through irr_dispatch), and io.stderr's raw
+write. 28 corpus cases total through the full gauntlet; stage5c 4/4.

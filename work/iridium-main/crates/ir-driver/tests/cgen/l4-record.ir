@@ -1,0 +1,24 @@
+local r = { name = "Ada", balance = 100 }
+print(r.name, r.balance)
+r.balance = r.balance + 50
+print(r.balance)
+local s = { x = 1, y = 2, z = 3 }
+print(s.x + s.y + s.z)
+-- nested records: a field read of a record-typed field chains freely
+local nested = { inner = { deep = "found" } }
+print(nested.inner.deep)
+local t = copy(r)
+t.name = "Alan"
+print(r.name, t.name)
+print(r == t, r == r)
+function make(owner): record
+    return { owner = owner, n = 0 }
+end
+local m = make("Grace")
+print(m.owner, m.n)
+-- an optional record field narrows with a guard
+local opt = { maybe = { v = 7 } }
+local got = opt.maybe
+if got ~= nil then
+    print(got.v)
+end

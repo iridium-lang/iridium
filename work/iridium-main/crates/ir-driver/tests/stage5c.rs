@@ -164,11 +164,14 @@ impl CgenHome {
             .filter(|p| {
                 let n = p.file_name().unwrap().to_string_lossy().into_owned();
                 p.extension().and_then(|e| e.to_str()) == Some("ir")
-                    && (n.starts_with("l1-") || n.starts_with("l2-") || n.starts_with("l3-"))
+                    && (n.starts_with("l1-")
+                        || n.starts_with("l2-")
+                        || n.starts_with("l3-")
+                        || n.starts_with("l4-"))
             })
             .collect();
         v.sort();
-        assert!(!v.is_empty(), "no l1-*/l2-*/l3-* corpus cases found");
+        assert!(!v.is_empty(), "no l1-*/l2-*/l3-*/l4-* corpus cases found");
         v
     }
 

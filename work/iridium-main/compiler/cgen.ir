@@ -62,7 +62,7 @@
 --   L2: Bin/Un/Cmp/Concat/Len with the typed fast paths (DONE).
 --   L3: user calls (borrow-vs-consume), Drop, move poisoning (DONE).
 --   L4: Array/Record constructors, Get/SetField, Get/SetIndex,
---       DeepCopy, the std surface.
+--       DeepCopy, the std surface (DONE).
 -- Statement or place shapes a layer has not implemented emit a loud
 -- irrt_abort call (reached only by programs no earlier layer was
 -- expected to pass). Place::Field / Place::Index rows are such a
@@ -985,15 +985,31 @@ function emit_stmt(g, mf: int, row: int)
         return
     end
     if k == ST_DEEPCOPY then
-        emit_unsupported(g, "a deep-copy statement")
+        emit_deepcopy(g, mf, row)
         return
     end
-    if k == ST_GETFIELD or k == ST_GETINDEX or k == ST_SETFIELD or k == ST_SETINDEX then
-        emit_unsupported(g, "a field/index statement")
+    if k == ST_GETFIELD then
+        emit_getfield(g, mf, row)
         return
     end
-    if k == ST_ARRAY or k == ST_RECORD then
-        emit_unsupported(g, "a constructor statement")
+    if k == ST_GETINDEX then
+        emit_getindex(g, mf, row)
+        return
+    end
+    if k == ST_SETFIELD then
+        emit_setfield(g, mf, row)
+        return
+    end
+    if k == ST_SETINDEX then
+        emit_setindex(g, mf, row)
+        return
+    end
+    if k == ST_ARRAY then
+        emit_array(g, mf, row)
+        return
+    end
+    if k == ST_RECORD then
+        emit_record(g, mf, row)
         return
     end
     emit_unsupported(g, "statement kind " .. tostring(k))
@@ -1202,6 +1218,151 @@ function emit_drop(g, mf: int, row: int)
 end
 
 -- ---------------------------------------------------------------------------
+-- Containers (compile.rs's GetField/GetIndex/SetField/SetIndex/Array/
+-- Record/DeepCopy arms)
+-- ---------------------------------------------------------------------------
+
+-- ST_GETFIELD: place = base.field. The base is a place (borrowed
+-- read); the +1 ref the get produces transfers to the destination.
+function emit_getfield(g, mf: int, row: int)
+    local site = stmt_site(g, row)
+    local b = place_val(g, mf, id_at(g.lc.m.st_base, row))
+    local ki = key_intern(g, sd_at(g.lc.m.st_field, row))
+    local t = tvar(g, "t")
+    table.insert(g.out.body, "    Val " .. t .. " = {0};")
+    table.insert(g.out.body, "    irrt_get_field(" .. b .. ", IRR_KEYS_PTRS[" ..
+         tostring(ki - 1) .. "], &" .. t .. ", " .. tostring(site) .. "u);")
+    place_write(g, mf, id_at(g.lc.m.st_place, row), "&" .. t)
+end
+
+-- ST_GETINDEX: place = base[index]. The INDEX is an operand (owned),
+-- the BASE a place; index only reads the index — release it after.
+function emit_getindex(g, mf: int, row: int)
+    local site = stmt_site(g, row)
+    local b = place_val(g, mf, id_at(g.lc.m.st_base, row))
+    local iv = op_val(g, mf, id_at(g.lc.m.st_index, row))
+    local t = tvar(g, "t")
+    table.insert(g.out.body, "    Val " .. t .. " = {0};")
+    table.insert(g.out.body, "    irrt_index(" .. b .. ", " .. iv .. ", &" .. t ..
+         ", " .. tostring(site) .. "u);")
+    table.insert(g.out.body, "    irrt_release(" .. iv .. ");")
+    place_write(g, mf, id_at(g.lc.m.st_place, row), "&" .. t)
+end
+
+-- ST_SETFIELD: base.field = value (no destination place). The value
+-- operand is owned; set_field takes its ref.
+function emit_setfield(g, mf: int, row: int)
+    local site = stmt_site(g, row)
+    local b = place_val(g, mf, id_at(g.lc.m.st_base, row))
+    local ki = key_intern(g, sd_at(g.lc.m.st_field, row))
+    local v = op_val(g, mf, id_at(g.lc.m.st_value, row))
+    table.insert(g.out.body, "    irrt_set_field(" .. b .. ", IRR_KEYS_PTRS[" ..
+         tostring(ki - 1) .. "], " .. v .. ", " .. tostring(site) .. "u);")
+end
+
+-- ST_SETINDEX: base[index] = value. Both operands owned; set_index
+-- reads the index (release) and takes the value's ref.
+function emit_setindex(g, mf: int, row: int)
+    local site = stmt_site(g, row)
+    local b = place_val(g, mf, id_at(g.lc.m.st_base, row))
+    local iv = op_val(g, mf, id_at(g.lc.m.st_index, row))
+    local v = op_val(g, mf, id_at(g.lc.m.st_value, row))
+    table.insert(g.out.body, "    irrt_set_index(" .. b .. ", " .. iv .. ", " .. v ..
+         ", " .. tostring(site) .. "u);")
+    table.insert(g.out.body, "    irrt_release(" .. iv .. ");")
+end
+
+-- ST_ARRAY: place = { items } — a Val buffer filled with OWNED
+-- operands (compile.rs's item_buf), then irrt_array_new takes every
+-- element's ref.
+function emit_array(g, mf: int, row: int)
+    local site = stmt_site(g, row)
+    local ops = ol_ops(g, id_at(g.lc.m.st_items, row))
+    local n = #ops
+    local buf = tvar(g, "a")
+    local cap = n
+    if cap < 1 then
+        cap = 1
+    end
+    table.insert(g.out.body, "    Val " .. buf .. "[" .. tostring(cap) .. "];")
+    local i = 1
+    while i <= n do
+        local v = op_val(g, mf, id_at(ops, i))
+        table.insert(g.out.body, "    " .. buf .. "[" .. tostring(i - 1) .. "] = *" .. v .. ";")
+        i += 1
+    end
+    local t = tvar(g, "t")
+    table.insert(g.out.body, "    Val " .. t .. " = {0};")
+    table.insert(g.out.body, "    irrt_array_new(" .. buf .. ", " .. tostring(n) ..
+         ", &" .. t .. ", " .. tostring(site) .. "u);")
+    place_write(g, mf, id_at(g.lc.m.st_place, row), "&" .. t)
+end
+
+-- ST_RECORD: place = { f = a, ... } — a packed RecPair buffer ({key:
+-- u64, val: Val} = 24 bytes each; the key at +0, the val at +8),
+-- keys through IRR_KEYS_PTRS, values owned; irrt_record_new takes
+-- every val ref.
+function emit_record(g, mf: int, row: int)
+    local site = stmt_site(g, row)
+    -- collect (name, operand) pairs in source order from the ol
+    -- chain (ol_name carries the field name, ol_op the value)
+    local names: string[] = { }
+    local ops: int[] = { }
+    local node = id_at(g.lc.m.st_items, row)
+    while node ~= 0 do
+        table.insert(names, sd_at(g.lc.m.ol_name, node))
+        table.insert(ops, id_at(g.lc.m.ol_op, node))
+        node = id_at(g.lc.m.ol_next, node)
+    end
+    local n = #ops
+    local buf = tvar(g, "p")
+    local cap = n
+    if cap < 1 then
+        cap = 1
+    end
+    table.insert(g.out.body, "    RecPair " .. buf .. "[" .. tostring(cap) .. "];")
+    local i = 1
+    while i <= n do
+        local ki = key_intern(g, sd_at(names, i))
+        local v = op_val(g, mf, id_at(ops, i))
+        table.insert(g.out.body, "    " .. buf .. "[" .. tostring(i - 1) ..
+             "].key = (uint64_t)(uintptr_t)IRR_KEYS_PTRS[" .. tostring(ki - 1) .. "];")
+        table.insert(g.out.body, "    " .. buf .. "[" .. tostring(i - 1) ..
+             "].val = *" .. v .. ";")
+        i += 1
+    end
+    local t = tvar(g, "t")
+    table.insert(g.out.body, "    Val " .. t .. " = {0};")
+    table.insert(g.out.body, "    irrt_record_new(" .. buf .. ", " .. tostring(n) ..
+         ", &" .. t .. ", " .. tostring(site) .. "u);")
+    place_write(g, mf, id_at(g.lc.m.st_place, row), "&" .. t)
+end
+
+-- ST_DEEPCOPY: deep copy READS the base (the interpreter borrows);
+-- a const base is allocated fresh and released after.
+function emit_deepcopy(g, mf: int, row: int)
+    local site = stmt_site(g, row)
+    local orow = id_at(g.lc.m.st_value, row)
+    local p = op_place(g, orow)
+    local b
+    local owned = false
+    if p ~= 0 then
+        b = place_val(g, mf, p)
+    else
+        b = op_val(g, mf, orow)
+        owned = true
+    end
+    local t = tvar(g, "t")
+    table.insert(g.out.body, "    Val " .. t .. " = {0};")
+    table.insert(g.out.body, "    irrt_deep_copy(" .. b .. ", &" .. t .. ", " ..
+         tostring(site) .. "u);")
+    if owned then
+        table.insert(g.out.body, "    irrt_release(" .. b .. ");")
+    end
+    place_write(g, mf, id_at(g.lc.m.st_place, row), "&" .. t)
+end
+
+-- ---------------------------------------------------------------------------
 -- Calls (compile.rs emit_call)
 -- ---------------------------------------------------------------------------
 
@@ -1320,7 +1481,17 @@ function emit_call(g, mf: int, row: int)
         return
     end
     if ck == CL_STD then
-        emit_unsupported(g, "std calls")
+        -- irrt_std(f, argv, argc, out, site): args are BORROWED (the
+        -- std host clones what it keeps — compile.rs's borrows rule),
+        -- the out refs transfer to the destination. The arena's
+        -- st_callee is the ANALYZER's RK_STD row (discriminant + 1).
+        local buf = call_argv(g, mf, ops, true)
+        local t = tvar(g, "t")
+        table.insert(g.out.body, "    Val " .. t .. " = {0};")
+        table.insert(g.out.body, "    irrt_std(" .. tostring(callee - 1) ..
+             ", " .. buf .. ", " .. tostring(#ops) .. ", &" .. t ..
+             ", " .. tostring(site) .. "u);")
+        place_write(g, mf, place, "&" .. t)
         return
     end
     -- CL_FUNC: the consuming call — the argv buffer holds owned
@@ -1766,15 +1937,18 @@ function emit_preamble(g)
     table.insert(g.out.head, "const uint64_t IRR_N_SITES = " .. tostring(n) .. "u;")
     table.insert(g.out.head, "")
 
-    -- interned record field names. IRR_KEYS_PTRS needs a nonzero
-    -- length (a zero-length array is not ISO C), so an empty key set
-    -- emits one slot the runtime never reads (IRR_N_KEYS is 0).
+    -- interned record field names. The ABI is a POINTER VARIABLE
+    -- (runtime.c: extern IrStr **IRR_KEYS_PTRS — it LOADS the symbol
+    -- and indexes through it), so the storage and the published
+    -- pointer are two objects. The storage is padded to >= 1 slot
+    -- (a zero-length array is not ISO C); IRR_N_KEYS stays exact.
     table.insert(g.out.head, "const char IRR_KEYS[] = " .. keys_literal(g) .. ";")
     local nptr = #g.st.keys
     if nptr < 1 then
         nptr = 1
     end
-    table.insert(g.out.head, "IrStr *IRR_KEYS_PTRS[" .. tostring(nptr) .. "];")
+    table.insert(g.out.head, "static IrStr *irr_key_slots[" .. tostring(nptr) .. "];")
+    table.insert(g.out.head, "IrStr **IRR_KEYS_PTRS = irr_key_slots;")
     table.insert(g.out.head, "const uint64_t IRR_N_KEYS = " ..
         tostring(#g.st.keys) .. "u;")
     table.insert(g.out.head, "")
