@@ -1893,3 +1893,54 @@ C), untargeted block labels get a provably-dead `if (argc == -1)
 goto Lx;` reference (-Wall's -Wunused-label), and the ABI symbols
 are emitted extern (a static definition is invisible to runtime.c's
 TU and trips -Wunused-const-variable).
+
+## Stage 5 (5c, requirement 3 resolved): the container == operand leak — fixed in compile.rs
+
+The divergence 5b documented (SELFHOST_NOTES 5b part 4: `a == b` on
+arrays/records exited 101 with an IR0620 x2 leak report on the
+native tier while tree/MIR exited 0) is fixed, per the 5c mandate
+("if it is a pure bug, fix it in Rust with a regression test").
+
+Root cause: emit_stmt's Cmp arm evaluates BOTH operands with
+operand_ptr — OWNED values (Copy = a +1 clone, Const = a fresh
+allocation) — but every irrt_cmp_* only READS its arguments, and
+nobody released them. The refs lived to exit; for arrays/records
+the allocations carry real leak-report sites, so the exit-time
+report fired. Strings were silent by exemption, not correctness:
+str_const and concat allocate under the u32::MAX alloc-site the
+report treats as "not user data" (interned keys), so the same
+leaked clone on a string never printed — `s1 == s2` was a real
+refcount leak that nobody could see. The same read-only-callee
+pattern existed in Concat (both operands), the boxed Un fallback
+(not/neg), Len (a const operand — `#"lit"` allocated a fresh string
+and dropped it nowhere), and DeepCopy (a const base).
+
+The fix (compile.rs, caller-side — the runtime ABI and both runtime
+implementations are UNCHANGED, so every 5b driver-vs-driver pin
+still holds): after each read-only runtime call, release the
+owned operand values — Cmp (all six ops: eq/ne and lt/gt/le/ge —
+string ordering is legal today and its leak was merely exempt),
+Concat, the boxed Not/Neg fallback, and Len/DeepCopy in exactly the
+arms where the operand had NO place (the place_ptr path is a borrow
+and must not be released; only the const path owns). emit_bin_boxed
+is documented as deliberately untouched: the type checker only lets
+numbers reach Bin, and scalar Vals carry no refs. Move operands
+never reach these arms (the front end borrow-lowers Cmp/Un/Len, and
+strings are copy types), so the release is correct for every
+operand kind that can arrive.
+
+Verification: the native tier now exits 0 on every container
+comparison (`a == b`, `r1 == r2`, self-comparison, nested, arrays
+holding strings), byte-identical to tree/MIR. New regression
+ui/run-pass/eq-container.ir pins it through diff_native (which
+builds natively and compares against the interpreter — it fails
+with the old codegen). The checked-ops twin (stage5.rs
+rt_ops_battery_matches_rust) now CARRIES the container battery on
+all three tiers — the 5b exclusion comment is gone — and drv_ops.c's
+"ok" case gained the mirror block so the driver stays line-for-line
+identical to the twin's native output (ok_eq driver-vs-driver stays
+as the codegen-independent runtime pin). 16/16 stage5 tests green.
+
+For 5c's emitter: cgen.ir's Cmp/Concat/Un/Len arms (L2) emit the
+same post-call releases, arm for arm with the FIXED compile.rs —
+the C tier matches tree/MIR (exit 0), never a spurious IR0620.

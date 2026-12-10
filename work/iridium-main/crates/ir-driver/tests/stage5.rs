@@ -1230,9 +1230,24 @@ print("ab" < "abc", "ab" <= "abc", "ab" > "abc", "ab" >= "abc", "ab" == "abc", "
 print("" < "a", "" <= "a", "" > "a", "" >= "a", "" == "a", "" ~= "a")
 print("a" < "a", "a" <= "a", "a" > "a", "a" >= "a", "a" == "a", "a" ~= "a")
 print("z" < "z", "z" <= "z", "z" > "z", "z" >= "z", "z" == "z", "z" ~= "z")
--- (container == is driven driver-vs-driver in the "ok_eq" case: the
--- native tier leaks the operands of == on arrays/records today — a
--- pre-existing codegen bug this battery's leak audit surfaced)
+-- container == / ~= now runs on every tier (the native tier's
+-- operand leak — the comparison's owned operand refs were never
+-- released, IR0620 x2 on any container comparison — was fixed in
+-- 5c; this battery's leak audit surfaced it in 5b)
+local a1 = {1, 2, 3}
+local a2 = copy(a1)
+local a3 = {1, 2, 4}
+print(a1 == a2, a1 == a3, a1 == a1, a1 ~= a2, a1 ~= a3)
+local r1 = {x = 1, y = "s"}
+local r2 = copy(r1)
+local r3 = {x = 1, y = "s"}
+print(r1 == r2, r1 == r3, r1 ~= r2, r1 ~= r3)
+local x1 = {"a", "b"}
+local x2 = {"a", "b"}
+print(x1 == x2, x1 ~= x2)
+local n1 = {{1, 2}, {3}}
+local n2 = {{1, 2}, {3}}
+print(n1 == n2, n1 ~= n2)
 print("abc" == "abc", "abc" == "abd", "" == "")
 print(true == true, false == false, true == false)
 print(-0.0 == 0.0, 0.1 == 0.1 + 0.2)
@@ -1249,7 +1264,7 @@ print(-0, -1, -(MIN + 1), -0.0, -1.5)
     let native = run_native(dir.path(), "prog.ir", &[]);
     assert_tiers_agree(&tree, &mir, &native);
     assert_eq!(tree.code, 0, "stderr: {}", tree.stderr);
-    assert_eq!(tree.stdout.lines().count(), 63, "one line per twin print");
+    assert_eq!(tree.stdout.lines().count(), 67, "one line per twin print");
 
     let c_exe = cc_driver(dir.path(), "drv_ops.c", "drv_ops_c", "", &[]).expect("cc drv_ops (C)");
     let rust_exe = cc_driver_rt(dir.path(), "drv_ops.c", "drv_ops_rust").expect("cc drv_ops (Rust)");

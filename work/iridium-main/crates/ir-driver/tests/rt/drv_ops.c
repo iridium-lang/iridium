@@ -368,11 +368,79 @@ static void case_ok(void) {
     CSTR_LINE("z", "z");
 #undef CSTR_LINE
 
-    /* structural equality on CONTAINERS is NOT here: the .ir twin
-     * cannot express it today because the native tier's `==` operand
-     * buffer leaks both container operands (a pre-existing codegen
-     * bug the leak audit surfaced — see SELFHOST_NOTES 5b part 4).
-     * case_ok_eq drives it driver-vs-driver instead. */
+    /* structural equality on CONTAINERS lives in the .ir twin as
+     * well since the 5c operand-release fix (the native tier's `==`
+     * used to leak both container operands — IR0620; found by this
+     * battery's leak audit in 5b, fixed in compile.rs in 5c);
+     * case_ok_eq still drives it driver-vs-driver. The block below
+     * mirrors the twin's container lines exactly (item for item) so
+     * the "ok" output stays line-for-line identical to the twin. */
+    {
+        IrStr *kx = irrt_intern_key("x", 1);
+        IrStr *ky = irrt_intern_key("y", 1);
+        Val e1[3] = { iv(1), iv(2), iv(3) };
+        Val a1;
+        irrt_array_new(e1, 3, &a1, 0);
+        Val a2;
+        irrt_deep_copy(&a1, &a2, 0);
+        Val e3[3] = { iv(1), iv(2), iv(4) };
+        Val a3;
+        irrt_array_new(e3, 3, &a3, 0);
+        Val v[5] = { ceq(a1, a2), ceq(a1, a3), ceq(a1, a1), cne(a1, a2), cne(a1, a3) };
+        line(v, 5);
+        irrt_release(&a1);
+        irrt_release(&a2);
+        irrt_release(&a3);
+        RecPair p1[2];
+        p1[0].key = (uint64_t)(uintptr_t)kx;
+        p1[0].val = iv(1);
+        p1[1].key = (uint64_t)(uintptr_t)ky;
+        p1[1].val = sv("s");
+        Val r1;
+        irrt_record_new(p1, 2, &r1, 0);
+        Val r2;
+        irrt_deep_copy(&r1, &r2, 0);
+        RecPair p3[2];
+        p3[0].key = (uint64_t)(uintptr_t)kx;
+        p3[0].val = iv(1);
+        p3[1].key = (uint64_t)(uintptr_t)ky;
+        p3[1].val = sv("s");
+        Val r3;
+        irrt_record_new(p3, 2, &r3, 0);
+        Val w[4] = { ceq(r1, r2), ceq(r1, r3), cne(r1, r2), cne(r1, r3) };
+        line(w, 4);
+        irrt_release(&r1);
+        irrt_release(&r2);
+        irrt_release(&r3);
+        Val xe1[2] = { sv("a"), sv("b") };
+        Val x1;
+        irrt_array_new(xe1, 2, &x1, 0);
+        Val xe2[2] = { sv("a"), sv("b") };
+        Val x2;
+        irrt_array_new(xe2, 2, &x2, 0);
+        Val u[2] = { ceq(x1, x2), cne(x1, x2) };
+        line(u, 2);
+        irrt_release(&x1);
+        irrt_release(&x2);
+        Val ni1[2];
+        Val inner_a[2] = { iv(1), iv(2) };
+        irrt_array_new(inner_a, 2, &ni1[0], 0);
+        Val inner_b[1] = { iv(3) };
+        irrt_array_new(inner_b, 1, &ni1[1], 0);
+        Val n1;
+        irrt_array_new(ni1, 2, &n1, 0);
+        Val ni2[2];
+        Val inner_c[2] = { iv(1), iv(2) };
+        irrt_array_new(inner_c, 2, &ni2[0], 0);
+        Val inner_d[1] = { iv(3) };
+        irrt_array_new(inner_d, 1, &ni2[1], 0);
+        Val n2;
+        irrt_array_new(ni2, 2, &n2, 0);
+        Val t[2] = { ceq(n1, n2), cne(n1, n2) };
+        line(t, 2);
+        irrt_release(&n1);
+        irrt_release(&n2);
+    }
     { /* strings, bools, floats (temps released) */
         Val t1 = sv("abc"), t2 = sv("abc"), t3 = sv("abc"), t4 = sv("abd"), t5 = sv(""),
              t6 = sv("");
@@ -447,11 +515,10 @@ static void case_ok(void) {
 
 /* case "ok_eq": container equality — structural ==/~= over arrays
  * (copy vs distinct) and records, plus function values (never
- * equal, even with the same fid). The .ir twin cannot carry this
- * battery (the native tier leaks the operands of container ==, a
- * pre-existing codegen bug this slice's leak audit surfaced), so
- * the harness pins it driver-vs-driver: both runtimes, identical
- * caller bytes. */
+ * equal, even with the same fid). Since the 5c operand-release fix
+ * the .ir twin carries the container battery on every tier too;
+ * this driver-vs-driver leg stays: both runtimes, identical caller
+ * bytes, pinning the runtime's val_eq independent of codegen. */
 static void case_ok_eq(void) {
     IrStr *kx = irrt_intern_key("x", 1);
     IrStr *ky = irrt_intern_key("y", 1);

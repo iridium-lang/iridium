@@ -862,6 +862,9 @@ fn emit_stmt<M: Module>(ctx: &mut FnCtx<'_, M>, b: &mut FunctionBuilder, s: &Stm
                 (UnOp::Len, _) => {
                     // #v -> i64 (or boxed int). `#` borrows its operand
                     // (interpreter read), so no Clone here: place_ptr.
+                    // A CONST operand is allocated fresh by operand_ptr
+                    // and released after the read-only call.
+                    let owned = operand.place().is_none();
                     let v = match operand.place() {
                         Some(p) => ctx.place_ptr(b, p, 100),
                         None => ctx.operand_ptr(b, operand, 100),
@@ -870,6 +873,10 @@ fn emit_stmt<M: Module>(ctx: &mut FnCtx<'_, M>, b: &mut FunctionBuilder, s: &Stm
                     let f = ctx.rt_ref(b, Rt::Len);
                     let c = b.ins().call(f, &[v, site_v]);
                     let n = b.inst_results(c)[0];
+                    if owned {
+                        let rf = ctx.rt_ref(b, Rt::Release);
+                        b.ins().call(rf, &[v]);
+                    }
                     match ctx.place_unboxed_kind(place) {
                         Some(SlotKind::Int) => {
                             if let Place::Local(l) = place {
@@ -892,6 +899,10 @@ fn emit_stmt<M: Module>(ctx: &mut FnCtx<'_, M>, b: &mut FunctionBuilder, s: &Stm
                             let out = scratch_addr(ctx, b, 101);
                             let f = ctx.rt_ref(b, Rt::Not);
                             b.ins().call(f, &[v, out]);
+                            // not only READS its operand: release the
+                            // owned operand_ptr value after the call
+                            let rf = ctx.rt_ref(b, Rt::Release);
+                            b.ins().call(rf, &[v]);
                             ctx.write_place(b, place, out);
                         }
                         _ => {
@@ -900,6 +911,9 @@ fn emit_stmt<M: Module>(ctx: &mut FnCtx<'_, M>, b: &mut FunctionBuilder, s: &Stm
                             let site_v = i32imm(b, site);
                             let f = ctx.rt_ref(b, Rt::Neg);
                             b.ins().call(f, &[v, out, site_v]);
+                            // same read-only-callee release as `not`
+                            let rf = ctx.rt_ref(b, Rt::Release);
+                            b.ins().call(rf, &[v]);
                             ctx.write_place(b, place, out);
                         }
                     }
@@ -914,6 +928,16 @@ fn emit_stmt<M: Module>(ctx: &mut FnCtx<'_, M>, b: &mut FunctionBuilder, s: &Stm
             let site_v = i32imm(b, site);
             let f = ctx.rt_ref(b, Rt::Concat);
             b.ins().call(f, &[l, r, out, site_v]);
+            // concat only READS its operands (it allocates the joined
+            // string fresh): release the owned operand_ptr values after
+            // the call (string clones' leaks were invisible — str_const
+            // and concat allocate under the MAX alloc-site the leak
+            // report exempts — but the refs lived to exit all the same)
+            {
+                let rf = ctx.rt_ref(b, Rt::Release);
+                b.ins().call(rf, &[l]);
+                b.ins().call(rf, &[r]);
+            }
             ctx.write_place(b, place, out);
         }
         Stmt::Cmp { place, op, lhs, rhs, span } => {
@@ -937,6 +961,17 @@ fn emit_stmt<M: Module>(ctx: &mut FnCtx<'_, M>, b: &mut FunctionBuilder, s: &Stm
                 let site_v = i32imm(b, site);
                 b.ins().call(f, &[l, r, out, site_v]);
             }
+            // the comparison only READS its operands, but operand_ptr
+            // produced OWNED values (Copy = +1 clone, Const = fresh
+            // allocation): release them after the call or their refs
+            // live to exit — observable as IR0620 for arrays/records
+            // (the 5b leak audit found it; tree/MIR borrow instead and
+            // exit 0). Fixed in 5c: the native tier now matches.
+            {
+                let rf = ctx.rt_ref(b, Rt::Release);
+                b.ins().call(rf, &[l]);
+                b.ins().call(rf, &[r]);
+            }
             // comparison result is a bool Val; if the destination is a
             // Bool slot, unbox it
             if let Some(SlotKind::Bool) = ctx.place_unboxed_kind(place) {
@@ -955,6 +990,9 @@ fn emit_stmt<M: Module>(ctx: &mut FnCtx<'_, M>, b: &mut FunctionBuilder, s: &Stm
             // deep copy READS the base (the interpreter borrows it);
             // borrowing avoids an unbalanced clone when the base is a
             // Copy operand (ipairs snapshots: `items = copy(xs)`).
+            // A CONST base is allocated fresh by operand_ptr and
+            // released after the read-only call.
+            let owned = base.place().is_none();
             let v = match base.place() {
                 Some(p) => ctx.place_ptr(b, p, 100),
                 None => ctx.operand_ptr(b, base, 100),
@@ -963,6 +1001,10 @@ fn emit_stmt<M: Module>(ctx: &mut FnCtx<'_, M>, b: &mut FunctionBuilder, s: &Stm
             let site_v = i32imm(b, site);
             let f = ctx.rt_ref(b, Rt::DeepCopy);
             b.ins().call(f, &[v, out, site_v]);
+            if owned {
+                let rf = ctx.rt_ref(b, Rt::Release);
+                b.ins().call(rf, &[v]);
+            }
             ctx.write_place(b, place, out);
         }
         Stmt::Array { place, items, span } => {
@@ -1010,6 +1052,10 @@ fn emit_stmt<M: Module>(ctx: &mut FnCtx<'_, M>, b: &mut FunctionBuilder, s: &Stm
         Stmt::Len { place, operand, span } => {
             let site = ctx.sites.intern(*span);
             // `#xs` borrows the operand (interpreter read): no Clone.
+            // A CONST operand has no place to borrow — operand_ptr
+            // allocates it fresh, and len only READS it, so the
+            // statement releases it after the call.
+            let owned = operand.place().is_none();
             let v = match operand.place() {
                 Some(p) => ctx.place_ptr(b, p, 100),
                 None => ctx.operand_ptr(b, operand, 100),
@@ -1018,6 +1064,10 @@ fn emit_stmt<M: Module>(ctx: &mut FnCtx<'_, M>, b: &mut FunctionBuilder, s: &Stm
             let f = ctx.rt_ref(b, Rt::Len);
             let c = b.ins().call(f, &[v, site_v]);
             let n = b.inst_results(c)[0];
+            if owned {
+                let rf = ctx.rt_ref(b, Rt::Release);
+                b.ins().call(rf, &[v]);
+            }
             if let Some(SlotKind::Int) = ctx.place_unboxed_kind(place) {
                 if let Place::Local(l) = place {
                     ctx.store_raw(b, *l, n);
@@ -1100,6 +1150,11 @@ fn emit_bin_boxed<M: Module>(
     rhs: &Operand,
     site: u32,
 ) {
+    // No post-call release of l/r here (unlike Cmp/Concat/Un/Len):
+    // the type checker only lets NUMBERS reach Bin, and scalar Vals
+    // carry no refs — operand_ptr's clone is a bitwise copy. If a
+    // future typing change ever admits refcounted operands, this arm
+    // needs the same read-only-callee release.
     let l = ctx.operand_ptr(b, lhs, 100);
     let r = ctx.operand_ptr(b, rhs, 101);
     let out = scratch_addr(ctx, b, 102);

@@ -1,3 +1,22 @@
+## [Unreleased] — Stage 5 (5c, requirement 3): container == operand leak fixed in compile.rs
+
+The native-tier divergence 5b documented — container == / ~= exited
+101 with an IR0620 leak report while tree/MIR exited 0 — is fixed.
+emit_stmt evaluated both comparison operands with operand_ptr
+(owned: +1 clones / fresh consts) but the irrt_cmp_* family only
+reads its arguments, so the refs lived to exit; array/record
+allocations carry real leak-report sites (strings were silently
+exempt — str_const/concat allocate under the u32::MAX site the
+report skips — but leaked all the same). Caller-side releases now
+follow every read-only runtime call: Cmp (all six ops), Concat, the
+boxed Not/Neg fallback, and Len/DeepCopy exactly when the operand
+was a const (the place path is a borrow). The runtime ABI and both
+runtime implementations are unchanged — every 5b pin holds.
+Regression: ui/run-pass/eq-container.ir through diff_native; the
+checked-ops twin now carries the container battery on all three
+tiers (the 5b exclusion removed), with the mirror block added to
+drv_ops.c's ok case.
+
 ## [Unreleased] — Stage 5, slice 5c (layer 1): the C emitter end to end
 
 compiler/cgen.ir — the C backend as a consumer of the self-hosted
