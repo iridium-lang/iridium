@@ -1,3 +1,21 @@
+## [Unreleased] — Stage 5, slice 5c (layer 2): expressions
+
+The L2 emitter arms in cgen.ir: ST_BIN (checked int fast path, raw
+float fast path, boxed irrt_bin_* otherwise — pow always boxed, ^
+yields float), ST_UN (checked int neg, raw float neg, the v == 0
+logical not, boxed not/neg), ST_CONCAT, ST_CMP (eq/ne without a
+site, Bool-destination unboxing), ST_LEN — plus the typed operand
+readers (op_i64/op_f64/op_bool, constants coercing like compile.rs).
+The read-only-callee releases from the compile.rs fix land arm for
+arm (Cmp releases both operands — container == cannot leak through
+the C tier). Corpus: tests/cgen/l2-*.ir (8 cases: arithmetic incl.
+i64::MIN edges and floor-div sign tables, the IR0601/IR0602 panic
+paths through the C renderer, all six comparisons, concat chains,
+code-point lengths, typed not/neg, bool and/or short-circuiting)
+through the three-tier text parity + -Werror compile + four-way
+differential + ASan gauntlet, with the sanitizer leg extended to a
+panic case.
+
 ## [Unreleased] — Stage 5 (5c, requirement 3): container == operand leak fixed in compile.rs
 
 The native-tier divergence 5b documented — container == / ~= exited

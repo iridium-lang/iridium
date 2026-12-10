@@ -1,0 +1,14 @@
+print("foo" .. "bar")
+print("a" .. "b" .. "c" .. "d")
+local s = "x"
+print(s .. s)
+print(s .. "y" .. s)
+print("with\ttab" .. "!")
+print("unicode: " .. "é")
+print("n=" .. tostring(42))
+print(#"hello")
+print(#"")
+print(#"unicode é")
+local t = "temp"
+print(#t, t .. "!")
+print("" .. "")

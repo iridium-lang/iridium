@@ -59,7 +59,7 @@
 --       the print-family builtin calls, Use, blocks (goto/branch/
 --       return/abort), prologue/epilogue, data symbols, dispatch,
 --       main shim, the emission-time globals rewrite.
---   L2: Bin/Un/Cmp/Concat/Len with the typed fast paths.
+--   L2: Bin/Un/Cmp/Concat/Len with the typed fast paths (DONE).
 --   L3: user calls (borrow-vs-consume), Drop, move poisoning.
 --   L4: Array/Record constructors, Get/SetField, Get/SetIndex,
 --       DeepCopy, the std surface.
@@ -131,6 +131,27 @@ B_TONUMBER = 3
 B_COPY = 4
 B_TYPEOF = 5
 B_ITER = 6
+
+-- BinOp codes (mir.ir's KA.BIN_* — what st_op carries for ST_BIN
+-- and ST_CMP).
+BIN_ADD = 1
+BIN_SUB = 2
+BIN_MUL = 3
+BIN_DIV = 4
+BIN_INT_DIV = 5
+BIN_MOD = 6
+BIN_POW = 7
+BIN_EQ = 9
+BIN_NE = 10
+BIN_LT = 11
+BIN_GT = 12
+BIN_LE = 13
+BIN_GE = 14
+
+-- UnOp codes (mir.ir's UN_*; ST_UN only ever carries NEG/NOT — a
+-- `#` lowers to ST_LEN).
+UN_NEG = 1
+UN_NOT = 2
 
 -- The ty kinds that get unboxed slots (compile.rs slot_kind).
 KIND_INT = 1
@@ -756,6 +777,165 @@ end
 -- Statements (compile.rs emit_stmt, arm for arm)
 -- ---------------------------------------------------------------------------
 
+-- ---------------------------------------------------------------------------
+-- Typed operand readers (compile.rs operand_i64 / operand_f64 /
+-- operand_bool — the unboxed fast paths). Each returns a C
+-- expression of the raw type, emitting temps for place reads.
+-- ---------------------------------------------------------------------------
+
+-- compile.rs operand_i64. Consts coerce (bool→0/1, nil→0, float→
+-- cast — the float arm is unreachable for a well-typed Int
+-- expression: the type checker computes the result kind from the
+-- operands); a Copy/Move of an Int-typed local loads the raw slot.
+function op_i64(g, mf: int, orow: int): string
+    local k = id_at(g.lc.m.op_kind, orow)
+    if k == OP_CONST then
+        local ck = id_at(g.lc.m.op_ck, orow)
+        if ck == CK_INT then
+            return int_lit(id_at(g.lc.m.op_ci, orow))
+        end
+        if ck == CK_BOOL then
+            return tostring(id_at(g.lc.m.op_cb, orow))
+        end
+        if ck == CK_FLOAT then
+            return "(int64_t)" .. float_hex(fd_at(g.lc.m.op_cf, orow))
+        end
+        return "0"
+    end
+    local prow = id_at(g.lc.m.op_place, orow)
+    if place_view(g, mf, prow) == PL_LOCAL then
+        local l = id_at(g.lc.m.pl_slot, prow)
+        if slot_kind(g, mf, l) == KIND_INT then
+            return slot_var(l)
+        end
+    end
+    local v = place_val(g, mf, prow)
+    local t = tvar(g, "n")
+    table.insert(g.out.body, "    int64_t " .. t .. " = irrt_val_int(" .. v .. ");")
+    return t
+end
+
+-- compile.rs operand_f64 (an Int const widens with the C cast,
+-- rounding exactly like Rust's `as f64`).
+function op_f64(g, mf: int, orow: int): string
+    local k = id_at(g.lc.m.op_kind, orow)
+    if k == OP_CONST then
+        local ck = id_at(g.lc.m.op_ck, orow)
+        if ck == CK_FLOAT then
+            return float_hex(fd_at(g.lc.m.op_cf, orow))
+        end
+        if ck == CK_INT then
+            return "(double)" .. int_lit(id_at(g.lc.m.op_ci, orow))
+        end
+        return "0.0"
+    end
+    local prow = id_at(g.lc.m.op_place, orow)
+    if place_view(g, mf, prow) == PL_LOCAL then
+        local l = id_at(g.lc.m.pl_slot, prow)
+        if slot_kind(g, mf, l) == KIND_FLOAT then
+            return slot_var(l)
+        end
+    end
+    local v = place_val(g, mf, prow)
+    local t = tvar(g, "x")
+    table.insert(g.out.body, "    double " .. t .. " = irrt_val_float(" .. v .. ");")
+    return t
+end
+
+-- compile.rs operand_bool: non-bool constants have a compile-time
+-- truthiness (nil/false falsy, everything else truthy — 0 included).
+function op_bool(g, mf: int, orow: int): string
+    local k = id_at(g.lc.m.op_kind, orow)
+    if k == OP_CONST then
+        local ck = id_at(g.lc.m.op_ck, orow)
+        if ck == CK_BOOL then
+            return tostring(id_at(g.lc.m.op_cb, orow))
+        end
+        if ck == CK_NIL then
+            return "0"
+        end
+        return "1"
+    end
+    local prow = id_at(g.lc.m.op_place, orow)
+    if place_view(g, mf, prow) == PL_LOCAL then
+        local l = id_at(g.lc.m.pl_slot, prow)
+        if slot_kind(g, mf, l) == KIND_BOOL then
+            return slot_var(l)
+        end
+    end
+    local v = place_val(g, mf, prow)
+    local t = tvar(g, "b")
+    table.insert(g.out.body, "    bool " .. t .. " = irrt_val_bool(" .. v .. ");")
+    return t
+end
+
+-- The checked int-op C names (compile.rs's Rt table).
+function bin_i64_fn(op: int): string
+    if op == BIN_ADD then
+        return "irrt_add_i64"
+    end
+    if op == BIN_SUB then
+        return "irrt_sub_i64"
+    end
+    if op == BIN_MUL then
+        return "irrt_mul_i64"
+    end
+    if op == BIN_DIV then
+        return "irrt_div_i64"
+    end
+    if op == BIN_INT_DIV then
+        return "irrt_intdiv_i64"
+    end
+    return "irrt_rem_i64"
+end
+
+-- The boxed bin-op C names (RemI's boxed twin is irrt_bin_mod).
+function bin_boxed_fn(op: int): string
+    if op == BIN_ADD then
+        return "irrt_bin_add"
+    end
+    if op == BIN_SUB then
+        return "irrt_bin_sub"
+    end
+    if op == BIN_MUL then
+        return "irrt_bin_mul"
+    end
+    if op == BIN_DIV then
+        return "irrt_bin_div"
+    end
+    if op == BIN_INT_DIV then
+        return "irrt_bin_intdiv"
+    end
+    if op == BIN_MOD then
+        return "irrt_bin_mod"
+    end
+    return "irrt_bin_pow"
+end
+
+-- The ordering-comparison C names (eq/ne are special: NO site arg).
+function cmp_fn(op: int): string
+    if op == BIN_LT then
+        return "irrt_cmp_lt"
+    end
+    if op == BIN_GT then
+        return "irrt_cmp_gt"
+    end
+    if op == BIN_LE then
+        return "irrt_cmp_le"
+    end
+    return "irrt_cmp_ge"
+end
+
+-- The destination place's slot kind (KIND_BOXED when the place is
+-- not a local — the projection places never appear, but the guard
+-- keeps the fast paths honest).
+function place_kind_of(g, mf: int, prow: int): int
+    if place_view(g, mf, prow) ~= PL_LOCAL then
+        return KIND_BOXED
+    end
+    return slot_kind(g, mf, id_at(g.lc.m.pl_slot, prow))
+end
+
 -- The loud marker for kinds a layer has not implemented yet.
 function emit_unsupported(g, what: string)
     local msg = "cgen: " .. what .. " is not implemented in this layer"
@@ -780,12 +960,32 @@ function emit_stmt(g, mf: int, row: int)
         emit_call(g, mf, row)
         return
     end
+    if k == ST_BIN then
+        emit_bin(g, mf, row)
+        return
+    end
+    if k == ST_UN then
+        emit_un(g, mf, row)
+        return
+    end
+    if k == ST_CONCAT then
+        emit_concat(g, mf, row)
+        return
+    end
+    if k == ST_CMP then
+        emit_cmp(g, mf, row)
+        return
+    end
+    if k == ST_LEN then
+        emit_len(g, mf, row)
+        return
+    end
     if k == ST_DROP then
         emit_unsupported(g, "Drop")
         return
     end
-    if k == ST_BIN or k == ST_UN or k == ST_CONCAT or k == ST_CMP or k == ST_LEN or k == ST_DEEPCOPY then
-        emit_unsupported(g, "an expression statement")
+    if k == ST_DEEPCOPY then
+        emit_unsupported(g, "a deep-copy statement")
         return
     end
     if k == ST_GETFIELD or k == ST_GETINDEX or k == ST_SETFIELD or k == ST_SETINDEX then
@@ -797,6 +997,175 @@ function emit_stmt(g, mf: int, row: int)
         return
     end
     emit_unsupported(g, "statement kind " .. tostring(k))
+end
+
+-- ---------------------------------------------------------------------------
+-- Expression statements (compile.rs emit_stmt's Bin/Un/Concat/Cmp/
+-- Len arms)
+-- ---------------------------------------------------------------------------
+
+-- ST_BIN: the typed fast paths (compile.rs Bin). Int (never pow):
+-- the checked irrt_*_i64 ops; Float (add/sub/mul/div only): raw C
+-- arithmetic, IEEE-exact at -O1 (no fast-math flags anywhere); the
+-- rest — int pow, float intdiv/mod/pow, every mixed and boxed
+-- shape — through the boxed irrt_bin_* calls. Bin's operands are
+-- provably numbers, so no post-call release is needed (scalar Vals
+-- carry no refs — the compile.rs note).
+function emit_bin(g, mf: int, row: int)
+    local op = id_at(g.lc.m.st_op, row)
+    local site = stmt_site(g, row)
+    local prow = id_at(g.lc.m.st_place, row)
+    local kd = place_kind_of(g, mf, prow)
+    if kd == KIND_INT and op ~= BIN_POW then
+        local l = op_i64(g, mf, id_at(g.lc.m.st_lhs, row))
+        local r = op_i64(g, mf, id_at(g.lc.m.st_rhs, row))
+        table.insert(g.out.body, "    " .. slot_var(id_at(g.lc.m.pl_slot, prow)) ..
+             " = " .. bin_i64_fn(op) .. "(" .. l .. ", " .. r .. ", " ..
+             tostring(site) .. "u);")
+        return
+    end
+    if kd == KIND_FLOAT and (op == BIN_ADD or op == BIN_SUB or op == BIN_MUL or op == BIN_DIV) then
+        local l = op_f64(g, mf, id_at(g.lc.m.st_lhs, row))
+        local r = op_f64(g, mf, id_at(g.lc.m.st_rhs, row))
+        local sym = " + "
+        if op == BIN_SUB then
+            sym = " - "
+        elseif op == BIN_MUL then
+            sym = " * "
+        elseif op == BIN_DIV then
+            sym = " / "
+        end
+        table.insert(g.out.body, "    " .. slot_var(id_at(g.lc.m.pl_slot, prow)) ..
+             " = " .. l .. sym .. r .. ";")
+        return
+    end
+    local l = op_val(g, mf, id_at(g.lc.m.st_lhs, row))
+    local r = op_val(g, mf, id_at(g.lc.m.st_rhs, row))
+    local t = tvar(g, "t")
+    table.insert(g.out.body, "    Val " .. t .. " = {0};")
+    table.insert(g.out.body, "    " .. bin_boxed_fn(op) .. "(" .. l .. ", " .. r ..
+         ", &" .. t .. ", " .. tostring(site) .. "u);")
+    place_write(g, mf, prow, "&" .. t)
+end
+
+-- ST_UN: Neg on Int (checked) / Float (raw negation), Not on a Bool
+-- destination (v == 0 — the logical not; a bitwise complement of
+-- uint8 1 would read back as true), else the boxed not/neg — which
+-- only READ the operand, so the owned value is released after the
+-- call (the compile.rs fix).
+function emit_un(g, mf: int, row: int)
+    local op = id_at(g.lc.m.st_op, row)
+    local site = stmt_site(g, row)
+    local prow = id_at(g.lc.m.st_place, row)
+    local kd = place_kind_of(g, mf, prow)
+    if op == UN_NEG and kd == KIND_INT then
+        local v = op_i64(g, mf, id_at(g.lc.m.st_value, row))
+        table.insert(g.out.body, "    " .. slot_var(id_at(g.lc.m.pl_slot, prow)) ..
+             " = irrt_neg_i64(" .. v .. ", " .. tostring(site) .. "u);")
+        return
+    end
+    if op == UN_NEG and kd == KIND_FLOAT then
+        local v = op_f64(g, mf, id_at(g.lc.m.st_value, row))
+        table.insert(g.out.body, "    " .. slot_var(id_at(g.lc.m.pl_slot, prow)) ..
+             " = -(" .. v .. ");")
+        return
+    end
+    if op == UN_NOT and kd == KIND_BOOL then
+        local v = op_bool(g, mf, id_at(g.lc.m.st_value, row))
+        table.insert(g.out.body, "    " .. slot_var(id_at(g.lc.m.pl_slot, prow)) ..
+             " = (uint8_t)(" .. v .. " == 0);")
+        return
+    end
+    local v = op_val(g, mf, id_at(g.lc.m.st_value, row))
+    local t = tvar(g, "t")
+    table.insert(g.out.body, "    Val " .. t .. " = {0};")
+    if op == UN_NOT then
+        table.insert(g.out.body, "    irrt_not(" .. v .. ", &" .. t .. ");")
+    else
+        table.insert(g.out.body, "    irrt_neg(" .. v .. ", &" .. t .. ", " ..
+             tostring(site) .. "u);")
+    end
+    table.insert(g.out.body, "    irrt_release(" .. v .. ");")
+    place_write(g, mf, prow, "&" .. t)
+end
+
+-- ST_CONCAT: both operands owned, the call reads them and allocates
+-- the joined string — release after (the compile.rs fix).
+function emit_concat(g, mf: int, row: int)
+    local site = stmt_site(g, row)
+    local l = op_val(g, mf, id_at(g.lc.m.st_lhs, row))
+    local r = op_val(g, mf, id_at(g.lc.m.st_rhs, row))
+    local t = tvar(g, "t")
+    table.insert(g.out.body, "    Val " .. t .. " = {0};")
+    table.insert(g.out.body, "    irrt_concat(" .. l .. ", " .. r .. ", &" .. t ..
+         ", " .. tostring(site) .. "u);")
+    table.insert(g.out.body, "    irrt_release(" .. l .. ");")
+    table.insert(g.out.body, "    irrt_release(" .. r .. ");")
+    place_write(g, mf, id_at(g.lc.m.st_place, row), "&" .. t)
+end
+
+-- ST_CMP: eq/ne take no site; lt/gt/le/ge do. The operands are
+-- owned and the comparison only reads them — release after (the
+-- compile.rs fix: container == used to leak both operands to exit,
+-- IR0620). A Bool destination unboxes the result.
+function emit_cmp(g, mf: int, row: int)
+    local op = id_at(g.lc.m.st_op, row)
+    local site = stmt_site(g, row)
+    local l = op_val(g, mf, id_at(g.lc.m.st_lhs, row))
+    local r = op_val(g, mf, id_at(g.lc.m.st_rhs, row))
+    local t = tvar(g, "t")
+    table.insert(g.out.body, "    Val " .. t .. " = {0};")
+    if op == BIN_EQ then
+        table.insert(g.out.body, "    irrt_cmp_eq(" .. l .. ", " .. r .. ", &" .. t .. ");")
+    elseif op == BIN_NE then
+        table.insert(g.out.body, "    irrt_cmp_ne(" .. l .. ", " .. r .. ", &" .. t .. ");")
+    else
+        table.insert(g.out.body, "    " .. cmp_fn(op) .. "(" .. l .. ", " .. r ..
+             ", &" .. t .. ", " .. tostring(site) .. "u);")
+    end
+    table.insert(g.out.body, "    irrt_release(" .. l .. ");")
+    table.insert(g.out.body, "    irrt_release(" .. r .. ");")
+    local prow = id_at(g.lc.m.st_place, row)
+    if place_kind_of(g, mf, prow) == KIND_BOOL then
+        table.insert(g.out.body, "    " .. slot_var(id_at(g.lc.m.pl_slot, prow)) ..
+             " = irrt_val_bool(&" .. t .. ");")
+    else
+        place_write(g, mf, prow, "&" .. t)
+    end
+end
+
+-- ST_LEN: `#x` borrows — a place operand is read (no clone), a const
+-- operand is allocated fresh by op_val and released after the
+-- read-only call. An Int destination stores the raw i64; everything
+-- else boxes it.
+function emit_len(g, mf: int, row: int)
+    local site = stmt_site(g, row)
+    local orow = id_at(g.lc.m.st_value, row)
+    local p = op_place(g, orow)
+    local v
+    local owned = false
+    if p ~= 0 then
+        v = place_val(g, mf, p)
+    else
+        v = op_val(g, mf, orow)
+        owned = true
+    end
+    local n = tvar(g, "n")
+    table.insert(g.out.body, "    int64_t " .. n .. " = irrt_len(" .. v .. ", " ..
+         tostring(site) .. "u);")
+    if owned then
+        table.insert(g.out.body, "    irrt_release(" .. v .. ");")
+    end
+    local prow = id_at(g.lc.m.st_place, row)
+    if place_kind_of(g, mf, prow) == KIND_INT then
+        table.insert(g.out.body, "    " .. slot_var(id_at(g.lc.m.pl_slot, prow)) ..
+             " = " .. n .. ";")
+    else
+        local t = tvar(g, "t")
+        table.insert(g.out.body, "    Val " .. t .. " = {0};")
+        table.insert(g.out.body, "    irrt_val_from_int(" .. n .. ", &" .. t .. ");")
+        place_write(g, mf, prow, "&" .. t)
+    end
 end
 
 -- ---------------------------------------------------------------------------

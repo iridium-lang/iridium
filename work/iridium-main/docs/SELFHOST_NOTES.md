@@ -1944,3 +1944,37 @@ as the codegen-independent runtime pin). 16/16 stage5 tests green.
 For 5c's emitter: cgen.ir's Cmp/Concat/Un/Len arms (L2) emit the
 same post-call releases, arm for arm with the FIXED compile.rs —
 the C tier matches tree/MIR (exit 0), never a spurious IR0620.
+
+## Stage 5 slice 5c (layer 2): expressions — arithmetic, comparisons, concat, length
+
+The L2 emitter arms in compiler/cgen.ir, mirroring compile.rs
+statement for statement: ST_BIN (the Int fast path through the
+checked irrt_*_i64 ops — pow always boxed, because the language's ^
+yields float; the Float fast path as raw C + - * /, IEEE-exact at
+-O1; everything else through the boxed irrt_bin_*), ST_UN (checked
+int negation, raw float negation, the Bool `v == 0` logical not —
+a bitwise complement would read back as true — and the boxed
+not/neg), ST_CONCAT, ST_CMP (eq/ne take no site argument; a Bool
+destination unboxes through irrt_val_bool), and ST_LEN (`#` borrows:
+a place operand is read without a clone; a const operand is
+allocated fresh and released after the read-only call).
+
+The operand readers op_i64/op_f64/op_bool port compile.rs's
+operand_i64/operand_f64/operand_bool exactly: constants coerce
+(bool→0/1, nil→0, int↔float casts — the C casts round and saturate
+exactly like Rust's `as`), and a Copy/Move of an unboxed local loads
+the raw slot. The read-only-callee releases from the compile.rs fix
+land in the emitter arm for arm (Cmp releases both operands — the
+container == fix; Concat releases both; the boxed Not/Neg releases
+its operand; Len/DeepCopy release exactly the const-shaped
+operands). Bin is documented as release-free like its Rust twin:
+its operands are provably numbers.
+
+Corpus: tests/cgen/l2-*.ir (8 cases) through the full stage5c
+gauntlet — three-tier emitter text parity, the -Werror -pedantic
+compile, the four-way behavioral diff, and the ASan/UBSan leg now
+carrying a checked-arithmetic panic case (the IR0601 renderer under
+the sanitizers, exit 101 byte-identical). The strict typing the
+corpus surfaced while being written (and/or are bool-only, concat
+is string-only, ordering needs matching kinds, ^ is always float)
+is pinned by the cases themselves.

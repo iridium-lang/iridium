@@ -23,13 +23,20 @@
 //! differential — proving the comparison inspects real bytes, not
 //! just exit codes.
 //!
-//! The corpus is layered (l1-* now; later slices add l2-* … cases and
-//! widen the walk). L1 covers: constants of every kind (incl. the
-//! hex-float bit-exactness battery), string escaping, locals and
-//! globals, if/while/repeat control flow, break, and the print-family
-//! builtins — everything the L1 emitter arms implement; programs
-//! needing later layers hit the loud `cgen: … not implemented in this
-//! layer` abort instead of a silent wrong answer.
+//! The corpus is layered (l1-*/l2-* now; later slices add l3-* …
+//! cases and widen the walk). L1 covers: constants of every kind
+//! (incl. the hex-float bit-exactness battery), string escaping,
+//! locals and globals, if/while/repeat control flow, break, and the
+//! print-family builtins. L2 covers: the arithmetic fast paths
+//! (checked int ops, raw float arithmetic, floor-div/mod sign
+//! tables, i64::MIN edges), the checked-arith panic paths through
+//! the C renderer (IR0601 overflow, IR0602 divide-by-zero — exact
+//! spans and exit 101), all six comparisons (eq/ne without a site
+//! argument; string ordering; 1 == 1.0 cross-kind), concat chains,
+//! # on strings (code-point lengths), the typed not/neg unaries, and
+//! bool-typed and/or short-circuiting. Programs needing later
+//! layers hit the loud `cgen: … not implemented in this layer`
+//! abort instead of a silent wrong answer.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -155,15 +162,13 @@ impl CgenHome {
             .unwrap()
             .filter_map(|e| Some(e.ok()?.path()))
             .filter(|p| {
+                let n = p.file_name().unwrap().to_string_lossy().into_owned();
                 p.extension().and_then(|e| e.to_str()) == Some("ir")
-                    && p.file_name()
-                        .unwrap()
-                        .to_string_lossy()
-                        .starts_with("l1-")
+                    && (n.starts_with("l1-") || n.starts_with("l2-"))
             })
             .collect();
         v.sort();
-        assert!(!v.is_empty(), "no l1-* corpus cases found");
+        assert!(!v.is_empty(), "no l1-*/l2-* corpus cases found");
         v
     }
 
@@ -381,15 +386,18 @@ fn l1_emitter_parity_and_tier_differential() {
     }
 }
 
-/// ASan/UBSan transparency on a representative case (the most
-/// control flow): the sanitized build must behave identically.
+/// ASan/UBSan transparency on representative cases (the most
+/// control flow; and an L2 checked-arithmetic panic — the renderer
+/// and exit path under the sanitizers): the sanitized builds must
+/// behave identically to the oracle.
 #[test]
 fn l1_asan_ubsan_leg() {
     let home = CgenHome::get();
+    for name in ["l1-flow.ir", "l2-arith-panic.ir"] {
     let case = home
         .dir
-        .join("corpus/l1-flow.ir");
-    assert!(case.is_file(), "l1-flow.ir missing from the corpus");
+        .join(format!("corpus/{name}"));
+    assert!(case.is_file(), "{name} missing from the corpus");
     let text = home.emit("tree", &case);
     assert_eq!(text.code, 0, "driver failed: {}", text.stderr);
     let exe = home.dir.join(format!("irr_c_asan_{}", std::process::id()));
@@ -407,9 +415,21 @@ fn l1_asan_ubsan_leg() {
             .arg(&case)
             .current_dir(&home.dir),
     );
-    assert_eq!(run.code, oracle.code, "ASan exit differs");
-    assert_eq!(run.stdout, oracle.stdout, "ASan stdout differs");
-    assert!(run.stderr.is_empty(), "ASan run was not clean:\n{}", run.stderr);
+    assert_eq!(run.code, oracle.code, "{name}: ASan exit differs");
+    assert_eq!(run.stdout, oracle.stdout, "{name}: ASan stdout differs");
+    assert_eq!(
+        norm_stderr(&run.stderr),
+        norm_stderr(&oracle.stderr),
+        "{name}: ASan stderr differs"
+    );
+    // the panic case legitimately renders IR0601 to stderr; a clean
+    // run must print NO sanitizer noise at all
+    assert!(
+        !run.stderr.contains("AddressSanitizer") && !run.stderr.contains("runtime error:"),
+        "{name}: sanitizer noise:\n{}",
+        run.stderr
+    );
+    }
 }
 
 /// Mutation check, emitter direction: patch compiler/cgen.ir in a
