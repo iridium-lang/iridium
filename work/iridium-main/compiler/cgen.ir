@@ -1,0 +1,1455 @@
+-- cgen.ir — the C backend (Stage 5, slice 5c).
+--
+-- A consumer of the self-hosted MIR arena (compiler/mir.ir), exactly
+-- the way compiler/miran.ir is: no new MIR passes, no AST walks. The
+-- entry point takes the LOWERING CONTEXT mir.ir's lower_program
+-- returns plus the main file's source text and produces the whole
+-- generated C file as a line array (the parser.ir dlines convention:
+-- line_count / line_at read it back; returning the array hands the
+-- caller a reference, not a move).
+--
+-- The output targets rt/runtime.c's irrt_* ABI — the same surface
+-- crates/ir-codegen/src/compile.rs lowers Cranelift calls to — so the
+-- emitter is an arm-for-arm translation of compile.rs's lowering
+-- decisions with C text instead of builder instructions:
+--
+--   * one C function per MIR fn, uniform (argc, argv, ret) pointer
+--     ABI; prologue = irrt_check_depth(IRR_FNNAME_i, len, decl_site),
+--     then the arity check (nparams > 0), then irrt_depth_enter();
+--     epilogue = reverse-order irrt_release of every boxed slot,
+--     irrt_depth_exit(), *ret = rv;
+--   * the main chunk is emitted from its EXECUTION view: Place::Local
+--     rows with slot < n_globals are treated as the global store at
+--     emission time (ir-mir's lower::main_for_execution is a pure
+--     place rewrite; the arena rows are never mutated — the view here
+--     mirrors place_view below);
+--   * every checked operation is an irrt_* call with the interned
+--     site id as a plain argument;
+--   * data symbols exactly as sites.rs emits them: IRR_SRC
+--     (NUL-terminated), IRR_SITES (packed LE (file,lo,hi) bytes),
+--     IRR_N_SITES, IRR_KEYS, IRR_KEYS_PTRS, IRR_N_KEYS, IRR_FNNAME_<i>
+--     — plus IRR_STR_<i> string constants in first-use order;
+--   * irr_dispatch = a switch over the user fn ids (the chunk is not
+--     callable as a value), and main() stores irr_argc/irr_argv and
+--     runs irr_boot(1) (debug parity: leak tracking on) on a 512 MB
+--     stack pthread — `ir run`'s big-stack thread, so IRR_MAX_DEPTH
+--     budgets that overflow the default 8 MB stack behave like the
+--     interpreter tiers, not like a bare native frame chain.
+--
+-- Float constants are C99 hex float literals (exact bits everywhere —
+-- a plain C11 compiler may round a decimal literal to a NEIGHBOR
+-- (C11 6.4.4.2: "the larger or smaller representable value
+-- immediately adjacent", implementation-defined); hex constants are
+-- exact). The bits are recovered by pure arithmetic: normalize the
+-- value into [1,2) by exact power-of-two scaling, peel the integer
+-- bit, then 13 hex fraction digits (each ×16 step is exact).
+-- 0/-0.0/inf/NaN have special forms.
+--
+-- Moveck discipline (mir.ir's rule): a BARE field read of the context
+-- record — a binding or a single-level call argument — moves that
+-- field, and a whole-context use later in the same block errors. So
+-- the context nests everything one level deep (out / st / env / lc)
+-- and every access is a two-level projection (g.out.body,
+-- g.lc.m.st_kind), which never moves — whole-g helper calls stay
+-- legal everywhere.
+--
+-- Layer status (slice 5c builds this file up layer by layer; every
+-- layer is committed green):
+--   L1: values, constants (nil/bool/int/float/str/func), Assign,
+--       the print-family builtin calls, Use, blocks (goto/branch/
+--       return/abort), prologue/epilogue, data symbols, dispatch,
+--       main shim, the emission-time globals rewrite.
+--   L2: Bin/Un/Cmp/Concat/Len with the typed fast paths.
+--   L3: user calls (borrow-vs-consume), Drop, move poisoning.
+--   L4: Array/Record constructors, Get/SetField, Get/SetIndex,
+--       DeepCopy, the std surface.
+-- Statement or place shapes a layer has not implemented emit a loud
+-- irrt_abort call (reached only by programs no earlier layer was
+-- expected to pass). Place::Field / Place::Index rows are such a
+-- shape forever: the front end materializes every field/index read
+-- into a temp through GetField/GetIndex statements (mir.ir's
+-- b_expr_to_place), so projection places never appear in the arena —
+-- compile.rs's place_ptr arms for them are equally dead. If a future
+-- front end ever produces one, the loud abort fires instead of a
+-- silent wrong answer.
+
+local TY = require("./ty")
+
+-- ---------------------------------------------------------------------------
+-- Mirrored kind tables (compiler/mir.ir; pinned by tests/stage4.rs)
+-- ---------------------------------------------------------------------------
+
+ST_ASSIGN = 1
+ST_GETFIELD = 2
+ST_GETINDEX = 3
+ST_SETFIELD = 4
+ST_SETINDEX = 5
+ST_BIN = 6
+ST_UN = 7
+ST_CONCAT = 8
+ST_CMP = 9
+ST_DEEPCOPY = 10
+ST_ARRAY = 11
+ST_RECORD = 12
+ST_LEN = 13
+ST_DROP = 14
+ST_CALL = 15
+ST_USE = 16
+
+PL_LOCAL = 1
+PL_GLOBAL = 2
+PL_FIELD = 3
+PL_INDEX = 4
+
+OP_COPY = 1
+OP_MOVE = 2
+OP_CONST = 3
+
+CK_NIL = 1
+CK_BOOL = 2
+CK_INT = 3
+CK_FLOAT = 4
+CK_STR = 5
+CK_FUNC = 6
+
+CL_FUNC = 1
+CL_BUILTIN = 2
+CL_STD = 3
+
+TM_GOTO = 1
+TM_BRANCH = 2
+TM_RETURN = 3
+TM_ABORT = 4
+
+-- The builtin ids the ANALYZER's RK_BUILTIN carries (analyze.ir's
+-- B_* table, 1..6) — that is what st_callee holds for CL_BUILTIN
+-- (the .ir MIR arena keeps the analyzer numbering; the Rust MIR's
+-- Callee::Builtin enum is 0-based but never crosses into the arena).
+B_PRINT = 1
+B_TOSTRING = 2
+B_TONUMBER = 3
+B_COPY = 4
+B_TYPEOF = 5
+B_ITER = 6
+
+-- The ty kinds that get unboxed slots (compile.rs slot_kind).
+KIND_INT = 1
+KIND_FLOAT = 2
+KIND_BOOL = 3
+KIND_BOXED = 4
+
+-- The ty kinds (compiler/ty.ir's K_* table).
+K_INT = 1
+K_FLOAT = 2
+K_BOOL = 3
+
+-- The dummy span's file id (ir-span Span::dummy: FileId(u32::MAX)).
+local DUMMY_FILE = 4294967295
+
+-- ---------------------------------------------------------------------------
+-- Small readers (mir.ir's conventions: nil holes read as 0 / "" /
+-- 0.0 / false)
+-- ---------------------------------------------------------------------------
+
+function id_at(xs: int[], i: int): int
+    local v = xs[i]
+    if v ~= nil then
+        return v
+    end
+    return 0
+end
+
+function sd_at(xs: string[], i: int): string
+    local v = xs[i]
+    if v ~= nil then
+        return v
+    end
+    return ""
+end
+
+function fd_at(xs: float[], i: int): float
+    local v = xs[i]
+    if v ~= nil then
+        return v
+    end
+    return 0.0
+end
+
+function bd_at(xs: bool[], i: int): bool
+    local v = xs[i]
+    if v ~= nil then
+        return v
+    end
+    return false
+end
+
+-- ---------------------------------------------------------------------------
+-- Literals
+-- ---------------------------------------------------------------------------
+
+local HEXD = "0123456789abcdef"
+
+-- One hex digit as a string (a top-level function, not a `local
+-- function`: local-function bodies do not see file-scope locals
+-- declared before them — the front end's hoisting rule). The
+-- nil-check funnel is the house convention for string indexing.
+function hd(x: int): string
+    local c = HEXD[x]
+    if c ~= nil then
+        return c
+    end
+    return ""
+end
+
+-- An i64 as a C integer literal. i64::MIN has no positive decimal
+-- form in C (9223372036854775808 overflows long long, and -Werror
+-- rejects the unsigned fallback), so it gets the classic
+-- (min + 1 - 1) spelling.
+function int_lit(x: int): string
+    if x < -9223372036854775807 then
+        return "(-9223372036854775807LL - 1)"
+    end
+    return tostring(x)
+end
+
+-- Float → C99 hex float literal (exact bits; see the header note).
+function float_hex(f: float): string
+    local t = tostring(f)
+    if t == "inf" then
+        return "(double)INFINITY"
+    end
+    if t == "-inf" then
+        return "-(double)INFINITY"
+    end
+    if t == "NaN" then
+        return "(double)NAN"
+    end
+    if f == 0.0 then
+        -- -0.0 is visible through division: 1/-0.0 is -inf (float
+        -- division is unchecked IEEE — only int division panics)
+        if (1.0 / f) < 0.0 then
+            return "-0x0p+0"
+        end
+        return "0x0p+0"
+    end
+    local neg = f < 0.0
+    local m = f
+    if neg then
+        m = -m
+    end
+    -- normalize into [1,2): exact power-of-two scaling (subnormals
+    -- included — ×2 of a subnormal stays exact until it normalizes)
+    local e = 0
+    while m >= 2.0 do
+        m = m / 2.0
+        e += 1
+    end
+    while m < 1.0 do
+        m = m * 2.0
+        e -= 1
+    end
+    -- peel the integer bit (always 1 — the "0x1." prefix), then 13
+    -- hex fraction digits: each ×16 is exact, the digit and the
+    -- subtraction are exact (the fraction bits never round). d stays
+    -- an int without any float→int cast (none exists in the
+    -- language): count the unit subtractions, at most 15, each exact
+    m = m - 1.0
+    local digits = ""
+    local i = 1
+    while i <= 13 do
+        m = m * 16.0
+        local d = 0
+        while m >= 1.0 do
+            m = m - 1.0
+            d += 1
+        end
+        digits = digits .. hd(d + 1)
+        i += 1
+    end
+    local es = "+"
+    if e < 0 then
+        es = "-"
+        e = -e
+    end
+    local out = "0x1." .. digits .. "p" .. es .. tostring(e)
+    if neg then
+        return "-" .. out
+    end
+    return out
+end
+
+-- ---------------------------------------------------------------------------
+-- C text helpers
+-- ---------------------------------------------------------------------------
+
+-- A byte value as a 3-digit octal escape.
+function oct3(b: int): string
+    return "\\" .. hd(b // 64 + 1) .. hd((b // 8) % 8 + 1) .. hd(b % 8 + 1)
+end
+
+-- One code point of a string (1-based, code-point indexing) as a C
+-- string fragment: printable ASCII passes through (minus the
+-- C-special bytes), everything else becomes octal escapes. Non-ASCII
+-- code points become their UTF-8 bytes, each escaped.
+function c_cp_frag(cp: int): string
+    if cp == 0x22 then
+        return "\\\""
+    end
+    if cp == 0x5C then
+        return "\\\\"
+    end
+    if cp == 0x3F then
+        return "\\?"
+    end
+    if cp == 0x0A then
+        return "\\n"
+    end
+    if cp == 0x0D then
+        return "\\r"
+    end
+    if cp == 0x09 then
+        return "\\t"
+    end
+    if cp >= 0x20 and cp <= 0x7E then
+        return string.char(cp)
+    end
+    if cp < 0x80 then
+        return oct3(cp)
+    end
+    -- multi-byte UTF-8: encode, then escape each byte octally
+    if cp < 0x800 then
+        return oct3(0xC0 + cp // 64) .. oct3(0x80 + cp % 64)
+    end
+    if cp < 0x10000 then
+        return oct3(0xE0 + cp // 4096) ..
+            oct3(0x80 + (cp // 64) % 64) .. oct3(0x80 + cp % 64)
+    end
+    return oct3(0xF0 + cp // 262144) ..
+        oct3(0x80 + (cp // 4096) % 64) ..
+        oct3(0x80 + (cp // 64) % 64) .. oct3(0x80 + cp % 64)
+end
+
+-- A whole string as the BODY of a C string literal (no quotes).
+function c_str_body(s: string): string
+    local out = ""
+    local cps = string.codepoints(s)
+    local i = 1
+    local n = #cps
+    while i <= n do
+        out = out .. c_cp_frag(id_at(cps, i))
+        i += 1
+    end
+    return out
+end
+
+-- A whole string as a C string literal (quotes included).
+function c_str_lit(s: string): string
+    return "\"" .. c_str_body(s) .. "\""
+end
+
+-- A code point's UTF-8 bytes as an int array (1..4 entries).
+function cp_bytes(cp: int): int[]
+    if cp < 0x80 then
+        return { cp }
+    end
+    if cp < 0x800 then
+        return { 0xC0 + cp // 64, 0x80 + cp % 64 }
+    end
+    if cp < 0x10000 then
+        return { 0xE0 + cp // 4096, 0x80 + (cp // 64) % 64, 0x80 + cp % 64 }
+    end
+    return { 0xF0 + cp // 262144, 0x80 + (cp // 4096) % 64,
+             0x80 + (cp // 64) % 64, 0x80 + cp % 64 }
+end
+
+-- ---------------------------------------------------------------------------
+-- The emitter context
+-- ---------------------------------------------------------------------------
+
+function new_ctx(lc, src: string)
+    local g = {
+        -- the lowering context (read through chains only: g.lc.m.X,
+        -- g.lc.an.X — the moveck rule in the header note)
+        lc = lc,
+        -- mutable emission state
+        env = {
+            src = src,
+            nt = 0,                       -- per-fn temp counter
+            lab_used = { },               -- per-fn: goto targets
+            lab_exit_used = false,
+            chain_heads = { },            -- per-fn stmt chains
+            chain_next = { },
+        },
+        -- output line arrays (the file is assembled from these)
+        out = {
+            head = { },                   -- preamble + data symbols
+            body = { },                   -- fn bodies
+            tail = { },                   -- dispatch + main shim
+        },
+        -- interning stores
+        st = {
+            -- sites: (file, lo, hi) → id, first-use order, bucketed
+            -- by lo (mir.ir's declb pattern)
+            site_file = { }, site_lo = { }, site_hi = { },
+            site_head = { }, site_next = { },
+            -- record field names (first-use order)
+            keys = { },
+            -- string constants (first-use order, deduped by value)
+            strs = { },
+            -- abort messages (first-use order, deduped by value)
+            aborts = { },
+        },
+    }
+    return g
+end
+
+-- Intern a span (compile.rs Sites::intern: dedup by (file, lo, hi),
+-- first-use order). The dummy shape (u32::MAX, 0, 0) is a legal key.
+-- The RETURNED id is 0-based (== the IRR_SITES index — the bucket
+-- rows stay 1-based internally, and 0 remains the chain sentinel).
+function site_intern(g, file: int, lo: int, hi: int): int
+    local h = lo + 1
+    local row = id_at(g.st.site_head, h)
+    while row ~= 0 do
+        if id_at(g.st.site_file, row) == file and id_at(g.st.site_hi, row) == hi then
+            return row - 1
+        end
+        row = id_at(g.st.site_next, row)
+    end
+    local nrow = #g.st.site_file + 1
+    table.insert(g.st.site_file, file)
+    table.insert(g.st.site_lo, lo)
+    table.insert(g.st.site_hi, hi)
+    -- site_next grows in lockstep with the rows (one per intern);
+    -- site_head is the bucket array indexed by lo + 1 — grown to h
+    -- before the in-range index-assign (the analyze.ir declb pattern)
+    table.insert(g.st.site_next, id_at(g.st.site_head, h))
+    while #g.st.site_head < h do
+        table.insert(g.st.site_head, 0)
+    end
+    g.st.site_head[h] = nrow
+    return nrow - 1
+end
+
+-- The stmt's span as a site id.
+function stmt_site(g, row: int): int
+    return site_intern(g, id_at(g.lc.m.st_file, row), id_at(g.lc.m.st_lo, row),
+                       id_at(g.lc.m.st_hi, row))
+end
+
+-- A local slot's decl span as a site id (compile.rs slot_site reads
+-- the fn's own local_spans[l], dummy when the row is missing).
+function slot_site(g, mf: int, l: int): int
+    if l >= id_at(g.lc.m.mf_slot_count, mf) then
+        return site_intern(g, DUMMY_FILE, 0, 0)
+    end
+    local srow = id_at(g.lc.m.mf_slot_start, mf) + l
+    return site_intern(g, id_at(g.lc.m.sl_file, srow), id_at(g.lc.m.sl_lo, srow),
+                       id_at(g.lc.m.sl_hi, srow))
+end
+
+-- The site a Place::Global access in fn `mf` reports: compile.rs
+-- reads the CURRENT fn's local_spans.get(i) — the main chunk's rows
+-- ARE the globals (their decl spans), while a function body's
+-- local_spans almost never reaches that far and reads the dummy.
+function site_for_global(g, mf: int, i: int): int
+    return slot_site(g, mf, i)
+end
+
+-- Intern a record field name (Sites::intern_key: first-use order).
+function key_intern(g, name: string): int
+    local i = 1
+    local n = #g.st.keys
+    while i <= n do
+        if sd_at(g.st.keys, i) == name then
+            return i
+        end
+        i += 1
+    end
+    table.insert(g.st.keys, name)
+    return #g.st.keys
+end
+
+-- Intern a string constant (first-use order, deduped by value).
+function str_intern(g, s: string): int
+    local i = 1
+    local n = #g.st.strs
+    while i <= n do
+        if sd_at(g.st.strs, i) == s then
+            return i
+        end
+        i += 1
+    end
+    table.insert(g.st.strs, s)
+    return #g.st.strs
+end
+
+-- Intern an abort message (first-use order, deduped by value; the
+-- symbol name is IRR_ABORT_<i> — Rust's hash_str naming is a dedup
+-- device, not an ABI).
+function abort_intern(g, msg: string): int
+    local i = 1
+    local n = #g.st.aborts
+    while i <= n do
+        if sd_at(g.st.aborts, i) == msg then
+            return i
+        end
+        i += 1
+    end
+    table.insert(g.st.aborts, msg)
+    return #g.st.aborts
+end
+
+-- ---------------------------------------------------------------------------
+-- Slots
+-- ---------------------------------------------------------------------------
+
+-- compile.rs slot_kind: Int→i64, Float→f64, Bool→i8, else the 16-byte
+-- Val. Slot ids are 0-based within the fn; rows are 1-based globals.
+function slot_kind(g, mf: int, l: int): int
+    if l >= id_at(g.lc.m.mf_slot_count, mf) then
+        return KIND_BOXED
+    end
+    local srow = id_at(g.lc.m.mf_slot_start, mf) + l
+    local ty = id_at(g.lc.m.sl_ty, srow)
+    if ty == 0 then
+        return KIND_BOXED
+    end
+    local k = TY.ty_kind_of(g.lc.an.t, ty)
+    if k == K_INT then
+        return KIND_INT
+    end
+    if k == K_FLOAT then
+        return KIND_FLOAT
+    end
+    if k == K_BOOL then
+        return KIND_BOOL
+    end
+    return KIND_BOXED
+end
+
+function kind_c_ty(k: int): string
+    if k == KIND_INT then
+        return "int64_t"
+    end
+    if k == KIND_FLOAT then
+        return "double"
+    end
+    if k == KIND_BOOL then
+        return "uint8_t"
+    end
+    return "Val"
+end
+
+-- The C variable name of slot l.
+function slot_var(l: int): string
+    return "v" .. tostring(l)
+end
+
+-- A fresh temp name.
+function tvar(g, pfx: string): string
+    g.env.nt += 1
+    return pfx .. tostring(g.env.nt)
+end
+
+-- ---------------------------------------------------------------------------
+-- Places (compile.rs place_ptr / write_place)
+-- ---------------------------------------------------------------------------
+
+-- The number of chunk globals (Rust MirProgram.n_globals = the
+-- analyzer's global rows, which lower_chunk turns into main's slots).
+function n_globals(g): int
+    return #g.lc.an.glob_name
+end
+
+-- The emission-time main_for_execution rewrite: in the main chunk a
+-- Local place with slot < n_globals IS the global store entry. This
+-- reports the VIEW kind of a place row without mutating the arena.
+function place_view(g, mf: int, prow: int): int
+    local k = id_at(g.lc.m.pl_kind, prow)
+    if k == PL_LOCAL and mf == g.lc.m.main_fn then
+        if id_at(g.lc.m.pl_slot, prow) < n_globals(g) then
+            return PL_GLOBAL
+        end
+    end
+    return k
+end
+
+-- Read a place into a fresh temp; returns the C expression (a Val*)
+-- holding it. Semantics exactly compile.rs place_ptr: locals give a
+-- BORROWED value (read_slot validates moved), globals gget (borrowed
+-- by the caller — the store keeps its ref).
+function place_val(g, mf: int, prow: int): string
+    local k = place_view(g, mf, prow)
+    if k == PL_LOCAL then
+        local l = id_at(g.lc.m.pl_slot, prow)
+        local kd = slot_kind(g, mf, l)
+        if kd == KIND_BOXED then
+            local t = tvar(g, "t")
+            table.insert(g.out.body, "    Val " .. t .. " = " .. slot_var(l) .. ";")
+            table.insert(g.out.body, "    irrt_read_slot(&" .. t .. ", &" .. t ..
+                ", " .. tostring(slot_site(g, mf, l)) .. "u);")
+            return "&" .. t
+        end
+        if kd == KIND_INT then
+            local t = tvar(g, "t")
+            table.insert(g.out.body, "    Val " .. t .. " = {0};")
+            table.insert(g.out.body, "    irrt_val_from_int(" .. slot_var(l) ..
+                ", &" .. t .. ");")
+            return "&" .. t
+        end
+        if kd == KIND_FLOAT then
+            local t = tvar(g, "t")
+            table.insert(g.out.body, "    Val " .. t .. " = {0};")
+            table.insert(g.out.body, "    irrt_val_from_float(" .. slot_var(l) ..
+                ", &" .. t .. ");")
+            return "&" .. t
+        end
+        local t = tvar(g, "t")
+        table.insert(g.out.body, "    Val " .. t .. " = irrt_val_from_bool(" ..
+            slot_var(l) .. ");")
+        return "&" .. t
+    end
+    if k == PL_GLOBAL then
+        local i = id_at(g.lc.m.pl_slot, prow)
+        local t = tvar(g, "t")
+        table.insert(g.out.body, "    Val " .. t .. " = {0};")
+        table.insert(g.out.body, "    irrt_gget(" .. tostring(i) .. ", &" .. t ..
+            ", " .. tostring(site_for_global(g, mf, i)) .. "u);")
+        return "&" .. t
+    end
+    -- PL_FIELD / PL_INDEX: the front end materializes every
+    -- projection through GetField/GetIndex statements, so a
+    -- projection PLACE row is unreachable (see the header note)
+    table.insert(g.out.body, "    irrt_abort(\"cgen: projection place rows \" ..")
+    table.insert(g.out.body, "        \"are unreachable (the front end materializes them)\", 88u, 0u);")
+    return "NULL"
+end
+
+-- Write the Val at `src` (a Val* expression) into a place. The ref
+-- (if any) transfers to the destination (compile.rs write_place).
+function place_write(g, mf: int, prow: int, src: string)
+    local k = place_view(g, mf, prow)
+    if k == PL_GLOBAL then
+        table.insert(g.out.body, "    irrt_gset(" ..
+            tostring(id_at(g.lc.m.pl_slot, prow)) .. ", " .. src .. ");")
+        return
+    end
+    -- PL_LOCAL after the rewrite
+    local l = id_at(g.lc.m.pl_slot, prow)
+    local kd = slot_kind(g, mf, l)
+    if kd == KIND_BOXED then
+        table.insert(g.out.body, "    irrt_release(&" .. slot_var(l) .. ");")
+        table.insert(g.out.body, "    " .. slot_var(l) .. " = *" .. src .. ";")
+        return
+    end
+    if kd == KIND_INT then
+        table.insert(g.out.body, "    " .. slot_var(l) .. " = irrt_val_int(" .. src .. ");")
+        return
+    end
+    if kd == KIND_FLOAT then
+        table.insert(g.out.body, "    " .. slot_var(l) .. " = irrt_val_float(" .. src .. ");")
+        return
+    end
+    table.insert(g.out.body, "    " .. slot_var(l) .. " = irrt_val_bool(" .. src .. ");")
+end
+
+-- ---------------------------------------------------------------------------
+-- Operands (compile.rs operand_ptr / operand_i64 / operand_f64 /
+-- operand_bool)
+-- ---------------------------------------------------------------------------
+
+-- The operand's place row (0 when it has none — consts).
+function op_place(g, orow: int): int
+    local k = id_at(g.lc.m.op_kind, orow)
+    if k == OP_CONST then
+        return 0
+    end
+    return id_at(g.lc.m.op_place, orow)
+end
+
+-- Evaluate an operand into a fresh temp; returns a C expression (a
+-- Val*) holding an OWNED value (+1 for heap values): consts allocate
+-- fresh, Copy retains, Move transfers (poisoning the source).
+function op_val(g, mf: int, orow: int): string
+    local k = id_at(g.lc.m.op_kind, orow)
+    if k == OP_CONST then
+        local ck = id_at(g.lc.m.op_ck, orow)
+        if ck == CK_NIL then
+            local t = tvar(g, "t")
+            table.insert(g.out.body, "    Val " .. t .. " = {0};")
+            return "&" .. t
+        end
+        if ck == CK_BOOL then
+            local t = tvar(g, "t")
+            table.insert(g.out.body, "    Val " .. t .. " = irrt_val_from_bool(" ..
+                tostring(id_at(g.lc.m.op_cb, orow)) .. ");")
+            return "&" .. t
+        end
+        if ck == CK_INT then
+            local t = tvar(g, "t")
+            table.insert(g.out.body, "    Val " .. t .. " = {0};")
+            table.insert(g.out.body, "    irrt_val_from_int(" ..
+                int_lit(id_at(g.lc.m.op_ci, orow)) .. ", &" .. t .. ");")
+            return "&" .. t
+        end
+        if ck == CK_FLOAT then
+            local t = tvar(g, "t")
+            table.insert(g.out.body, "    Val " .. t .. " = {0};")
+            table.insert(g.out.body, "    irrt_val_from_float(" ..
+                float_hex(fd_at(g.lc.m.op_cf, orow)) .. ", &" .. t .. ");")
+            return "&" .. t
+        end
+        if ck == CK_STR then
+            local si = str_intern(g, sd_at(g.lc.m.op_cs, orow))
+            local t = tvar(g, "t")
+            table.insert(g.out.body, "    Val " .. t .. " = {0};")
+            table.insert(g.out.body, "    irrt_str_const(IRR_STR_" .. tostring(si - 1) ..
+                ", sizeof IRR_STR_" .. tostring(si - 1) .. " - 1, &" .. t .. ");")
+            return "&" .. t
+        end
+        -- CK_FUNC
+        local t = tvar(g, "t")
+        table.insert(g.out.body, "    Val " .. t .. " = {0};")
+        table.insert(g.out.body, "    irrt_val_from_func(" ..
+            int_lit(id_at(g.lc.m.op_ci, orow)) .. ", &" .. t .. ");")
+        return "&" .. t
+    end
+    local prow = id_at(g.lc.m.op_place, orow)
+    if k == OP_COPY then
+        local b = place_val(g, mf, prow)
+        local t = tvar(g, "t")
+        table.insert(g.out.body, "    Val " .. t .. " = {0};")
+        table.insert(g.out.body, "    irrt_clone(" .. b .. ", &" .. t .. ");")
+        return "&" .. t
+    end
+    -- OP_MOVE: the field/index arms poison through the consumer's
+    -- set_field/set_index; only the local/global moves poison here
+    local vk = place_view(g, mf, prow)
+    if vk == PL_GLOBAL then
+        local b = place_val(g, mf, prow)
+        local owned = tvar(g, "t")
+        table.insert(g.out.body, "    Val " .. owned .. " = {0};")
+        table.insert(g.out.body, "    irrt_clone(" .. b .. ", &" .. owned .. ");")
+        local i = id_at(g.lc.m.pl_slot, prow)
+        local moved = tvar(g, "t")
+        table.insert(g.out.body, "    Val " .. moved .. " = {0};")
+        table.insert(g.out.body, "    irrt_val_moved(" ..
+            tostring(site_for_global(g, mf, i)) .. "u, &" .. moved .. ");")
+        table.insert(g.out.body, "    irrt_gset(" .. tostring(i) .. ", &" .. moved .. ");")
+        return "&" .. owned
+    end
+    if vk == PL_LOCAL then
+        local l = id_at(g.lc.m.pl_slot, prow)
+        local b = place_val(g, mf, prow)
+        if slot_kind(g, mf, l) == KIND_BOXED then
+            table.insert(g.out.body, "    irrt_val_moved(" ..
+                tostring(slot_site(g, mf, l)) .. "u, &" .. slot_var(l) .. ");")
+        end
+        return b
+    end
+    -- field/index move: the +1 ref the place read produced transfers
+    return place_val(g, mf, prow)
+end
+
+-- ---------------------------------------------------------------------------
+-- Statements (compile.rs emit_stmt, arm for arm)
+-- ---------------------------------------------------------------------------
+
+-- The loud marker for kinds a layer has not implemented yet.
+function emit_unsupported(g, what: string)
+    local msg = "cgen: " .. what .. " is not implemented in this layer"
+    table.insert(g.out.body, "    /* cgen layer marker: " .. what .. " */")
+    table.insert(g.out.body, "    irrt_abort(\"" .. c_str_body(msg) ..
+        "\", " .. tostring(#msg) .. "u, 0u);")
+end
+
+function emit_stmt(g, mf: int, row: int)
+    local k = id_at(g.lc.m.st_kind, row)
+    if k == ST_ASSIGN then
+        local v = op_val(g, mf, id_at(g.lc.m.st_value, row))
+        place_write(g, mf, id_at(g.lc.m.st_place, row), v)
+        return
+    end
+    if k == ST_USE then
+        local v = op_val(g, mf, id_at(g.lc.m.st_value, row))
+        table.insert(g.out.body, "    irrt_release(" .. v .. ");")
+        return
+    end
+    if k == ST_CALL then
+        emit_call(g, mf, row)
+        return
+    end
+    if k == ST_DROP then
+        emit_unsupported(g, "Drop")
+        return
+    end
+    if k == ST_BIN or k == ST_UN or k == ST_CONCAT or k == ST_CMP or k == ST_LEN or k == ST_DEEPCOPY then
+        emit_unsupported(g, "an expression statement")
+        return
+    end
+    if k == ST_GETFIELD or k == ST_GETINDEX or k == ST_SETFIELD or k == ST_SETINDEX then
+        emit_unsupported(g, "a field/index statement")
+        return
+    end
+    if k == ST_ARRAY or k == ST_RECORD then
+        emit_unsupported(g, "a constructor statement")
+        return
+    end
+    emit_unsupported(g, "statement kind " .. tostring(k))
+end
+
+-- ---------------------------------------------------------------------------
+-- Calls (compile.rs emit_call)
+-- ---------------------------------------------------------------------------
+
+-- Collect an operand list (an ol chain) into an array of operand rows,
+-- in chain order.
+function ol_ops(g, head: int): int[]
+    local out: int[] = { }
+    local node = head
+    while node ~= 0 do
+        table.insert(out, id_at(g.lc.m.ol_op, node))
+        node = id_at(g.lc.m.ol_next, node)
+    end
+    return out
+end
+
+-- The argv buffer fill for a call. `borrow` selects compile.rs's
+-- rule: borrowing callees read places (no clone), consuming callees
+-- take owned values (operand_ptr). Emits the buffer decl + fill and
+-- returns the buffer's C name.
+function call_argv(g, mf: int, ops: int[], borrow: bool): string
+    local n = #ops
+    local buf = tvar(g, "a")
+    local cap = n
+    if cap < 1 then
+        cap = 1
+    end
+    table.insert(g.out.body, "    Val " .. buf .. "[" .. tostring(cap) .. "];")
+    local i = 1
+    while i <= n do
+        local o = id_at(ops, i)
+        local v
+        if borrow then
+            local p = op_place(g, o)
+            if p ~= 0 then
+                v = place_val(g, mf, p)
+            else
+                v = op_val(g, mf, o)
+            end
+        else
+            v = op_val(g, mf, o)
+        end
+        table.insert(g.out.body, "    " .. buf .. "[" .. tostring(i - 1) .. "] = *" .. v .. ";")
+        i += 1
+    end
+    return buf
+end
+
+function emit_call(g, mf: int, row: int)
+    local site = stmt_site(g, row)
+    local ops = ol_ops(g, id_at(g.lc.m.st_items, row))
+    local ck = id_at(g.lc.m.st_calleep, row)
+    local callee = id_at(g.lc.m.st_callee, row)
+    local place = id_at(g.lc.m.st_place, row)
+
+    if ck == CL_BUILTIN then
+        if callee == B_PRINT then
+            local buf = call_argv(g, mf, ops, false)
+            table.insert(g.out.body, "    irrt_print(" .. buf .. ", " ..
+                tostring(#ops) .. "u);")
+            local t = tvar(g, "t")
+            table.insert(g.out.body, "    Val " .. t .. " = {0};")
+            place_write(g, mf, place, "&" .. t)
+            return
+        end
+        if callee == B_TOSTRING then
+            local buf = call_argv(g, mf, ops, true)
+            local t = tvar(g, "t")
+            table.insert(g.out.body, "    Val " .. t .. " = {0};")
+            table.insert(g.out.body, "    irrt_tostring(" .. buf .. ", &" .. t .. ");")
+            place_write(g, mf, place, "&" .. t)
+            return
+        end
+        if callee == B_TONUMBER then
+            local buf = call_argv(g, mf, ops, true)
+            local t = tvar(g, "t")
+            table.insert(g.out.body, "    Val " .. t .. " = {0};")
+            table.insert(g.out.body, "    irrt_tonumber(" .. buf .. ", &" .. t .. ");")
+            place_write(g, mf, place, "&" .. t)
+            return
+        end
+        if callee == B_TYPEOF then
+            local buf = call_argv(g, mf, ops, true)
+            local t = tvar(g, "t")
+            table.insert(g.out.body, "    Val " .. t .. " = {0};")
+            table.insert(g.out.body, "    irrt_typeof(" .. buf .. ", &" .. t .. ");")
+            place_write(g, mf, place, "&" .. t)
+            return
+        end
+        if callee == B_ITER then
+            local buf = call_argv(g, mf, ops, true)
+            local t = tvar(g, "t")
+            table.insert(g.out.body, "    Val " .. t .. " = {0};")
+            table.insert(g.out.body, "    irrt_ipairs(" .. buf .. ", &" .. t .. ", " ..
+                tostring(site) .. "u);")
+            place_write(g, mf, place, "&" .. t)
+            return
+        end
+        -- B_COPY: no argv buffer at all — a pure borrow of the single
+        -- argument's place, then irrt_deep_copy
+        local arg0 = id_at(ops, 1)
+        local p = 0
+        if arg0 ~= 0 then
+            p = op_place(g, arg0)
+        end
+        local b
+        if p ~= 0 then
+            b = place_val(g, mf, p)
+        else
+            b = op_val(g, mf, arg0)
+        end
+        local t = tvar(g, "t")
+        table.insert(g.out.body, "    Val " .. t .. " = {0};")
+        table.insert(g.out.body, "    irrt_deep_copy(" .. b .. ", &" .. t .. ", " ..
+            tostring(site) .. "u);")
+        place_write(g, mf, place, "&" .. t)
+        return
+    end
+    if ck == CL_STD then
+        emit_unsupported(g, "std calls")
+        return
+    end
+    emit_unsupported(g, "user function calls")
+end
+
+-- ---------------------------------------------------------------------------
+-- Blocks and terms (compile.rs's body-block loop)
+-- ---------------------------------------------------------------------------
+
+-- Pre-scan the fn's terms: which block labels some goto/branch
+-- targets, and whether Lexit is referenced. An untargeted label would
+-- trip -Wunused-label (-Wall) — the emitter gives each one a
+-- provably-dead reference (`argc` is always the exact param count ≥ 0
+-- once the arity check has passed, so `argc == -1` never fires).
+function mark_labels(g, mf: int, first: int, nblk: int)
+    local b = 0
+    while b < nblk do
+        g.env.lab_used[b + 1] = false
+        b += 1
+    end
+    g.env.lab_exit_used = false
+    b = 0
+    while b < nblk do
+        local row = first + b
+        local t = id_at(g.lc.m.bk_term, row)
+        if t == TM_GOTO then
+            g.env.lab_used[id_at(g.lc.m.bk_goto, row) + 1] = true
+        elseif t == TM_BRANCH then
+            g.env.lab_used[id_at(g.lc.m.bk_then, row) + 1] = true
+            g.env.lab_used[id_at(g.lc.m.bk_else, row) + 1] = true
+        else
+            -- Return jumps to Lexit; Abort's emitted form carries a
+            -- dead `goto Lexit` after the call
+            g.env.lab_exit_used = true
+        end
+        b += 1
+    end
+end
+
+-- The label line for block b (with the dead reference when needed).
+function block_label(g, b: int)
+    if not bd_at(g.env.lab_used, b + 1) then
+        table.insert(g.out.body, "    if (argc == -1) { goto L" .. tostring(b) .. "; }")
+    end
+    table.insert(g.out.body, "  L" .. tostring(b) .. ":;")
+end
+
+function emit_term(g, mf: int, row: int)
+    local k = id_at(g.lc.m.bk_term, row)
+    if k == TM_GOTO then
+        table.insert(g.out.body, "    goto L" .. tostring(id_at(g.lc.m.bk_goto, row)) .. ";")
+        return
+    end
+    if k == TM_BRANCH then
+        local c = op_val(g, mf, id_at(g.lc.m.bk_cond, row))
+        local t = tvar(g, "c")
+        table.insert(g.out.body, "    bool " .. t .. " = irrt_truthy(" .. c .. ");")
+        table.insert(g.out.body, "    irrt_release(" .. c .. ");")
+        table.insert(g.out.body, "    if (" .. t .. ") { goto L" ..
+            tostring(id_at(g.lc.m.bk_then, row)) .. "; }")
+        table.insert(g.out.body, "    goto L" .. tostring(id_at(g.lc.m.bk_else, row)) .. ";")
+        return
+    end
+    if k == TM_RETURN then
+        local r = id_at(g.lc.m.bk_ret, row)
+        if r ~= 0 then
+            local v = op_val(g, mf, r)
+            table.insert(g.out.body, "    rv = *" .. v .. ";")
+        else
+            table.insert(g.out.body, "    rv = (Val){0};")
+        end
+        table.insert(g.out.body, "    goto Lexit;")
+        return
+    end
+    -- TM_ABORT: irrt_abort never returns; the .ir arena carries no
+    -- abort span (the front end never lowers one — Rust's Term::Abort
+    -- has no producer), so the site is the dummy. The trailing goto
+    -- keeps the C control flow closed like compile.rs's jump.
+    local ai = abort_intern(g, sd_at(g.lc.m.bk_abort, row))
+    table.insert(g.out.body, "    irrt_abort(IRR_ABORT_" .. tostring(ai - 1) ..
+        ", sizeof IRR_ABORT_" .. tostring(ai - 1) .. " - 1, " ..
+        tostring(site_intern(g, DUMMY_FILE, 0, 0)) .. "u);")
+    table.insert(g.out.body, "    goto Lexit;")
+end
+
+-- ---------------------------------------------------------------------------
+-- Functions
+-- ---------------------------------------------------------------------------
+
+-- The C name of mf row `mf` (compile.rs: irrf_{funcs index}; the
+-- chunk — the last mf row, mf_fid 0 — is irr_main).
+function fn_c_name(g, mf: int): string
+    if id_at(g.lc.m.mf_fid, mf) == 0 then
+        return "irr_main"
+    end
+    return "irrf_" .. tostring(id_at(g.lc.m.mf_fid, mf) - 1)
+end
+
+-- The fn-name symbol index (funcs index; the chunk is included, like
+-- compile.rs's IRR_FNNAME_{idx} — the .ir arena's mf row order IS the
+-- Rust funcs order: lower_program appends the chunk last).
+function fn_name_idx(g, mf: int): int
+    return mf - 1
+end
+
+-- The decl site (compile.rs mir_span_of: the first local's span, or
+-- the dummy).
+function fn_decl_site(g, mf: int): int
+    if id_at(g.lc.m.mf_slot_count, mf) == 0 then
+        return site_intern(g, DUMMY_FILE, 0, 0)
+    end
+    return slot_site(g, mf, 0)
+end
+
+-- Build the per-fn statement chains once (heads per block + next
+-- links), cached on the ctx: the st rows are grouped by (st_fn,
+-- st_blk) in row order, so one walk threads them.
+function build_chains(g, mf: int)
+    local heads: int[] = { }
+    local tails: int[] = { }
+    local nxt: int[] = { }
+    local i = 1
+    local n = #g.lc.m.st_fn
+    while i <= n do
+        if id_at(g.lc.m.st_fn, i) == mf then
+            local b = id_at(g.lc.m.st_blk, i) + 1
+            while #heads < b do
+                table.insert(heads, 0)
+                table.insert(tails, 0)
+            end
+            if id_at(heads, b) == 0 then
+                heads[b] = i
+            else
+                -- nxt is keyed by ABSOLUTE st row: grow to the key
+                -- first (rows arrive in order, so this is one insert)
+                local key = id_at(tails, b)
+                while #nxt < key do
+                    table.insert(nxt, 0)
+                end
+                nxt[key] = i
+            end
+            tails[b] = i
+        end
+        i += 1
+    end
+    g.env.chain_heads = heads
+    g.env.chain_next = nxt
+end
+
+-- One mf row → the lines of one C function.
+function emit_fn(g, mf: int)
+    -- whole-g calls FIRST (the moveck rule: a write through a
+    -- projection moves the intermediate record, and a whole-g use
+    -- later in the same block errors — so every helper that needs g
+    -- runs before the first g.env/g.out write of this block)
+    build_chains(g, mf)
+    local cname = fn_c_name(g, mf)
+    local ds = fn_decl_site(g, mf)
+    local name_idx = fn_name_idx(g, mf)
+    local is_main = id_at(g.lc.m.mf_fid, mf) == 0
+    local nparams = id_at(g.lc.m.mf_nparams, mf)
+    local nslots = id_at(g.lc.m.mf_slot_count, mf)
+    local nglob = 0
+    if is_main then
+        nglob = n_globals(g)
+    end
+    local first = id_at(g.lc.m.mf_blk_start, mf)
+    local nblk = id_at(g.lc.m.mf_blk_count, mf)
+    mark_labels(g, mf, first, nblk)
+
+    g.env.nt = 0
+    table.insert(g.out.body, "")
+    table.insert(g.out.body, "/* " .. sd_at(g.lc.m.mf_name, mf) .. " */")
+    -- irr_main is extern (runtime.h declares it; irr_boot calls it);
+    -- the user fns are static (this TU's dispatch is their only
+    -- caller, and a static irr_main would trip -Wunused-function)
+    local linkage = "static void "
+    if is_main then
+        linkage = "void "
+    end
+    table.insert(g.out.body, linkage .. cname ..
+        "(const int32_t argc, const Val *argv, Val *ret) {")
+
+    -- slot declarations; the main chunk's global slots never exist in
+    -- the frame (every access went through the store — the execution
+    -- view). Declarations with initializers = compile.rs's explicit
+    -- zeroing pass.
+    local l = 0
+    while l < nslots do
+        if not (is_main and l < nglob) then
+            local kd = slot_kind(g, mf, l)
+            local v = slot_var(l)
+            if kd == KIND_INT then
+                table.insert(g.out.body, "    int64_t " .. v .. " = 0;")
+            elseif kd == KIND_FLOAT then
+                table.insert(g.out.body, "    double " .. v .. " = 0.0;")
+            elseif kd == KIND_BOOL then
+                table.insert(g.out.body, "    uint8_t " .. v .. " = 0;")
+            else
+                table.insert(g.out.body, "    Val " .. v .. " = {0};")
+            end
+        end
+        l += 1
+    end
+    table.insert(g.out.body, "    Val rv = {0};")
+    if nparams == 0 then
+        table.insert(g.out.body, "    (void)argc;")
+        table.insert(g.out.body, "    (void)argv;")
+    end
+
+    -- prologue: depth check (decl site), then arity, then depth enter
+    -- (compile.rs's order — depth first, matching the interpreter)
+    local name_idx = fn_name_idx(g, mf)
+    local name_ref = "IRR_FNNAME_" .. tostring(name_idx)
+    local ds = fn_decl_site(g, mf)
+    local name_len = #sd_at(g.lc.m.mf_name, mf)
+    table.insert(g.out.body, "    irrt_check_depth(" .. name_ref .. ", " ..
+        tostring(name_len) .. "u, " .. tostring(ds) .. "u);")
+    if nparams > 0 then
+        table.insert(g.out.body, "    if (argc != " .. tostring(nparams) .. ") {")
+        table.insert(g.out.body, "        irrt_check_arity(" .. name_ref .. ", " ..
+            tostring(name_len) .. "u, " .. tostring(nparams) ..
+            "u, argc, " .. tostring(ds) .. "u);")
+        table.insert(g.out.body, "    }")
+    end
+    table.insert(g.out.body, "    irrt_depth_enter();")
+
+    -- params unpack (refs transfer); the main chunk has none. Param
+    -- slot ids are always 0..nparams-1 (the lowering's invariant).
+    if not is_main then
+        local i = 0
+        while i < nparams do
+            local kd = slot_kind(g, mf, i)
+            local v = slot_var(i)
+            if kd == KIND_BOXED then
+                table.insert(g.out.body, "    " .. v .. " = argv[" .. tostring(i) .. "];")
+            elseif kd == KIND_INT then
+                table.insert(g.out.body, "    " .. v .. " = irrt_val_int(&argv[" ..
+                    tostring(i) .. "]);")
+            elseif kd == KIND_FLOAT then
+                table.insert(g.out.body, "    " .. v .. " = irrt_val_float(&argv[" ..
+                    tostring(i) .. "]);")
+            else
+                table.insert(g.out.body, "    " .. v .. " = irrt_val_bool(&argv[" ..
+                    tostring(i) .. "]);")
+            end
+            i += 1
+        end
+    end
+
+    -- the main chunk sizes the global store up front
+    if is_main and nglob > 0 then
+        table.insert(g.out.body, "    irrt_galloc(" .. tostring(nglob) .. "u);")
+    end
+
+    -- body blocks: the stmt chain per block, then the term
+    local b = 0
+    while b < nblk do
+        block_label(g, b)
+        local s = id_at(g.env.chain_heads, b + 1)
+        while s ~= 0 do
+            emit_stmt(g, mf, s)
+            s = id_at(g.env.chain_next, s)
+        end
+        emit_term(g, mf, first + b)
+        b += 1
+    end
+
+    -- exit: reverse-order release of boxed slots, depth exit, ret
+    if not g.env.lab_exit_used then
+        table.insert(g.out.body, "    if (argc == -1) { goto Lexit; }")
+    end
+    table.insert(g.out.body, "  Lexit:;")
+    l = nslots - 1
+    while l >= 0 do
+        if not (is_main and l < nglob) then
+            if slot_kind(g, mf, l) == KIND_BOXED then
+                table.insert(g.out.body, "    irrt_release(&" .. slot_var(l) .. ");")
+            end
+        end
+        l -= 1
+    end
+    table.insert(g.out.body, "    irrt_depth_exit();")
+    table.insert(g.out.body, "    *ret = rv;")
+    table.insert(g.out.body, "}")
+end
+
+-- ---------------------------------------------------------------------------
+-- Program assembly
+-- ---------------------------------------------------------------------------
+
+function cgen_program(lc, src: string): string[]
+    local g = new_ctx(lc, src)
+
+    -- function bodies first (they intern sites/keys/strs as they go)
+    local f = 1
+    local nf = #g.lc.m.mf_name
+    while f <= nf do
+        emit_fn(g, f)
+        f += 1
+    end
+
+    -- the preamble + data symbols
+    emit_preamble(g)
+
+    -- dispatch + the main shim
+    emit_dispatch(g)
+    emit_main_shim(g)
+
+    -- assemble
+    local out: string[] = { }
+    local i = 1
+    local n = #g.out.head
+    while i <= n do
+        table.insert(out, sd_at(g.out.head, i))
+        i += 1
+    end
+    i = 1
+    n = #g.out.body
+    while i <= n do
+        table.insert(out, sd_at(g.out.body, i))
+        i += 1
+    end
+    i = 1
+    n = #g.out.tail
+    while i <= n do
+        table.insert(out, sd_at(g.out.tail, i))
+        i += 1
+    end
+    return out
+end
+
+function emit_preamble(g)
+    table.insert(g.out.head, "/* generated by the Iridium C backend (compiler/cgen.ir) */")
+    table.insert(g.out.head, "#include \"runtime.h\"")
+    table.insert(g.out.head, "#include <pthread.h>")
+    table.insert(g.out.head, "")
+
+    -- fn-name symbols (every mf row, in row order = funcs order)
+    local f = 1
+    local nf = #g.lc.m.mf_name
+    while f <= nf do
+        table.insert(g.out.head, "static const char IRR_FNNAME_" .. tostring(f - 1) ..
+            "[] = " .. c_str_lit(sd_at(g.lc.m.mf_name, f)) .. ";")
+        f += 1
+    end
+    table.insert(g.out.head, "")
+
+    -- string constants (first-use order)
+    local i = 1
+    local n = #g.st.strs
+    while i <= n do
+        table.insert(g.out.head, "static const char IRR_STR_" .. tostring(i - 1) ..
+            "[] = " .. c_str_lit(sd_at(g.st.strs, i)) .. ";")
+        i += 1
+    end
+    if n > 0 then
+        table.insert(g.out.head, "")
+    end
+
+    -- abort message constants (first-use order)
+    i = 1
+    n = #g.st.aborts
+    while i <= n do
+        table.insert(g.out.head, "static const char IRR_ABORT_" .. tostring(i - 1) ..
+            "[] = " .. c_str_lit(sd_at(g.st.aborts, i)) .. ";")
+        i += 1
+    end
+    if n > 0 then
+        table.insert(g.out.head, "")
+    end
+
+    -- the site table: packed LE (file, lo, hi) byte triples. At least
+    -- one row always exists (every fn interns its decl site), but the
+    -- guard keeps the literal valid C for a hypothetical empty table.
+    table.insert(g.out.head, "const unsigned char IRR_SITES[] = {")
+    i = 1
+    n = #g.st.site_file
+    if n == 0 then
+        table.insert(g.out.head, "    0,")
+    end
+    while i <= n do
+        table.insert(g.out.head, "    " .. u32bytes(id_at(g.st.site_file, i)) .. ", " ..
+            u32bytes(id_at(g.st.site_lo, i)) .. ", " ..
+            u32bytes(id_at(g.st.site_hi, i)) .. ",")
+        i += 1
+    end
+    table.insert(g.out.head, "};")
+    table.insert(g.out.head, "const uint64_t IRR_N_SITES = " .. tostring(n) .. "u;")
+    table.insert(g.out.head, "")
+
+    -- interned record field names. IRR_KEYS_PTRS needs a nonzero
+    -- length (a zero-length array is not ISO C), so an empty key set
+    -- emits one slot the runtime never reads (IRR_N_KEYS is 0).
+    table.insert(g.out.head, "const char IRR_KEYS[] = " .. keys_literal(g) .. ";")
+    local nptr = #g.st.keys
+    if nptr < 1 then
+        nptr = 1
+    end
+    table.insert(g.out.head, "IrStr *IRR_KEYS_PTRS[" .. tostring(nptr) .. "];")
+    table.insert(g.out.head, "const uint64_t IRR_N_KEYS = " ..
+        tostring(#g.st.keys) .. "u;")
+    table.insert(g.out.head, "")
+
+    -- the source text, hex-escaped, NUL-terminated
+    table.insert(g.out.head, "const unsigned char IRR_SRC[] = {")
+    local cps = string.codepoints(g.env.src)
+    local line = "    "
+    local cnt = 0
+    i = 1
+    n = #cps
+    while i <= n do
+        local cp = id_at(cps, i)
+        local bytes = cp_bytes(cp)
+        local j = 1
+        local bn = #bytes
+        while j <= bn do
+            local by = id_at(bytes, j)
+            line = line .. "0x" .. hd(by // 16 + 1) .. hd(by % 16 + 1) .. ","
+            cnt += 1
+            if cnt == 16 then
+                table.insert(g.out.head, line)
+                line = "    "
+                cnt = 0
+            end
+            j += 1
+        end
+        i += 1
+    end
+    if cnt > 0 then
+        table.insert(g.out.head, line)
+    end
+    table.insert(g.out.head, "    0x00,")
+    table.insert(g.out.head, "};")
+    table.insert(g.out.head, "")
+end
+
+-- One u32 as four LE byte literals.
+function u32bytes(x: int): string
+    return "0x" .. hd(x % 256 // 16 + 1) .. hd(x % 256 % 16 + 1) ..
+        ",0x" .. hd((x // 256) % 256 // 16 + 1) .. hd((x // 256) % 256 % 16 + 1) ..
+        ",0x" .. hd((x // 65536) % 256 // 16 + 1) .. hd((x // 65536) % 256 % 16 + 1) ..
+        ",0x" .. hd((x // 16777216) % 256 // 16 + 1) .. hd((x // 16777216) % 256 % 16 + 1)
+end
+
+-- The interned key names as one C literal ("name\0name\0...").
+function keys_literal(g): string
+    local out = "\""
+    local i = 1
+    local n = #g.st.keys
+    while i <= n do
+        out = out .. c_str_body(sd_at(g.st.keys, i)) .. "\\000"
+        i += 1
+    end
+    return out .. "\""
+end
+
+function emit_dispatch(g)
+    table.insert(g.out.tail, "")
+    table.insert(g.out.tail, "void irr_dispatch(int64_t fid, int32_t argc, const Val *argv, Val *ret) {")
+    -- a program with no user fns has only the default arm: keep the
+    -- parameters used for -Werror=unused-parameter ((void) on a used
+    -- parameter is harmless)
+    table.insert(g.out.tail, "    (void)argc;")
+    table.insert(g.out.tail, "    (void)argv;")
+    table.insert(g.out.tail, "    (void)ret;")
+    table.insert(g.out.tail, "    switch (fid) {")
+    local f = 1
+    local nf = #g.lc.m.mf_name
+    while f <= nf do
+        local fid = id_at(g.lc.m.mf_fid, f)
+        if fid ~= 0 then
+            table.insert(g.out.tail, "    case " .. tostring(fid - 1) .. ": " ..
+                fn_c_name(g, f) .. "(argc, argv, ret); return;")
+        end
+        f += 1
+    end
+    table.insert(g.out.tail, "    default: return;")
+    table.insert(g.out.tail, "    }")
+    table.insert(g.out.tail, "}")
+end
+
+-- The main shim: publish the process arguments for os.args, then run
+-- irr_boot (leak tracking on — `ir build`'s debug default) on a
+-- 512 MB stack thread, `ir run`'s big-stack parity (IRR_MAX_DEPTH
+-- budgets beyond the default 8 MB stack behave like the interpreter
+-- tiers).
+function emit_main_shim(g)
+    table.insert(g.out.tail, "")
+    table.insert(g.out.tail, "int irr_argc = 0;")
+    table.insert(g.out.tail, "char **irr_argv = NULL;")
+    table.insert(g.out.tail, "")
+    table.insert(g.out.tail, "static void *irr_boot_thunk(void *track) {")
+    table.insert(g.out.tail, "    return (void *)(intptr_t)irr_boot(track != NULL);")
+    table.insert(g.out.tail, "}")
+    table.insert(g.out.tail, "")
+    table.insert(g.out.tail, "int main(int argc, char **argv) {")
+    table.insert(g.out.tail, "    pthread_attr_t attr;")
+    table.insert(g.out.tail, "    pthread_t th;")
+    table.insert(g.out.tail, "    void *code = NULL;")
+    table.insert(g.out.tail, "    irr_argc = argc;")
+    table.insert(g.out.tail, "    irr_argv = argv;")
+    table.insert(g.out.tail, "    if (pthread_attr_init(&attr) != 0) {")
+    table.insert(g.out.tail, "        return 101;")
+    table.insert(g.out.tail, "    }")
+    table.insert(g.out.tail, "    if (pthread_attr_setstacksize(&attr, (size_t)512 * 1024 * 1024) != 0) {")
+    table.insert(g.out.tail, "        return 101;")
+    table.insert(g.out.tail, "    }")
+    table.insert(g.out.tail, "    if (pthread_create(&th, &attr, irr_boot_thunk, (void *)(intptr_t)1) != 0) {")
+    table.insert(g.out.tail, "        return 101;")
+    table.insert(g.out.tail, "    }")
+    table.insert(g.out.tail, "    (void)pthread_attr_destroy(&attr);")
+    table.insert(g.out.tail, "    if (pthread_join(th, &code) != 0) {")
+    table.insert(g.out.tail, "        return 101;")
+    table.insert(g.out.tail, "    }")
+    table.insert(g.out.tail, "    return (int)(intptr_t)code;")
+    table.insert(g.out.tail, "}")
+end
+
+-- ---------------------------------------------------------------------------
+-- Exports (top-level functions; the dlines convention)
+-- ---------------------------------------------------------------------------
+
+function line_count(lines: string[]): int
+    return #lines
+end
+
+function line_at(lines: string[], i: int): string
+    local v = lines[i]
+    if v ~= nil then
+        return v
+    end
+    return ""
+end

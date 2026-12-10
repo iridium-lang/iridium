@@ -1,3 +1,22 @@
+## [Unreleased] — Stage 5, slice 5c (layer 1): the C emitter end to end
+
+compiler/cgen.ir — the C backend as a consumer of the self-hosted
+MIR arena, translating compile.rs's lowering decisions arm for arm
+into C against rt/runtime.c's irrt_* ABI (prologue/epilogue, the
+emission-time main_for_execution view, site/key/str interning, the
+sites.rs data symbols, dispatch, and a big-stack-pthread main shim
+running irr_boot(1)). Plus cgen-driver.ir (the compile half of the
+future irc build: whole front end, then emission to stdout) and
+tests/stage5c.rs — three-tier emitter text parity, the
+-Werror -pedantic compile, the four-way behavioral differential
+(C vs tree/MIR/native), an ASan/UBSan leg, and both mutation
+directions. Two front-end bugs found by the differential and fixed
+with regressions: repeat-until's branch arms were swapped in BOTH
+lowerings (Rust + .ir; only the tree tier was right — the corpus
+had no repeat loop), and mir.ir's temp slots carried file 0 instead
+of Rust's Span::dummy() (u32::MAX), which the site table exposed
+through a temp-only function's depth-check site.
+
 ## [Unreleased] — Stage 5, slice 5b (verification pass): the fail_moved_element driver fix
 
 The session-continuation verification run (fresh toolchain, sandbox

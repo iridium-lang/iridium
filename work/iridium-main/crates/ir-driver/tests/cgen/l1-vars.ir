@@ -1,0 +1,12 @@
+g = 5
+local x = 10
+local y = 2.5
+local b = true
+print(g, x, y, b)
+x = x
+g = 20
+print(g)
+print(x)
+local f = 1.5
+f = f
+print(f)

@@ -1,0 +1,103 @@
+-- cgen-driver.ir — Stage 5 (slice 5c) C emission driver.
+--
+--   usage: cgen-driver FILE
+--
+-- The compile half of `irc build`: reads FILE, runs the WHOLE
+-- self-hosted front end (lexer, parser, module expansion, the 4a–4d
+-- analysis, the 4f moveck/mode passes, the 4e lowering and all four
+-- MIR analyses — exactly check-driver's pipeline and gates), and on
+-- a fully clean program lowers to MIR and emits the complete C
+-- translation unit (compiler/cgen.ir, targeting rt/runtime.c's
+-- irrt_* ABI) to stdout, one line per print. A program with any
+-- diagnostic renders it to stderr and exits 1 — there is no C text
+-- for a rejected program (the build wrapper surfaces the check
+-- diagnostics unchanged, like `ir build`).
+--
+-- os.exit avoids the exit-time leak report on the native tier (the
+-- driver is a compiler: its arenas are intentionally alive at exit;
+-- print flushes per line on every tier, so the output ordering is
+-- unaffected).
+--
+-- Divergence from the Rust CLI (never reached through the harness,
+-- which only feeds readable files): an unreadable file prints
+-- "error: cannot read <path>" without the OS error detail, and exits
+-- 2 — the parse-driver convention.
+
+local P = require("./compiler/parser")
+local AN = require("./compiler/analyze")
+local M = require("./compiler/modules")
+local MIR = require("./compiler/mir")
+local MIRAN = require("./compiler/miran")
+local CG = require("./compiler/cgen")
+local span = require("./compiler/span")
+local diag = require("./compiler/diag")
+
+local args = os.args()
+local path = args[1]
+if path == nil then
+    io.stderr("usage: cgen-driver FILE\n")
+    os.exit(2)
+end
+local src = io.read_file(path)
+if src == nil then
+    io.stderr("error: cannot read " .. path .. "\n")
+    os.exit(2)
+end
+
+local sm = span.smap_new()
+local id = span.smap_load(sm, path, src)
+local p = P.parse(id, src)
+
+-- diagnostics so far: lex, then parse (every lexer/parser diagnostic
+-- is error-level, so "any diagnostic" gates the module expansion
+-- exactly like the CLI's non-warning check).
+local diags = P.make_diags(p)
+
+-- module expansion: only on a clean front end, between parse and
+-- analysis (the CLI's order).
+if #diags == 0 then
+    local l = M.new_expander(p, sm, M.path_parent(path))
+    local d = M.expand(l)
+    if d ~= nil then
+        table.insert(diags, d)
+    end
+end
+
+local an = AN.new_analyzer(p)
+AN.analyze(an, p)
+local adiags = AN.make_diags(an)
+local j = 1
+local an_n = #adiags
+while j <= an_n do
+    local d = adiags[j]
+    if d ~= nil then
+        table.insert(diags, d)
+    end
+    j += 1
+end
+
+-- the MIR analyses run ONLY on a clean front end (the CLI's gate —
+-- lowering assumes a valid HIR), their diagnostics appended after
+-- every HIR one. The emitted C exists only for a fully clean program.
+if #diags == 0 then
+    local lc = MIR.lower_program(an, p)
+    local mds = MIRAN.analyze(lc)
+    local k = 1
+    local mn = #mds
+    while k <= mn do
+        table.insert(diags, mds[k])
+        k += 1
+    end
+    if #diags == 0 then
+        local lines = CG.cgen_program(lc, src)
+        local i = 1
+        local n = CG.line_count(lines)
+        while i <= n do
+            print(CG.line_at(lines, i))
+            i += 1
+        end
+        os.exit(0)
+    end
+end
+io.stderr(diag.render_all(diags, sm))
+os.exit(1)

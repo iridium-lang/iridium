@@ -1030,7 +1030,13 @@ function slots_temp(c, b, ty: int): int
     table.insert(m.sl_name, "t" .. tostring(idx))
     table.insert(m.sl_owning, 0)
     table.insert(m.sl_ty, ty)
-    table.insert(m.sl_file, 0)
+    -- Rust's Slots::temp pushes Span::dummy() — file u32::MAX, not
+    -- file 0. The dummy file id is what the panic renderer treats as
+    -- "no snippet" (a (0, 0, 0) span would render line 1 of file 0);
+    -- Stage 5c's site table exposed the difference (found while
+    -- wiring compiler/cgen.ir — the decl-site/depth-check site of a
+    -- temp-only function).
+    table.insert(m.sl_file, 4294967295)
     table.insert(m.sl_lo, 0)
     table.insert(m.sl_hi, 0)
     return idx
@@ -1824,7 +1830,10 @@ function b_stmt(c, b, s: int)
         end
         b_switch_to(c, b, cond_blk)
         local cnd = b_expr_borrow(c, b, cond)
-        b_seal(c, b, "branch", body_blk, cnd, exit, 0)
+        -- `repeat body until cond` EXITS when cond is true: then =
+        -- exit, else = the body (the arms were swapped before — see
+        -- lower.rs's Repeat note; found by Stage 5c's C backend)
+        b_seal(c, b, "branch", exit, cnd, body_blk, 0)
         table.remove(b.lp_body_scope, #b.lp_body_scope)
         table.remove(b.lp_iterated, #b.lp_iterated)
         table.remove(b.lp_brk, #b.lp_brk)

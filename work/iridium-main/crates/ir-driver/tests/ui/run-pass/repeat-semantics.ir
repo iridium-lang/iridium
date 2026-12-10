@@ -1,0 +1,21 @@
+-- repeat-until exits when the condition is true (the tree tier's
+-- semantics; pinned after the MIR lowering's then/else arms were
+-- found swapped by Stage 5c's C-backend differential).
+local n = 0
+repeat
+    n += 1
+    print("iter", n)
+until n >= 3
+
+repeat
+    print("once")
+until true
+
+local i = 0
+repeat
+    i += 1
+    if i == 2 then
+        break
+    end
+until false
+print("i", i)

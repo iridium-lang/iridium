@@ -1823,3 +1823,73 @@ the plan's (b) statement table spells out the drop protocols per
 place kind — the emitter must generate val_moved for element/field/
 global drops and drop+copy-back for slot drops, and the protocol
 battery now pins both shapes ASan-clean.
+
+## Stage 5 slice 5c (layer 1): the C emitter end to end
+
+compiler/cgen.ir (1,470 lines) + crates/ir-driver/tests/selfhost/
+cgen-driver.ir + tests/stage5c.rs + the tests/cgen/ corpus. The
+emitter consumes the self-hosted MIR arena exactly the way miran.ir
+does (no new passes, no AST walks) and translates compile.rs's
+lowering decisions arm for arm into C text against rt/runtime.c's
+irrt_* ABI: one C function per MIR fn with the (argc, argv, ret)
+pointer ABI, check_depth/arity/depth_enter prologue, reverse-order
+slot-release epilogue, the emission-time main_for_execution view
+(place_view — the arena rows are never mutated), first-use-order
+site/key/str/abort interning, the sites.rs data symbols (IRR_SRC/
+IRR_SITES/IRR_KEYS/IRR_KEYS_PTRS as extern definitions — runtime.c
+links against them by name), a dispatch switch over the user fn ids,
+and a main shim that publishes irr_argc/irr_argv and runs irr_boot(1)
+on a 512 MB-stack pthread (`ir run`'s big-stack parity, so raised
+IRR_MAX_DEPTH budgets behave like the interpreter tiers). Float
+constants are C99 hex-float literals recovered by pure arithmetic
+(normalize into [1,2) by exact power-of-two scaling, peel the integer
+bit, 13 exact ×16 digit steps — no float→int cast exists in the
+language, the digit comes out of a unit-subtraction count).
+
+Layer discipline: statement shapes a layer has not implemented emit a
+loud `irrt_abort("cgen: … is not implemented in this layer")` — the
+L1 differential proved the marker renders with the exact span and
+source snippet through the C runtime's renderer when a corpus case
+reached past its layer.
+
+The L1 harness (tests/stage5c.rs, 4 tests, ~100 s): three-tier
+emitter TEXT parity (the cgen-driver through `ir run`, `ir run
+--backend=mir`, and the natively built driver must emit byte-identical
+C), the -std=c11 -Wall -Wextra -Werror -pedantic compile against
+rt/runtime.c, the four-way behavioral diff (C vs the three Rust
+tiers, stdout/stderr-modulo-path/exit), an ASan/UBSan leg on the
+control-flow case, and both mutation directions (a patched cgen.ir
+string-constant length and a flipped artifact byte must each be
+CAUGHT by the differential). Corpus: tests/cgen/l1-*.ir (constants of
+every kind incl. the hex-float battery and string escaping, locals/
+globals, if/while/repeat/break, the print-family builtins).
+
+Two front-end bugs found by the differential, fixed with regressions:
+
+* **repeat-until had its branch arms swapped in BOTH lowerings** —
+  Rust lower.rs and mir.ir lowered `repeat body until cond` as
+  `branch cond -> body | exit` (a while-do in disguise: it loops
+  while cond is TRUE). Only the tree interpreter was right; the MIR
+  and native tiers ran the inverted CFG. The corpus had NO repeat
+  loop (only a comment in examples/panics.ir), which is how every
+  tier-differential missed it — `repeat ... until true` hung the C
+  tier and the step budget caught the MIR tier. Fixed in both
+  (then=exit, else=body) + ui/run-pass/repeat-semantics.ir pins it.
+  (Found the hard way: a careless global replace briefly inverted
+  the WHILE lowering too — the driver itself hung; the fix is now
+  narrowly scoped and verified against loops.ir.)
+* **mir.ir's slots_temp pushed file 0 where Rust pushes
+  Span::dummy()** (file u32::MAX). A (0,0,0) span renders line 1 of
+  the main file; the dummy renders "no snippet". Invisible to 4e-2
+  (temp spans never reach a rendered diagnostic) but exposed by the
+  site table: a temp-only function's decl site (the depth-check
+  site) is the temp's span. Fixed to the dummy shape.
+
+Also: site ids are 0-based (== the IRR_SITES index — an off-by-one
+against compile.rs's 0-based Sites::intern was caught by inspection
+before it could diverge a panic message), IRR_KEYS_PTRS gets a
+nonzero length for an empty key set (a zero-length array is not ISO
+C), untargeted block labels get a provably-dead `if (argc == -1)
+goto Lx;` reference (-Wall's -Wunused-label), and the ABI symbols
+are emitted extern (a static definition is invisible to runtime.c's
+TU and trips -Wunused-const-variable).

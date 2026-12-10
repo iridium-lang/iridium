@@ -1,0 +1,24 @@
+local go = true
+local n = 0
+while go do
+    n = n
+    print("loop", n)
+    go = false
+end
+if true then
+    print("yes")
+else
+    print("no")
+end
+if false then
+    print("dead")
+else
+    if go then
+        print("inner-true")
+    else
+        print("inner-false")
+    end
+end
+repeat
+    print("once")
+until true

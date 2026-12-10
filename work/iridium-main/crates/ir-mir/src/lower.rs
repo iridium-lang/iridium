@@ -1226,10 +1226,17 @@ impl<'a> Builder<'a> {
                 // truthiness test borrows (see While): `repeat ... until t`
                 // leaves `t` usable afterwards, like the tree-walker.
                 let c = self.expr_borrow(cond);
+                // `repeat body until cond` EXITS when cond is true:
+                // then = exit, else = the body. (The original lowering
+                // had the arms swapped — repeat degenerated into a
+                // while-do — found by Stage 5c's C backend differential
+                // on `repeat ... until true`; the corpus had no repeat
+                // loop, so every tier-differential missed it. The tree
+                // interpreter (ir-interp Repeat) was always right.)
                 self.seal(Term::Branch {
                     cond: c,
-                    then_blk: body_blk,
-                    else_blk: exit,
+                    then_blk: exit,
+                    else_blk: body_blk,
                     span: cond.span(),
                 });
                 self.loops.pop();
