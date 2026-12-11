@@ -151,7 +151,13 @@ fn run_prog(exe: &Path, cwd: &Path) -> Out {
 /// cc an emitted translation unit into `exe` under the gauntlet's
 /// strict flags. The scratch .c is named after the exe (unique per
 /// case, so parallel legs never share one) and kept on failure for
-/// inspection.
+/// inspection — under the CI artifact glob (`*.c.gen`). Its `.gen`
+/// suffix is why the cc line spells the language out: cc picks a
+/// file's language from its extension and hands unrecognized ones
+/// to the LINKER as objects, where ld dies parsing C text as a
+/// linker script (CI run 2's failure, on this leg's first case).
+/// `-x c` claims the file for C; `-x none` restores extension
+/// detection for the runtime that follows.
 fn compile_c(c_text: &str, exe: &Path) -> Result<(), String> {
     let src = exe.with_extension("c.gen");
     std::fs::write(&src, c_text).unwrap();
@@ -164,7 +170,11 @@ fn compile_c(c_text: &str, exe: &Path) -> Result<(), String> {
         .arg("-O1")
         .arg("-I")
         .arg(repo_root().join("rt"))
+        .arg("-x")
+        .arg("c")
         .arg(&src)
+        .arg("-x")
+        .arg("none")
         .arg(repo_root().join("rt/runtime.c"))
         .arg("-lm")
         .arg("-lpthread")
@@ -308,7 +318,11 @@ fn exe_exists(p: &Path) -> Option<PathBuf> {
 /// Install `stem`'s build into the documented driver slot
 /// (`cgen-driver` next to the irc binary — the exe-dir lookup target),
 /// clearing any stale variant first. A same-file install (stage1's
-/// `ir build` already wrote the slot) is a no-op.
+/// `ir build` already wrote the slot) is a no-op. Returns the build's
+/// OWN stable path, not the slot: every install overwrites the slot,
+/// so by corpus time it holds only the latest driver — the per-stage
+/// stems are what later legs must invoke, or the "three-driver"
+/// parity would quietly compare the final binary with itself.
 fn install_driver(home: &Path, stem: &str) -> PathBuf {
     let src = exe_exists(&home.join(stem))
         .unwrap_or_else(|| panic!("the built driver `{stem}` is missing"));
@@ -323,12 +337,12 @@ fn install_driver(home: &Path, stem: &str) -> PathBuf {
         // already at the slot; just make sure no sibling variant lingers
         let other = if dst == bare { &exe } else { &bare };
         let _ = std::fs::remove_file(other);
-        return dst;
+        return src;
     }
     let _ = std::fs::remove_file(&bare);
     let _ = std::fs::remove_file(&exe);
     std::fs::copy(&src, &dst).unwrap_or_else(|e| panic!("install {}: {e}", src.display()));
-    dst
+    src
 }
 
 // ---------------------------------------------------------------------------
@@ -606,8 +620,13 @@ fn corpus_agreement(f: &Fix) {
         let _ = std::fs::remove_file(&obin);
 
         // native is the strict contract (span shapes, leak reports);
-        // the interpreter joins when it agrees with native — the C
-        // tier follows the native shape (see stage5c.rs check_case)
+        // the interpreter joins PER STREAM, only when it already agrees
+        // with native on that stream — the native tier has documented
+        // divergences (the depth panic's span is the fn DECL site while
+        // the interpreters report the recursion CALL site, and a cycle
+        // alive at exit reports IR0620 and exits 101 while the
+        // interpreters have no exit-time report) and the C tier follows
+        // the native shape every time (see stage5c.rs check_case)
         assert_eq!(
             c_run.code, o_nat.code,
             "{name}: exit differs C({}) vs native({})",
@@ -631,6 +650,8 @@ fn corpus_agreement(f: &Fix) {
         );
         if o_tree.code == o_nat.code {
             assert_eq!(c_run.code, o_tree.code, "{name}: exit differs C vs tree");
+        }
+        if norm_stderr(&o_tree.stderr) == norm_stderr(&o_nat.stderr) {
             assert_eq!(
                 norm_stderr(&c_run.stderr),
                 norm_stderr(&o_tree.stderr),
@@ -698,8 +719,13 @@ fn walk_case_5f(f: &Fix, src: &Path, tag: &str) {
         c_run.stderr, o_nat.stderr
     );
     assert_eq!(c_run.stdout, o_tree.stdout, "{tag}/{name}: stdout differs C vs tree");
+    // the interpreter joins per stream, only when it already agrees
+    // with native there (the depth-panic span and the exit-time cycle
+    // report are the documented divergences) — stage5c.rs check_case
     if o_tree.code == o_nat.code {
         assert_eq!(c_run.code, o_tree.code, "{tag}/{name}: exit differs C vs tree");
+    }
+    if norm_stderr(&o_tree.stderr) == norm_stderr(&o_nat.stderr) {
         assert_eq!(
             norm_stderr(&c_run.stderr),
             norm_stderr(&o_tree.stderr),
