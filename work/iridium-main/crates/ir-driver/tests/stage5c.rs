@@ -769,3 +769,144 @@ fn fuzz_program(state: &mut u64) -> String {
     }
     out
 }
+
+// ---------------------------------------------------------------------------
+// L6: the irc build / irc run wiring (the milestone layout)
+// ---------------------------------------------------------------------------
+
+/// `irc build` / `irc run` through the natively built cgen-driver +
+/// cc against rt/runtime.c: the self-hosted compile pipeline end to
+/// end, no Rust compiler and no Cranelift in the produced binary.
+/// The layout is the documented milestone shape: irc, cgen-driver
+/// and rt/ side by side (IRC_CGEN/IRC_RT/IRR_CC all unset — the
+/// exe-dir lookup is part of what this pins).
+#[test]
+fn l6_irc_build_and_run_wiring() {
+    let home = CgenHome::get();
+    // the milestone layout additions: irc, rt/ and the driver under
+    // its documented name (`cgen-driver` — CgenHome builds it as
+    // cgen-native for its own legs) side by side
+    let irc_src = PathBuf::from(env!("CARGO_BIN_EXE_irc"));
+    let irc = home.dir.join("irc");
+    std::fs::copy(&irc_src, &irc).unwrap();
+    std::fs::copy(home.dir.join("cgen-native"), home.dir.join("cgen-driver")).unwrap();
+    let rt = home.dir.join("rt");
+    let _ = std::fs::remove_dir_all(&rt);
+    std::fs::create_dir_all(&rt).unwrap();
+    for f in ["runtime.c", "runtime.h"] {
+        std::fs::copy(repo_root().join("rt").join(f), rt.join(f)).unwrap();
+    }
+
+    // 1. irc build: exit 0, "built ..." on stdout, the binary runs
+    //    with the oracle's output
+    let hello = home.dir.join("corpus/l1-hello.ir");
+    let out = home.dir.join("hello-out");
+    let b = spawn(
+        Command::new(&irc)
+            .arg("build")
+            .arg(&hello)
+            .arg(format!("--out={}", out.display()))
+            .current_dir(&home.dir),
+    );
+    assert_eq!(b.code, 0, "irc build failed:\n{}", b.stderr);
+    assert!(out.is_file(), "the executable was not produced");
+    assert!(b.stdout.starts_with("built "), "stdout: {}", b.stdout);
+    let run = spawn(Command::new(&out).current_dir(&home.dir));
+    let oracle = spawn(
+        Command::new(ir_binary())
+            .args(["run"])
+            .arg(&hello)
+            .current_dir(&home.dir),
+    );
+    assert_eq!(run.code, oracle.code);
+    assert_eq!(run.stdout, oracle.stdout);
+    assert!(run.stderr.is_empty(), "the built binary was not clean:\n{}", run.stderr);
+    let _ = std::fs::remove_file(&out);
+    let _ = std::fs::remove_file(home.dir.join("hello-out.c"));
+
+    // 2. a check-fail program: the front end's diagnostics verbatim,
+    //    exit 1, no C emitted
+    let bad = home.dir.join("bad.ir");
+    std::fs::write(&bad, "local x: int = \"not an int\"\n").unwrap();
+    let b = spawn(Command::new(&irc).arg("build").arg(&bad).current_dir(&home.dir));
+    assert_eq!(b.code, 1, "a rejected program must exit 1");
+    assert!(b.stderr.contains("error[IR"), "the diagnostics did not come through:\n{}", b.stderr);
+    assert!(!b.stdout.contains("built"), "no build line on a rejected program");
+
+    // 3. irc run on a runtime-panic case: exit 101, the IR0601
+    //    rendered by the C runtime, temp artifacts cleaned up
+    let panic_case = home.dir.join("corpus/l2-arith-panic.ir");
+    let r = spawn(Command::new(&irc).arg("run").arg(&panic_case).current_dir(&home.dir));
+    let oracle = spawn(
+        Command::new(ir_binary())
+            .args(["run"])
+            .arg(&panic_case)
+            .current_dir(&home.dir),
+    );
+    assert_eq!(r.code, 101, "the panic case must exit 101");
+    assert_eq!(r.stdout, oracle.stdout);
+    assert!(r.stderr.contains("error[IR0601]"), "no IR0601 through the C runtime:\n{}", r.stderr);
+    let leftovers: Vec<_> = std::fs::read_dir(std::env::temp_dir())
+        .unwrap()
+        .filter_map(|e| Some(e.ok()?.path()))
+        .filter(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(&format!("irr_cgen_run_{}", std::process::id()))
+        })
+        .collect();
+    assert!(leftovers.is_empty(), "irc run leaked temp artifacts: {leftovers:?}");
+
+    // 4. irc run forwards program arguments (os.args sees them)
+    let args_case = home.dir.join("args.ir");
+    std::fs::write(&args_case, "local t = os.args()\nprint(#t)\n").unwrap();
+    let r = spawn(
+        Command::new(&irc)
+            .arg("run")
+            .arg(&args_case)
+            .arg("--")
+            .args(["one", "two", "three"])
+            .current_dir(&home.dir),
+    );
+    assert_eq!(r.code, 0, "stderr: {}", r.stderr);
+    assert_eq!(r.stdout.trim(), "3");
+
+    // 5. a broken IRR_CC is a clean error, not a panic
+    let b = spawn(
+        Command::new(&irc)
+            .arg("build")
+            .arg(&hello)
+            .arg("-o")
+            .arg("cc-fail-out")
+            .env("IRR_CC", "/no/such/compiler")
+            .current_dir(&home.dir),
+    );
+    assert_eq!(b.code, 1);
+    assert!(b.stderr.contains("cannot run /no/such/compiler"), "stderr: {}", b.stderr);
+    let _ = std::fs::remove_file(home.dir.join("cc-fail-out.c"));
+
+    // 6. the built binary is the C runtime's: byte-identical output
+    //    to the interpreter on a container case
+    let case = home.dir.join("corpus/l4-record.ir");
+    let out = home.dir.join("rec-bin");
+    let b = spawn(
+        Command::new(&irc)
+            .arg("build")
+            .arg(&case)
+            .arg(format!("--out={}", out.display()))
+            .current_dir(&home.dir),
+    );
+    assert_eq!(b.code, 0, "stderr: {}", b.stderr);
+    let via_irc = spawn(Command::new(&out).current_dir(&home.dir));
+    let oracle = spawn(
+        Command::new(ir_binary())
+            .args(["run"])
+            .arg(&case)
+            .current_dir(&home.dir),
+    );
+    assert_eq!(via_irc.stdout, oracle.stdout, "irc-built binary differs from the interpreter");
+    assert_eq!(via_irc.code, oracle.code);
+    let _ = std::fs::remove_file(&out);
+    let _ = std::fs::remove_file(home.dir.join("rec-bin.c"));
+}

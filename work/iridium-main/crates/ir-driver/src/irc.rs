@@ -1,5 +1,6 @@
-//! `irc` — the self-hosted `check` (docs/SELFHOST_NOTES.md, "The
-//! front-end milestone" and slice 4f).
+//! `irc` — the self-hosted `check` + `build`/`run` through the C
+//! backend (docs/SELFHOST_NOTES.md, "The front-end milestone",
+//! slices 4f and 5c).
 //!
 //! `irc check FILE` runs the self-hosted compiler (lexer, parser,
 //! module expansion, the 4a–4d analysis, the 4f moveck/mode passes,
@@ -30,6 +31,15 @@
 //! to Linux's wording on the .ir side and matches this platform's
 //! Rust io::Error text — documented in docs/SELFHOST_NOTES.md.
 //!
+//! `irc build FILE -o OUT` (slice 5c): the natively built
+//! `cgen-driver` (compiler/cgen.ir — the C emitter) runs the whole
+//! self-hosted front end on FILE and emits a C translation unit,
+//! which `cc` (IRR_CC) compiles against `rt/runtime.c` into a
+//! standalone executable — no Rust compiler, no Cranelift; the
+//! output runs on the C runtime alone. `irc run FILE [-- ARGS]`
+//! builds to a temp executable and runs it, forwarding the exit
+//! code (IRR_MAX_DEPTH budgets it like every native tier).
+//!
 //! Not bootstrap-honesty theater in the other direction either: the
 //! Rust binary remains the DEFAULT `ir` everywhere; `irc` is the
 //! opt-in self-hosted path.
@@ -52,6 +62,8 @@ tests/stage4.rs on the whole corpus).
 
 USAGE:
     irc check FILE [--emit=resolve-stable|types-stable] [--show-modes]
+    irc build FILE [-o NAME | --out=NAME]
+    irc run FILE [-- ARGS]
 
 OPTIONS:
     --emit=resolve-stable   print the stable resolution dump (from the
@@ -70,6 +82,13 @@ ENVIRONMENT:
                      — with IRC_FRONTEND_TIER=tree|mir — the
                      check-driver.ir path, run through the `ir`
                      binary's interpreters (the test tiers).
+    IRC_CGEN         the C-emission driver (default: a `cgen-driver`
+                     next to this binary, or on PATH) — `build`/`run`
+    IRC_RT           the directory holding runtime.c + runtime.h
+                     (default: an `rt` next to this binary or in the
+                     working directory) — `build`/`run`
+    IRR_CC           the C compiler driver (default: cc) — `build`/`run`
+    IRR_CFLAGS       extra flags for IRR_CC (split on whitespace)
     IRC_FRONTEND_TIER  native (default) | tree | mir
     IRC_IR            path to the Rust `ir` binary (default: an `ir`
                       next to this binary, or on PATH). Only used by
@@ -80,7 +99,7 @@ ENVIRONMENT:
                       its own source).
 
 Not supported (deliberately): --json, --color, --deny-warnings,
---time, --emit=mir|tokens|ast, `run`/`build`/`lex`/`parse`.
+--time, --emit=mir|tokens|ast, --release, `lex`/`parse`/`repl`.
 ";
 
 // ---------------------------------------------------------------------------
@@ -242,8 +261,10 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         "check" => {}
+        "build" => return cmd_build(&args.collect::<Vec<_>>()),
+        "run" => return cmd_run(&args.collect::<Vec<_>>()),
         other => {
-            eprintln!("error: unknown subcommand `{other}` (only `check` exists)");
+            eprintln!("error: unknown subcommand `{other}` (check, build, run)");
             eprint!("{USAGE}");
             return ExitCode::from(2);
         }
@@ -363,5 +384,263 @@ fn main() -> ExitCode {
             "the .ir front end exited {} (expected 0 or 1)",
             fe.code
         ))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// build / run (slice 5c): the C backend through cgen-driver + cc
+// ---------------------------------------------------------------------------
+
+/// Find the C-emission driver: $IRC_CGEN, else `cgen-driver` next to
+/// this binary, else $PATH.
+fn find_cgen_driver() -> PathBuf {
+    find_tool("IRC_CGEN", "cgen-driver")
+}
+
+/// Find the C runtime directory (runtime.c + runtime.h): $IRC_RT,
+/// else `rt` next to this binary, else `./rt`.
+fn find_rt_dir() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("IRC_RT") {
+        let p = PathBuf::from(p);
+        if p.join("runtime.c").is_file() && p.join("runtime.h").is_file() {
+            return Some(p);
+        }
+        return None; // an explicit IRC_RT that is wrong is an error, not a fallback
+    }
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+    if let Some(dir) = exe_dir {
+        let cand = dir.join("rt");
+        if cand.join("runtime.c").is_file() && cand.join("runtime.h").is_file() {
+            return Some(cand);
+        }
+    }
+    let cand = PathBuf::from("rt");
+    if cand.join("runtime.c").is_file() && cand.join("runtime.h").is_file() {
+        return Some(cand);
+    }
+    None
+}
+
+/// The shared pipeline: emit the C for `file` through the cgen
+/// driver. Ok(stdout text) or an already-printed error + code.
+fn emit_c(file: &str) -> Result<String, ExitCode> {
+    let driver = find_cgen_driver();
+    let mut c = Command::new(&driver);
+    c.arg(file)
+        .env("NO_COLOR", "1")
+        .env_remove("IRR_UI_BLESS");
+    if std::env::var_os("IRR_MAX_DEPTH").is_none() {
+        c.env("IRR_MAX_DEPTH", "16384"); // the analyzer's own need, like the native front end
+    }
+    let out = match c.output() {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("error: cannot run the C-emission driver {}: {e}", driver.display());
+            return Err(ExitCode::from(2));
+        }
+    };
+    let code = out.status.code().unwrap_or(-1);
+    if code != 0 {
+        // the front end's own diagnostics, verbatim (1 = a rejected
+        // program; anything else is the wrapper's internal error)
+        eprint!("{}", String::from_utf8_lossy(&out.stderr));
+        if code == 1 {
+            return Err(ExitCode::FAILURE);
+        }
+        eprintln!("irc: internal error: the C-emission driver exited {code}");
+        return Err(ExitCode::from(2));
+    }
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    if text.is_empty() {
+        eprintln!("irc: internal error: the C-emission driver emitted no C text");
+        return Err(ExitCode::from(2));
+    }
+    Ok(text)
+}
+
+/// cc the emitted text into `exe`. Ok(()) or an already-printed
+/// error + code.
+fn link_c(c_path: &std::path::Path, rt_dir: &std::path::Path, exe: &std::path::Path) -> Result<(), ExitCode> {
+    let cc = std::env::var("IRR_CC").unwrap_or_else(|_| "cc".to_string());
+    let mut c = Command::new(&cc);
+    c.arg("-std=c11")
+        .arg("-O1")
+        .arg("-I")
+        .arg(rt_dir)
+        .arg(c_path)
+        .arg(rt_dir.join("runtime.c"))
+        .arg("-lm")
+        .arg("-lpthread")
+        .arg("-o")
+        .arg(exe);
+    if let Ok(extra) = std::env::var("IRR_CFLAGS") {
+        for f in extra.split_whitespace() {
+            c.arg(f);
+        }
+    }
+    let out = match c.output() {
+        Ok(o) => o,
+        Err(e) => {
+            // a missing/unrunnable cc is a build failure (exit 1),
+            // matching ir build's link-error path
+            eprintln!("error: cannot run {cc}: {e}");
+            return Err(ExitCode::FAILURE);
+        }
+    };
+    if !out.status.success() {
+        eprintln!("error: build failed ({cc}):\n{}", String::from_utf8_lossy(&out.stderr));
+        return Err(ExitCode::FAILURE);
+    }
+    Ok(())
+}
+
+/// `irc build FILE [-o NAME | --out=NAME]`.
+fn cmd_build(args: &[String]) -> ExitCode {
+    let mut file: Option<String> = None;
+    let mut out: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "-o" || a == "--out" {
+            i += 1;
+            match args.get(i) {
+                Some(v) => out = Some(v.clone()),
+                None => {
+                    eprintln!("error: {a} needs a value");
+                    return ExitCode::from(2);
+                }
+            }
+        } else if let Some(v) = a.strip_prefix("--out=") {
+            out = Some(v.to_string());
+        } else if a == "--release" {
+            eprintln!("error: --release is not implemented in irc (the C backend emits the debug profile: leak tracking on)");
+            return ExitCode::from(2);
+        } else if a.starts_with("--") {
+            eprintln!("error: unknown option {a}");
+            eprint!("{USAGE}");
+            return ExitCode::from(2);
+        } else if file.replace(a.clone()).is_some() {
+            eprintln!("error: multiple input files");
+            return ExitCode::from(2);
+        }
+        i += 1;
+    }
+    let Some(file) = file else {
+        eprintln!("error: no input file");
+        eprint!("{USAGE}");
+        return ExitCode::from(2);
+    };
+    if let Err(e) = std::fs::read_to_string(&file) {
+        eprintln!("error: cannot read {file}: {e}");
+        return ExitCode::from(2);
+    }
+    let text = match emit_c(&file) {
+        Ok(t) => t,
+        Err(code) => return code,
+    };
+    let Some(rt_dir) = find_rt_dir() else {
+        eprintln!("error: cannot find the C runtime (runtime.c + runtime.h): set IRC_RT to the directory holding them");
+        return ExitCode::from(2);
+    };
+    let default_name = || {
+        let stem = std::path::Path::new(&file)
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "a.out".into());
+        if cfg!(windows) {
+            format!("{stem}.exe")
+        } else {
+            stem
+        }
+    };
+    let out = out.unwrap_or_else(default_name);
+    // the emitted C stays next to the output for inspection (like
+    // `ir build` keeps the object file)
+    let c_path = std::path::Path::new(&out).with_extension("c");
+    if let Err(e) = std::fs::write(&c_path, &text) {
+        eprintln!("error: cannot write {}: {e}", c_path.display());
+        return ExitCode::from(2);
+    }
+    if let Err(code) = link_c(&c_path, &rt_dir, std::path::Path::new(&out)) {
+        return code;
+    }
+    println!("built {out} (C: {})", c_path.display());
+    ExitCode::SUCCESS
+}
+
+/// `irc run FILE [-- ARGS]` — build to a temp executable, run it,
+/// forward the exit code (128+signal on a signal death, os.run's
+/// convention). The temp .c and executable are removed afterwards.
+fn cmd_run(args: &[String]) -> ExitCode {
+    let split = args.iter().position(|a| a == "--");
+    let (mine, prog_args) = match split {
+        Some(at) => (&args[..at], &args[at + 1..]),
+        None => (args, &args[..0]),
+    };
+    let mut file: Option<String> = None;
+    for a in mine {
+        if a.starts_with("--") {
+            eprintln!("error: unknown option {a}");
+            eprint!("{USAGE}");
+            return ExitCode::from(2);
+        }
+        if file.replace(a.clone()).is_some() {
+            eprintln!("error: multiple input files");
+            return ExitCode::from(2);
+        }
+    }
+    let Some(file) = file else {
+        eprintln!("error: no input file");
+        eprint!("{USAGE}");
+        return ExitCode::from(2);
+    };
+    if let Err(e) = std::fs::read_to_string(&file) {
+        eprintln!("error: cannot read {file}: {e}");
+        return ExitCode::from(2);
+    }
+    let text = match emit_c(&file) {
+        Ok(t) => t,
+        Err(code) => return code,
+    };
+    let Some(rt_dir) = find_rt_dir() else {
+        eprintln!("error: cannot find the C runtime (runtime.c + runtime.h): set IRC_RT to the directory holding them");
+        return ExitCode::from(2);
+    };
+    let tag = format!("irr_cgen_run_{}", std::process::id());
+    let c_path = std::env::temp_dir().join(format!("{tag}.c"));
+    let exe = std::env::temp_dir().join(&tag);
+    let _ = std::fs::remove_file(&exe); // a stale same-pid artifact (impossible, but cheap)
+    if let Err(e) = std::fs::write(&c_path, &text) {
+        eprintln!("error: cannot write {}: {e}", c_path.display());
+        return ExitCode::from(2);
+    }
+    if let Err(code) = link_c(&c_path, &rt_dir, &exe) {
+        let _ = std::fs::remove_file(&c_path);
+        return code;
+    }
+    let status = Command::new(&exe).args(prog_args).status();
+    let _ = std::fs::remove_file(&c_path);
+    let _ = std::fs::remove_file(&exe);
+    match status {
+        Ok(st) => match st.code() {
+            Some(c) => ExitCode::from(c as u8),
+            None => {
+                // signal death: os.run's 128+signal convention
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::ExitStatusExt;
+                    if let Some(sig) = st.signal() {
+                        return ExitCode::from((128 + sig) as u8);
+                    }
+                }
+                ExitCode::from(101)
+            }
+        },
+        Err(e) => {
+            eprintln!("error: cannot run {}: {e}", exe.display());
+            ExitCode::from(2)
+        }
     }
 }

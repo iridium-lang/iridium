@@ -1,3 +1,28 @@
+## [Unreleased] — Stage 5, slice 5c (layer 6): irc build / irc run — 5c COMPLETE
+
+irc grows the two commands that close slice 5c's loop (std-only as
+ever): irc build FILE -o OUT runs the natively built cgen-driver
+(the self-hosted front end + the C emitter), keeps the emitted C
+next to the output, and links it with cc (IRR_CC/IRR_CFLAGS)
+against rt/runtime.c (IRC_RT) into a standalone executable — no
+Rust compiler, no Cranelift in the produced binary. irc run FILE
+[-- ARGS] builds to a temp executable, forwards the program
+arguments, passes the exit code through (128+signal on a signal
+death), and cleans up its temp artifacts. A rejected program's
+diagnostics pass through verbatim (exit 1); cc failures surface the
+compiler's stderr; --release is rejected (the C backend emits the
+debug profile). The l6 harness drives the documented milestone
+layout (irc, cgen-driver, rt/ side by side, no env overrides):
+build+run vs the interpreter oracle, the check-fail and runtime-
+panic paths, os.args forwarding, the broken-cc error shape, and a
+container case proving the binary is the C runtime's. stage5c 6/6.
+
+Slice 5c complete: six layers, the container-== compile.rs fix
+(requirement 3), and four front-end bugs the differential flushed
+out (repeat-until's swapped branch arms, temp slots' dummy-span
+shape, global type-flow + and-chain narrowing + global-value-read
+borrows, the num-for direction bug) — each with regressions.
+
 ## [Unreleased] — Stage 5, slice 5c (layer 5): control-flow edges, the corpus walk, the num-for fix
 
 The L5 corpus: numeric-for edges (incl. negative and runtime steps),

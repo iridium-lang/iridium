@@ -2229,3 +2229,47 @@ tier. The default (ungated) stage5c gauntlet now runs 33 corpus
 cases (l1-* through l5-*) through three-tier emitter text parity +
 -Werror compile + the four-way differential + ASan; stage5c is
 5/5, stage5 16/16.
+
+## Stage 5 slice 5c (layer 6): `irc build` / `irc run` — the wiring
+
+crates/ir-driver/src/irc.rs grows the two commands that close the
+slice's loop (still std-only, still the thin auditable wrapper):
+
+* `irc build FILE [-o NAME | --out=NAME]` — runs the natively built
+  `cgen-driver` (found via IRC_CGEN, else next to the binary, else
+  PATH; IRR_MAX_DEPTH defaulted to the analyzer's 16384 like the
+  check path) on FILE, writes the emitted C to `<out>.c` (kept next
+  to the output for inspection, like `ir build` keeps the object),
+  and links it with `cc` (IRR_CC; -std=c11 -O1, IRR_CFLAGS
+  appended) against the C runtime (`rt/runtime.c` + `runtime.h`,
+  found via IRC_RT, else next to the binary, else ./rt). A rejected
+  program passes the front end's diagnostics through verbatim and
+  exits 1; a missing cc / link failure exits 1 with the compiler's
+  stderr surfaced; `--release` is rejected (the C backend emits the
+  debug profile — leak tracking on — matching `ir build`'s default).
+* `irc run FILE [-- ARGS]` — the same pipeline into a temp
+  executable (irr_cgen_run_<pid> under $TMPDIR, both artifacts
+  removed afterwards), run with the forwarded program arguments, the
+  exit code passed through (a signal death maps to 128+signal,
+  os.run's convention).
+
+The l6 harness (stage5c.rs l6_irc_build_and_run_wiring) drives the
+documented milestone layout — irc, cgen-driver and rt/ side by side,
+every env var unset so the exe-dir lookups are what gets tested:
+build + run against the interpreter oracle, the check-fail path
+(diagnostics verbatim, exit 1, no build line), the runtime-panic
+path through the C runtime (IR0601, exit 101, temp artifacts
+cleaned), os.args forwarding through `--`, the broken-IRR_CC error
+shape, and a container case proving the produced binary is the C
+runtime's. Stage5c is 6/6.
+
+Slice 5c is COMPLETE: L1 (values/const/print/flow), L2
+(arithmetic/comparisons/concat/length), L3 (calls/recursion/drops),
+L4 (containers + the full std surface), L5 (control-flow edges, the
+panic/leak battery, modules, the corpus walk + fuzz leg), L6 (the
+irc wiring) — with requirement 3's container-== compile.rs fix and
+four front-end bugs the differential flushed out (repeat-until arms
+swapped in both lowerings; temp slots' dummy-span shape; global
+type-flow + the and-chain narrowing + global-value-read borrows it
+exposed; the num-for direction bug) all fixed with regressions.
+STOPPING here for the 5d go-ahead.
