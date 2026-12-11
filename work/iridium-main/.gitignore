@@ -1,5 +1,4 @@
 /target
-Cargo.lock
 core
 crates/target
 __pycache__/
