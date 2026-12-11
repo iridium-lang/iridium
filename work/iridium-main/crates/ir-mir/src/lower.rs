@@ -1283,6 +1283,11 @@ impl<'a> Builder<'a> {
                 });
                 let limit_op = self.expr(limit);
                 let limit_ty = ty_of(self.an, limit.span());
+                // the sign comparison's zero-const kind: the STEP
+                // SLOT's type (the limit's — see the temp below); the
+                // loop var's own type is not reliably Float at
+                // lowering time
+                let step_is_float = limit_ty == Ty::Float;
                 let limit_slot = self.slots.temp(limit_ty);
                 self.push_stmt(Stmt::Assign {
                     place: Place::local(limit_slot),
@@ -1294,29 +1299,187 @@ impl<'a> Builder<'a> {
                     Some(e) => self.expr(e),
                     None => Operand::Const(Const::Int(1)),
                 };
+                // the step's static sign: a literal step picks the
+                // comparison direction at lowering; a runtime step
+                // gets a sign-branch CFG. Found by Stage 5c's C-backend
+                // differential: the header ALWAYS tested `i <= limit`,
+                // so a negative step never iterated on the MIR/native
+                // tiers (the tree interpreter branches on the sign and
+                // was the only correct tier — the corpus had no
+                // negative-step loop).
+                let step_sign: Option<i32> = match &step_val {
+                    Operand::Const(Const::Int(i)) => Some(if *i > 0 {
+                        1
+                    } else if *i < 0 {
+                        -1
+                    } else {
+                        0
+                    }),
+                    Operand::Const(Const::Float(f)) => Some(if *f > 0.0 {
+                        1
+                    } else if *f < 0.0 {
+                        -1
+                    } else {
+                        0
+                    }),
+                    _ => None,
+                };
                 self.push_stmt(Stmt::Assign {
                     place: Place::local(step_slot),
                     value: step_val,
                     span: var.span,
                 });
-                self.seal(Term::Goto(header));
 
-                // header: i <= limit ? body : exit
-                self.switch_to(header);
-                let cmp = Place::local(self.slots.temp(Ty::Bool));
-                self.push_stmt(Stmt::Cmp {
-                    place: cmp.clone(),
-                    op: BinOp::Le,
-                    lhs: Operand::Copy(Place::local(ivar)),
-                    rhs: Operand::Copy(Place::local(limit_slot)),
-                    span: var.span,
-                });
-                self.seal(Term::Branch {
-                    cond: Operand::Copy(cmp),
-                    then_blk: body_blk,
-                    else_blk: exit,
-                    span: var.span,
-                });
+                // the direction rule (the tree interpreter's):
+                //   up (step > 0)   : i <= limit
+                //   down (step < 0) : i >= limit
+                // an INT step of 0 is the IR0604 step-0 panic (the
+                // tree's, at the step's span); a FLOAT 0/-0.0 step
+                // runs zero iterations. The step-0 abort is Term::
+                // Abort's first producer.
+                let var_is_float = step_is_float;
+                let zero_msg = "the `for` step is 0; the loop would never end".to_string();
+                let zero_span = step
+                    .as_ref()
+                    .map(|e| e.span())
+                    .unwrap_or(var.span);
+                match step_sign {
+                    // (sign values are only -1/0/1; the guards keep
+                    // the match exhaustive for any sign encoding)
+                    Some(s) if s > 0 => {
+                        self.seal(Term::Goto(header));
+                        self.switch_to(header);
+                        let cmp = Place::local(self.slots.temp(Ty::Bool));
+                        self.push_stmt(Stmt::Cmp {
+                            place: cmp.clone(),
+                            op: BinOp::Le,
+                            lhs: Operand::Copy(Place::local(ivar)),
+                            rhs: Operand::Copy(Place::local(limit_slot)),
+                            span: var.span,
+                        });
+                        self.seal(Term::Branch {
+                            cond: Operand::Copy(cmp),
+                            then_blk: body_blk,
+                            else_blk: exit,
+                            span: var.span,
+                        });
+                    }
+                    Some(s) if s < 0 => {
+                        self.seal(Term::Goto(header));
+                        self.switch_to(header);
+                        let cmp = Place::local(self.slots.temp(Ty::Bool));
+                        self.push_stmt(Stmt::Cmp {
+                            place: cmp.clone(),
+                            op: BinOp::Ge,
+                            lhs: Operand::Copy(Place::local(ivar)),
+                            rhs: Operand::Copy(Place::local(limit_slot)),
+                            span: var.span,
+                        });
+                        self.seal(Term::Branch {
+                            cond: Operand::Copy(cmp),
+                            then_blk: body_blk,
+                            else_blk: exit,
+                            span: var.span,
+                        });
+                    }
+                    Some(_) => {
+                        // a literal 0 step: int → the step-0 abort
+                        // before the loop (the body lowers into
+                        // unreachable blocks); float → zero iterations
+                        if var_is_float {
+                            self.seal(Term::Goto(exit));
+                        } else {
+                            let z = self.new_block();
+                            self.seal(Term::Goto(z));
+                            self.switch_to(z);
+                            self.seal(Term::Abort(zero_msg, zero_span));
+                        }
+                    }
+                    None => {
+                        // a runtime step: branch on the sign at run
+                        // time. header tests `step > 0`; the middle
+                        // block tests `step < 0`; the leftover block
+                        // is the zero case (int: abort; float: exit —
+                        // a -0.0 step runs zero iterations, like the
+                        // tree).
+                        let up_blk = self.new_block();
+                        let mid_blk = self.new_block();
+                        let down_blk = self.new_block();
+                        let rest_blk = self.new_block();
+                        let zero_const = if var_is_float {
+                            Operand::Const(Const::Float(0.0))
+                        } else {
+                            Operand::Const(Const::Int(0))
+                        };
+                        self.seal(Term::Goto(header));
+                        self.switch_to(header);
+                        let pos = Place::local(self.slots.temp(Ty::Bool));
+                        self.push_stmt(Stmt::Cmp {
+                            place: pos.clone(),
+                            op: BinOp::Gt,
+                            lhs: Operand::Copy(Place::local(step_slot)),
+                            rhs: zero_const.clone(),
+                            span: var.span,
+                        });
+                        self.seal(Term::Branch {
+                            cond: Operand::Copy(pos),
+                            then_blk: up_blk,
+                            else_blk: mid_blk,
+                            span: var.span,
+                        });
+                        self.switch_to(mid_blk);
+                        let neg = Place::local(self.slots.temp(Ty::Bool));
+                        self.push_stmt(Stmt::Cmp {
+                            place: neg.clone(),
+                            op: BinOp::Lt,
+                            lhs: Operand::Copy(Place::local(step_slot)),
+                            rhs: zero_const,
+                            span: var.span,
+                        });
+                        self.seal(Term::Branch {
+                            cond: Operand::Copy(neg),
+                            then_blk: down_blk,
+                            else_blk: rest_blk,
+                            span: var.span,
+                        });
+                        self.switch_to(rest_blk);
+                        if var_is_float {
+                            self.seal(Term::Goto(exit));
+                        } else {
+                            self.seal(Term::Abort(zero_msg, zero_span));
+                        }
+                        self.switch_to(up_blk);
+                        let c1 = Place::local(self.slots.temp(Ty::Bool));
+                        self.push_stmt(Stmt::Cmp {
+                            place: c1.clone(),
+                            op: BinOp::Le,
+                            lhs: Operand::Copy(Place::local(ivar)),
+                            rhs: Operand::Copy(Place::local(limit_slot)),
+                            span: var.span,
+                        });
+                        self.seal(Term::Branch {
+                            cond: Operand::Copy(c1),
+                            then_blk: body_blk,
+                            else_blk: exit,
+                            span: var.span,
+                        });
+                        self.switch_to(down_blk);
+                        let c2 = Place::local(self.slots.temp(Ty::Bool));
+                        self.push_stmt(Stmt::Cmp {
+                            place: c2.clone(),
+                            op: BinOp::Ge,
+                            lhs: Operand::Copy(Place::local(ivar)),
+                            rhs: Operand::Copy(Place::local(limit_slot)),
+                            span: var.span,
+                        });
+                        self.seal(Term::Branch {
+                            cond: Operand::Copy(c2),
+                            then_blk: body_blk,
+                            else_blk: exit,
+                            span: var.span,
+                        });
+                    }
+                }
 
                 // body
                 let sc = self.open_scope();

@@ -247,8 +247,10 @@ void irrt_gget(size_t i, Val *out, uint32_t site);
 void irrt_gset(size_t i, const Val *v);
 
 /* ------------------------------------------------------------------ */
-/* Strictness symbols (defined by the C runtime only; the Rust side    */
-/* leaves them undefined — see STAGE5_PLAN (b))                        */
+/* Strictness symbols (historically C-runtime-only: no produced code   */
+/* called them until Stage 5c's step-0 num-for abort — Term::Abort's   */
+/* first producer — made irrt_abort reachable; ir-rt defines both too, */
+/* same shapes, so a native link never depends on this file's copies)  */
 /* ------------------------------------------------------------------ */
 
 void irrt_abort(const char *msg, size_t len, uint32_t site); /* IR0604 */

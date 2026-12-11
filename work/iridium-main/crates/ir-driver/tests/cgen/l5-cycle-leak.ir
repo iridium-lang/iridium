@@ -1,0 +1,9 @@
+-- reference cycles keep allocations alive at exit: the DEBUG build's
+-- leak report fires (IR0620 x2, exit 101) on the native and C tiers;
+-- the interpreter tiers have no exit-time report (exit 0) — the
+-- documented tier divergence the harness's native-strict policy
+-- covers. stdout is identical on all four.
+local a = {1}
+local b = {a}
+a[1] = b
+print("cycle alive at exit")

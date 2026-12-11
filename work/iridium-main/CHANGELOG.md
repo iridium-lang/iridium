@@ -1,3 +1,27 @@
+## [Unreleased] — Stage 5, slice 5c (layer 5): control-flow edges, the corpus walk, the num-for fix
+
+The L5 corpus: numeric-for edges (incl. negative and runtime steps),
+iter-for pairs, nested break/continue, the reference-cycle leak
+(the C tier reports IR0620/exit 101 exactly like native; the
+interpreters exit 0 — the harness's native-strict exit policy),
+os.run/getenv/getpid/args through the C runtime, and require/module
+exports (module-file spans render snippet-free on C and native
+alike). A third front-end bug found by the differential, fixed in
+BOTH lowerings with regressions: the numeric-for always tested
+i <= limit, so a negative step never iterated on MIR/native (the
+tree tier was the only correct one). Literal steps now pick the
+direction statically, runtime steps get a sign-branch CFG, and an
+int step of 0 is the IR0604 step-0 panic — Term::Abort's first
+producer, which also forced irrt_abort (and irrt_not_a_function)
+into ir-rt: the strictness symbols were C-runtime-only by design
+precisely because nothing produced a call; the protocol battery's
+strictness cases upgraded to full driver-vs-driver parity. The
+abort term's span rides in new bk_a* arena columns (both printers
+drop it; only cgen reads it). New: the STAGE5_FULL corpus walk —
+the whole UI corpus, both module trees, the examples, and a
+150-program seeded fuzz leg through the C tier vs the tree and
+native oracles.
+
 ## [Unreleased] — Stage 5, slice 5c (layer 4): containers and the std surface
 
 The L4 emitter arms in cgen.ir: ST_ARRAY, ST_RECORD (the packed

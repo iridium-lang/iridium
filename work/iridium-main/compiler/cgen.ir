@@ -1604,14 +1604,22 @@ function emit_term(g, mf: int, row: int)
         table.insert(g.out.body, "    goto Lexit;")
         return
     end
-    -- TM_ABORT: irrt_abort never returns; the .ir arena carries no
-    -- abort span (the front end never lowers one — Rust's Term::Abort
-    -- has no producer), so the site is the dummy. The trailing goto
-    -- keeps the C control flow closed like compile.rs's jump.
+    -- TM_ABORT: irrt_abort never returns. The abort span rides in
+    -- the bk_a* columns (the step-0 num-for abort is its first
+    -- producer; (0,0,0) is the unproduced default = the dummy site).
+    -- The trailing goto keeps the C control flow closed like
+    -- compile.rs's jump.
+    local afile = id_at(g.lc.m.bk_afile, row)
+    local alo = id_at(g.lc.m.bk_alo, row)
+    local ahi = id_at(g.lc.m.bk_ahi, row)
+    local asite = site_intern(g, DUMMY_FILE, 0, 0)
+    if alo ~= 0 or ahi ~= 0 then
+        asite = site_intern(g, afile, alo, ahi)
+    end
     local ai = abort_intern(g, sd_at(g.lc.m.bk_abort, row))
     table.insert(g.out.body, "    irrt_abort(IRR_ABORT_" .. tostring(ai - 1) ..
         ", sizeof IRR_ABORT_" .. tostring(ai - 1) .. " - 1, " ..
-        tostring(site_intern(g, DUMMY_FILE, 0, 0)) .. "u);")
+        tostring(asite) .. "u);")
     table.insert(g.out.body, "    goto Lexit;")
 end
 

@@ -1777,20 +1777,32 @@ fn rt_protocol_battery_matches_rust() {
         assert!(c.stderr.contains(&format!("note: nested call depth: {depth}")));
     }
 
-    // the strictness symbols are C-side-only by design: the C leg
-    // panics (IR0304 / the abort message), the Rust leg reports the
-    // symbol's absence — both legs pinned exactly.
+    // the strictness symbols: since the step-0 num-for abort gave
+    // Term::Abort its first producer (5c), BOTH runtimes define them
+    // (ir-rt's irrt_abort/irrt_not_a_function, added then — before
+    // that they were C-side-only by design because no produced code
+    // called them). Driver-vs-driver parity, both legs panicking:
     let naf = run_exe(dir.path(), &c_exe, &["fail_not_a_function"], &[]);
     assert_eq!(naf.code, 101);
     assert!(naf.stderr.contains("error[IR0304]: this function could not be resolved"));
     let naf_r = run_exe(dir.path(), &rust_exe, &["fail_not_a_function"], &[]);
-    assert_eq!((naf_r.code, naf_r.stdout.clone()), (0, "strictness symbol undefined on this runtime\n".to_string()));
+    assert_eq!(naf_r.code, 101, "the Rust leg must panic too now");
+    assert_eq!(
+        (naf.code, naf.stdout.clone(), naf.stderr.clone()),
+        (naf_r.code, naf_r.stdout.clone(), naf_r.stderr.clone()),
+        "fail_not_a_function: the runtimes disagree"
+    );
 
     let ab = run_exe(dir.path(), &c_exe, &["fail_abort"], &[]);
     assert_eq!(ab.code, 101);
     assert!(ab.stderr.contains("error[IR0604]: this branch should be unreachable"));
     let ab_r = run_exe(dir.path(), &rust_exe, &["fail_abort"], &[]);
-    assert_eq!((ab_r.code, ab_r.stdout.clone()), (0, "strictness symbol undefined on this runtime\n".to_string()));
+    assert_eq!(ab_r.code, 101, "the Rust leg must panic too now");
+    assert_eq!(
+        (ab.code, ab.stdout.clone(), ab.stderr.clone()),
+        (ab_r.code, ab_r.stdout.clone(), ab_r.stderr.clone()),
+        "fail_abort: the runtimes disagree"
+    );
 
     // the IR0603 shape with the creation-site child diagnostic
     let oob = run_exe(dir.path(), &c_exe, &["fail_oob_read_zero"], &[]);

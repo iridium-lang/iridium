@@ -167,11 +167,12 @@ impl CgenHome {
                     && (n.starts_with("l1-")
                         || n.starts_with("l2-")
                         || n.starts_with("l3-")
-                        || n.starts_with("l4-"))
+                        || n.starts_with("l4-")
+                        || n.starts_with("l5-"))
             })
             .collect();
         v.sort();
-        assert!(!v.is_empty(), "no l1-*/l2-*/l3-*/l4-* corpus cases found");
+        assert!(!v.is_empty(), "no l1-*/l2-*/l3-*/l4-*/l5-* corpus cases found");
         v
     }
 
@@ -334,26 +335,31 @@ fn check_case(home: &CgenHome, case: &Path, tag: &str) {
 
     // 4. the four-way diff. The C tier's CONTRACT is the Rust native
     // tier (it is compile.rs arm for arm), so native is compared
-    // strictly on all three streams. The interpreter tiers are
-    // compared strictly on stdout + exit; their stderr joins only
-    // when it already agrees with native's — the native tier has a
-    // documented divergence there (the depth panic's span is the fn
-    // DECL site, irrt_check_depth's argument, while the interpreters
-    // report the recursion CALL site — SELFHOST_NOTES 5c layer 3),
-    // and the C tier follows the native shape.
-    assert_eq!(
-        c_run.code, o_tree.code,
-        "{name}/{tag}: exit code differs C({}) vs tree({})",
-        c_run.code, o_tree.code
-    );
-    assert_eq!(
-        c_run.code, o_mir.code,
-        "{name}/{tag}: exit code differs C vs mir"
-    );
+    // strictly on all three streams incl. the exit code. The
+    // interpreter tiers are compared strictly on stdout; their exit
+    // code and stderr join only when they already agree with
+    // native's — the native tier has documented divergences there:
+    // the depth panic's span is the fn DECL site (irrt_check_depth's
+    // argument) while the interpreters report the recursion CALL
+    // site, and a reference cycle alive at exit reports IR0620 and
+    // exits 101 while the interpreters have no exit-time report
+    // (exit 0). The C tier follows the native shape every time.
     assert_eq!(
         c_run.code, o_nat.code,
-        "{name}/{tag}: exit code differs C vs native"
+        "{name}/{tag}: exit code differs C({}) vs native({})",
+        c_run.code, o_nat.code
     );
+    if o_tree.code == o_nat.code {
+        assert_eq!(
+            c_run.code, o_tree.code,
+            "{name}/{tag}: exit code differs C({}) vs tree({})",
+            c_run.code, o_tree.code
+        );
+        assert_eq!(
+            c_run.code, o_mir.code,
+            "{name}/{tag}: exit code differs C vs mir"
+        );
+    }
     assert_eq!(
         c_run.stdout, o_tree.stdout,
         "{name}/{tag}: stdout differs C vs tree\n--C--\n{}\n--tree--\n{}",
@@ -548,4 +554,218 @@ fn l1_mutation_check_artifact() {
         run.stdout, oracle.stdout,
         "the artifact mutation was NOT caught — the differential is not inspecting bytes"
     );
+}
+
+// ---------------------------------------------------------------------------
+// L5: the corpus-wide walk (STAGE5_FULL=1)
+// ---------------------------------------------------------------------------
+
+/// One walk case, native-tier emission only (the layer corpus already
+/// pins three-tier TEXT parity; the walk's budget goes to breadth):
+/// emit with the natively built driver, compile -Werror, run, and
+/// compare stdout/stderr-modulo-path/exit against the tree
+/// interpreter and the Rust native tier. Check-fail cases (any
+/// driver exit != 0) compare the front end's diagnostics instead —
+/// the same check-driver pipeline stage4 has pinned for five
+/// releases, re-pinned here through the cgen driver.
+fn walk_case(home: &CgenHome, src: &Path, tag: &str) {
+    let name = src.file_name().unwrap().to_string_lossy().into_owned();
+    let emit = home.emit("native", src);
+    if emit.code != 0 {
+        // check-fail: the front end's diagnostics must equal `ir run`'s
+        // compile output (stdout empty, exit 1)
+        let oracle = spawn(
+            Command::new(ir_binary())
+                .args(["run"])
+                .arg(src)
+                .current_dir(&home.dir),
+        );
+        assert_eq!(emit.code, oracle.code, "{tag}/{name}: driver exit differs from ir run");
+        assert_eq!(emit.stdout, "", "{tag}/{name}: driver printed stdout on a rejected program");
+        assert_eq!(
+            norm_stderr(&emit.stderr),
+            norm_stderr(&oracle.stderr),
+            "{tag}/{name}: check diagnostics differ from ir run's"
+        );
+        return;
+    }
+    let exe = home.dir.join(format!(
+        "irr_walk_{}_{}",
+        std::process::id(),
+        tag.replace('-', "_")
+    ));
+    compile_c(&emit.stdout, &exe, &[]).unwrap_or_else(|e| panic!("{tag}/{name}: {e}"));
+    let c_run = run_prog(&exe, &home.dir);
+    let _ = std::fs::remove_file(&exe);
+
+    let o_tree = spawn(
+        Command::new(ir_binary())
+            .args(["run"])
+            .arg(src)
+            .current_dir(&home.dir),
+    );
+    let obin = home.dir.join(format!("irr_walk_o_{}_{}", std::process::id(), tag.replace('-', "_")));
+    let o_build = spawn(
+        Command::new(ir_binary())
+            .args(["build"])
+            .arg(src)
+            .arg(format!("--out={}", obin.display()))
+            .current_dir(&home.dir),
+    );
+    assert_eq!(o_build.code, 0, "{tag}/{name}: oracle ir build failed:\n{}", o_build.stderr);
+    let o_nat = run_prog(&obin, &home.dir);
+    let _ = std::fs::remove_file(&obin);
+
+    // native is the strict contract (span shapes, leak reports); the
+    // interpreter joins when it agrees with native (see check_case)
+    assert_eq!(c_run.code, o_nat.code, "{tag}/{name}: exit differs C({}) vs native({})", c_run.code, o_nat.code);
+    assert_eq!(c_run.stdout, o_nat.stdout, "{tag}/{name}: stdout differs C vs native");
+    assert_eq!(
+        norm_stderr(&c_run.stderr),
+        norm_stderr(&o_nat.stderr),
+        "{tag}/{name}: stderr differs C vs native\n--C--\n{}\n--native--\n{}",
+        c_run.stderr, o_nat.stderr
+    );
+    assert_eq!(c_run.stdout, o_tree.stdout, "{tag}/{name}: stdout differs C vs tree");
+    if o_tree.code == o_nat.code {
+        assert_eq!(c_run.code, o_tree.code, "{tag}/{name}: exit differs C vs tree");
+        assert_eq!(
+            norm_stderr(&c_run.stderr),
+            norm_stderr(&o_tree.stderr),
+            "{tag}/{name}: stderr differs C vs tree"
+        );
+    }
+}
+
+fn collect_ir(dir: &Path) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+        .filter_map(|e| Some(e.ok()?.path()))
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("ir"))
+        .collect();
+    v.sort();
+    v
+}
+
+/// The corpus-wide C-tier walk (STAGE5_FULL=1): the whole UI corpus
+/// (run-pass, panics, memory, modules trees), the examples, and a
+/// seeded grammar-soup fuzz leg — the tier-D differential requirement
+/// of slice 5c. Emission is native-only with an explicit budget
+/// (this test runs ~4 minutes; the layer corpus carries the
+/// three-tier text parity and the mutation checks).
+#[test]
+fn l5_corpus_walk_full() {
+    if std::env::var("STAGE5_FULL").map(|v| v == "1").unwrap_or(false) {
+        let home = CgenHome::get();
+        let ui = repo_root().join("crates/ir-driver/tests/ui");
+        let mut n = 0usize;
+
+        for sub in ["run-pass", "panics", "memory"] {
+            for src in collect_ir(&ui.join(sub)) {
+                walk_case(home, &src, sub);
+                n += 1;
+            }
+        }
+        for tree in [ui.join("modules"), repo_root().join("examples/modules")] {
+            for src in collect_ir(&tree) {
+                walk_case(home, &src, "modules");
+                n += 1;
+            }
+        }
+        for src in collect_ir(&repo_root().join("examples")) {
+            walk_case(home, &src, "examples");
+            n += 1;
+        }
+        eprintln!("corpus walk: {n} cases green");
+
+        // the fuzz leg: 150 seeded grammar-soup programs; those that
+        // check clean go through the C tier vs tree+native (the soup
+        // mostly fails to parse — the front end's robustness is
+        // fuzz_smoke's job; this leg pins the EMITTER on whatever
+        // shapes get through)
+        let dir = home.dir.join("fuzz");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut rng = crate_rng(0x5eed_5eed_5eed_5eed);
+        let mut built = 0usize;
+        for i in 0..150 {
+            let prog = fuzz_program(&mut rng);
+            let src = dir.join(format!("soup{i}.ir"));
+            std::fs::write(&src, &prog).unwrap();
+            let emit = home.emit("native", &src);
+            let oracle = spawn(
+                Command::new(ir_binary())
+                    .args(["run"])
+                    .arg(&src)
+                    .current_dir(&home.dir),
+            );
+            if emit.code != 0 {
+                // rejected: front-end parity (like the memory cases)
+                assert_eq!(emit.code, oracle.code, "soup{i}: exit differs");
+                assert_eq!(
+                    norm_stderr(&emit.stderr),
+                    norm_stderr(&oracle.stderr),
+                    "soup{i}: check diagnostics differ"
+                );
+                continue;
+            }
+            assert_eq!(oracle.code, 0, "soup{i}: driver accepted what ir run rejected");
+            let exe = dir.join(format!("soup{i}.bin"));
+            compile_c(&emit.stdout, &exe, &[]).unwrap_or_else(|e| panic!("soup{i}: {e}"));
+            let c_run = run_prog(&exe, &dir);
+            let _ = std::fs::remove_file(&exe);
+            let obin = dir.join(format!("soup{i}.o.bin"));
+            let o_build = spawn(
+                Command::new(ir_binary())
+                    .args(["build"])
+                    .arg(&src)
+                    .arg(format!("--out={}", obin.display()))
+                    .current_dir(&home.dir),
+            );
+            assert_eq!(o_build.code, 0, "soup{i}: oracle build failed");
+            let o_nat = run_prog(&obin, &dir);
+            let _ = std::fs::remove_file(&obin);
+            assert_eq!(c_run.code, o_nat.code, "soup{i}: exit differs C vs native");
+            assert_eq!(c_run.stdout, o_nat.stdout, "soup{i}: stdout differs C vs native");
+            assert_eq!(
+                norm_stderr(&c_run.stderr),
+                norm_stderr(&o_nat.stderr),
+                "soup{i}: stderr differs C vs native"
+            );
+            assert_eq!(c_run.stdout, oracle.stdout, "soup{i}: stdout differs C vs tree");
+            built += 1;
+        }
+        eprintln!("fuzz leg: {built} clean soup programs through the C tier");
+    }
+}
+
+// The xorshift64* PRNG and the grammar-soup sampler, mirroring
+// tests/common (a local copy: tests/common's random_program is not
+// reachable from this test binary without a module dance).
+fn crate_rng(seed: u64) -> u64 {
+    seed | 1
+}
+
+fn fuzz_program(state: &mut u64) -> String {
+    const PIECES: &[&str] = &[
+        "local", "function", "end", "if", "then", "else", "elseif", "while", "do", "for", "in",
+        "return", "break", "continue", "drop", "type", "x", "y", "xs", "self", "print", "ipairs",
+        "copy", "tostring", "0", "1", "42", "3.14", "\"str\"", "+", "-", "*", "/", "//", "%", "^",
+        "..", "==", "~=", "<", ">", "<=", ">=", "=", "+=", "(", ")", "{", "}", "[", "]", ",",
+        ":", ".", "#", "and", "or", "not", "nil", "true", "false", "\n", "\n", " ",
+    ];
+    let mut next = || {
+        let mut x = *state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        *state = x;
+        x.wrapping_mul(0x2545F4914F6CDD1D)
+    };
+    let n = (next() % 120) as usize;
+    let mut out = String::new();
+    for _ in 0..n {
+        out.push_str(PIECES[(next() as usize) % PIECES.len()]);
+        out.push(' ');
+    }
+    out
 }

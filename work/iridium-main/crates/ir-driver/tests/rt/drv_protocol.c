@@ -22,12 +22,13 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* the strictness symbols (irrt_not_a_function, irrt_abort) are
- * C-side-only by design (runtime.h: the Rust runtime leaves them
- * undefined — the generated dispatch default arm just returns and the
- * unreachable branches never fire there). Weak references keep this
- * driver linkable against BOTH runtimes; the Rust leg reports the
- * symbol's absence instead of the panic. */
+/* the strictness symbols (irrt_not_a_function, irrt_abort): since
+ * the step-0 num-for abort gave Term::Abort its first producer
+ * (Stage 5c), BOTH runtimes define them (ir-rt's copies landed with
+ * it); they used to be C-side-only because no produced code called
+ * them. The weak references stay (the address test keeps the
+ * fallback arm compilable), but both legs now take the panic path —
+ * the harness pins them driver-vs-driver. */
 __attribute__((weak)) void irrt_not_a_function(uint32_t site);
 __attribute__((weak)) void irrt_abort(const char *msg, size_t len, uint32_t site);
 

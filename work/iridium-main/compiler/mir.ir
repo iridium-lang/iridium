@@ -162,9 +162,12 @@ function new_mir()
         st_file = { }, st_lo = { }, st_hi = { },
         -- operand lists (args / items / record fields)
         ol_next = { }, ol_op = { }, ol_name = { },
-        -- blocks
+        -- blocks (bk_afile/alo/ahi: the abort term's span — the
+        -- Rust Term::Abort(msg, span) payload the printer drops;
+        -- Stage 5c's step-0 abort is its first producer)
         bk_fn = { }, bk_term = { }, bk_goto = { }, bk_cond = { },
         bk_then = { }, bk_else = { }, bk_ret = { }, bk_abort = { },
+        bk_afile = { }, bk_alo = { }, bk_ahi = { },
         -- functions
         mf_name = { }, mf_fid = { }, mf_nparams = { },
         mf_slot_start = { }, mf_slot_count = { },
@@ -774,12 +777,19 @@ function push_bk(m, mf: int): int
     local row = #m.bk_fn + 1
     table.insert(m.bk_fn, mf)
     table.insert(m.bk_term, TM_GOTO)
-    table.insert(m.bk_goto, 0)
+    -- the placeholder goto is the block's OWN id (Rust's Block::new
+    -- term: Goto(id)); it shows only for never-sealed blocks, which
+    -- first appear with the step-0 num-for shapes (the unreachable
+    -- header of a literal-0-step loop)
+    table.insert(m.bk_goto, row - P.id_at(m.mf_blk_start, mf))
     table.insert(m.bk_cond, 0)
     table.insert(m.bk_then, 0)
     table.insert(m.bk_else, 0)
     table.insert(m.bk_ret, 0)
     table.insert(m.bk_abort, "")
+    table.insert(m.bk_afile, 0)
+    table.insert(m.bk_alo, 0)
+    table.insert(m.bk_ahi, 0)
     return row
 end
 
@@ -798,6 +808,29 @@ end
 function set_bk_return(m, row: int, ret: int)
     m.bk_term[row] = TM_RETURN
     m.bk_ret[row] = ret
+end
+
+-- The abort term (Rust Term::Abort(msg, span)): the span rides in
+-- the bk_a* columns (the printer drops it, like Rust's; cgen reads
+-- it for the panic site). Stage 5c's step-0 abort is the only
+-- producer.
+function set_bk_abort(m, row: int, msg: string, file: int, lo: int, hi: int)
+    m.bk_term[row] = TM_ABORT
+    m.bk_abort[row] = msg
+    m.bk_afile[row] = file
+    m.bk_alo[row] = lo
+    m.bk_ahi[row] = hi
+end
+
+-- Seal the current block with an abort term. No fresh block after
+-- (Rust's seal() opens nothing; the callers switch_to where they go
+-- next — a continue_after_seal here used to orphan a block into the
+-- loop-exit wiring).
+function b_seal_abort(c, b, msg: string, file: int, lo: int, hi: int)
+    local m = c.m
+    local id = b.cur_blk
+    b_seal_into(c, b, id, "goto", id, 0, 0, 0)
+    set_bk_abort(m, bk_row_of(c, b, id), msg, file, lo, hi)
 end
 
 -- The by-decl slot table (Slots::by_decl — per function, keyed by
@@ -2139,13 +2172,113 @@ function b_lower_num_for(c, b, s: int)
     else
         step_val = op_const_int(m, 1)
     end
+    -- the step's static sign: a literal step picks the comparison
+    -- direction at lowering; a runtime step gets a sign-branch CFG
+    -- (found by Stage 5c's C-backend differential: the header always
+    -- tested i <= limit, so a negative step never iterated on the
+    -- MIR/native tiers — the tree interpreter was the only correct
+    -- tier; lower.rs's matching fix)
+    local step_sign = 0
+    if P.id_at(m.op_kind, step_val) == OP_CONST then
+        local ck = P.id_at(m.op_ck, step_val)
+        if ck == CK_INT then
+            local iv = P.id_at(m.op_ci, step_val)
+            if iv > 0 then
+                step_sign = 1
+            elseif iv < 0 then
+                step_sign = -1
+            end
+        elseif ck == CK_FLOAT then
+            local fv = fd_at(m.op_cf, step_val)
+            if fv > 0.0 then
+                step_sign = 1
+            elseif fv < 0.0 then
+                step_sign = -1
+            end
+        end
+    else
+        step_sign = 2
+    end
     b_push_stmt(c, b, ST_ASSIGN, pl_local(m, step_slot), 0, "", 0, step_val, 0, 0, 0, 0, 0, 0, P.file_of(p, var), P.lo_of(p, var), P.hi_of(p, var))
-    b_seal(c, b, "goto", header, 0, 0, 0)
-    -- header: i <= limit ?
-    b_switch_to(c, b, header)
-    local cmp = slots_temp(c, b, TY.T_BOOL)
-    b_push_stmt(c, b, ST_CMP, pl_local(m, cmp), 0, "", 0, 0, op_copy(m, pl_local(m, ivar)), op_copy(m, pl_local(m, limit_slot)), KA.BIN_LE, 0, 0, 0, P.file_of(p, var), P.lo_of(p, var), P.hi_of(p, var))
-    b_seal(c, b, "branch", body_blk, op_copy(m, pl_local(m, cmp)), exit, 0)
+    -- the direction rule (the tree interpreter's): up = i <= limit,
+    -- down = i >= limit; an INT step of 0 is the IR0604 step-0 abort
+    -- (the step-0 abort is Term::Abort's first producer); a FLOAT
+    -- 0/-0.0 step runs zero iterations
+    -- the zero const's kind follows the STEP SLOT's type (the
+    -- limit's — the quirk above): the loop var's own type is not
+    -- reliably Float at lowering time (lower.rs's matching note)
+    local var_is_float = TY.ty_kind_of(c.an.t, limit_ty) == TY.K_FLOAT
+    local zero_msg = "the `for` step is 0; the loop would never end"
+    local zfile = P.file_of(p, var)
+    local zlo = P.lo_of(p, var)
+    local zhi = P.hi_of(p, var)
+    if step ~= 0 then
+        zfile = P.file_of(p, step)
+        zlo = P.lo_of(p, step)
+        zhi = P.hi_of(p, step)
+    end
+    if step_sign == 1 then
+        b_seal(c, b, "goto", header, 0, 0, 0)
+        b_switch_to(c, b, header)
+        local cmp = slots_temp(c, b, TY.T_BOOL)
+        b_push_stmt(c, b, ST_CMP, pl_local(m, cmp), 0, "", 0, 0, op_copy(m, pl_local(m, ivar)), op_copy(m, pl_local(m, limit_slot)), KA.BIN_LE, 0, 0, 0, P.file_of(p, var), P.lo_of(p, var), P.hi_of(p, var))
+        b_seal(c, b, "branch", body_blk, op_copy(m, pl_local(m, cmp)), exit, 0)
+    elseif step_sign == -1 then
+        b_seal(c, b, "goto", header, 0, 0, 0)
+        b_switch_to(c, b, header)
+        local cmp = slots_temp(c, b, TY.T_BOOL)
+        b_push_stmt(c, b, ST_CMP, pl_local(m, cmp), 0, "", 0, 0, op_copy(m, pl_local(m, ivar)), op_copy(m, pl_local(m, limit_slot)), KA.BIN_GE, 0, 0, 0, P.file_of(p, var), P.lo_of(p, var), P.hi_of(p, var))
+        b_seal(c, b, "branch", body_blk, op_copy(m, pl_local(m, cmp)), exit, 0)
+    elseif step_sign == 0 then
+        -- a literal 0 step: int -> the abort before the loop (the
+        -- body lowers into unreachable blocks); float -> zero
+        -- iterations
+        if var_is_float then
+            b_seal(c, b, "goto", exit, 0, 0, 0)
+        else
+            local zb = b_new_block(c, b)
+            b_seal(c, b, "goto", zb, 0, 0, 0)
+            b_switch_to(c, b, zb)
+            b_seal_abort(c, b, zero_msg, zfile, zlo, zhi)
+        end
+    else
+        -- a runtime step: branch on the sign at run time (header:
+        -- step > 0; mid: step < 0; rest: the zero case — int aborts,
+        -- float exits; up/down test <= / >=)
+        local up_blk = b_new_block(c, b)
+        local mid_blk = b_new_block(c, b)
+        local down_blk = b_new_block(c, b)
+        local rest_blk = b_new_block(c, b)
+        local zero_op
+        if var_is_float then
+            zero_op = op_const_float(m, 0.0)
+        else
+            zero_op = op_const_int(m, 0)
+        end
+        b_seal(c, b, "goto", header, 0, 0, 0)
+        b_switch_to(c, b, header)
+        local pos = slots_temp(c, b, TY.T_BOOL)
+        b_push_stmt(c, b, ST_CMP, pl_local(m, pos), 0, "", 0, 0, op_copy(m, pl_local(m, step_slot)), zero_op, KA.BIN_GT, 0, 0, 0, P.file_of(p, var), P.lo_of(p, var), P.hi_of(p, var))
+        b_seal(c, b, "branch", up_blk, op_copy(m, pl_local(m, pos)), mid_blk, 0)
+        b_switch_to(c, b, mid_blk)
+        local neg = slots_temp(c, b, TY.T_BOOL)
+        b_push_stmt(c, b, ST_CMP, pl_local(m, neg), 0, "", 0, 0, op_copy(m, pl_local(m, step_slot)), zero_op, KA.BIN_LT, 0, 0, 0, P.file_of(p, var), P.lo_of(p, var), P.hi_of(p, var))
+        b_seal(c, b, "branch", down_blk, op_copy(m, pl_local(m, neg)), rest_blk, 0)
+        b_switch_to(c, b, rest_blk)
+        if var_is_float then
+            b_seal(c, b, "goto", exit, 0, 0, 0)
+        else
+            b_seal_abort(c, b, zero_msg, zfile, zlo, zhi)
+        end
+        b_switch_to(c, b, up_blk)
+        local c1 = slots_temp(c, b, TY.T_BOOL)
+        b_push_stmt(c, b, ST_CMP, pl_local(m, c1), 0, "", 0, 0, op_copy(m, pl_local(m, ivar)), op_copy(m, pl_local(m, limit_slot)), KA.BIN_LE, 0, 0, 0, P.file_of(p, var), P.lo_of(p, var), P.hi_of(p, var))
+        b_seal(c, b, "branch", body_blk, op_copy(m, pl_local(m, c1)), exit, 0)
+        b_switch_to(c, b, down_blk)
+        local c2 = slots_temp(c, b, TY.T_BOOL)
+        b_push_stmt(c, b, ST_CMP, pl_local(m, c2), 0, "", 0, 0, op_copy(m, pl_local(m, ivar)), op_copy(m, pl_local(m, limit_slot)), KA.BIN_GE, 0, 0, 0, P.file_of(p, var), P.lo_of(p, var), P.hi_of(p, var))
+        b_seal(c, b, "branch", body_blk, op_copy(m, pl_local(m, c2)), exit, 0)
+    end
     -- body
     local sc = b_open_scope(c, b)
     table.insert(b.lp_cont, step_blk)

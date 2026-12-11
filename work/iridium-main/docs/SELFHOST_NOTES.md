@@ -2166,3 +2166,66 @@ min/max/pow/wrapping_add/checked_add/sin/cos/tan/random+seed/pi),
 table.* (sort/concat/contains/map/filter/insert/reverse/remove with
 the higher-order calls through irr_dispatch), and io.stderr's raw
 write. 28 corpus cases total through the full gauntlet; stage5c 4/4.
+
+## Stage 5 slice 5c (layer 5): control-flow edges, the corpus walk, and the num-for direction bug
+
+The L5 corpus (tests/cgen/l5-*.ir + modutil.ir): numeric-for edges
+(default/explicit/negative steps, boundaries, break/continue, an
+empty range, a runtime step), iter-for (ipairs index/value pairs,
+nested arrays, break, the empty array, ipairs' stop-at-hole rule),
+nested break/continue binding their own loop, the reference-cycle
+leak case (a cycle alive at exit: the C and native tiers report
+IR0620 x2 and exit 101; the interpreters have no exit-time report
+and exit 0 — the harness's native-strict exit policy, like the
+depth-panic span before it), os.run/os.getenv/os.getpid/os.args
+through the C runtime (exit codes, signal death, spawn-failure nil,
+the argv-type runtime panic), and require/module exports (the site
+table carries the module's file id; module-file spans render
+without snippets on C and native alike — the native tier's
+module-source wart, now pinned as tier parity instead of
+interpreter-only behavior).
+
+**A third front-end bug found by the differential, fixed with
+regressions**: the numeric-for lowering in BOTH ir-mir lower.rs and
+mir.ir tested `i <= limit` unconditionally — a NEGATIVE step never
+iterated on the MIR/native tiers (the tree interpreter branches on
+the step's sign and was the only correct tier; the corpus had no
+negative-step loop, so every prior tier-differential missed it).
+The fix (both lowerings, byte-identical MIR text): a literal step
+picks the comparison statically (Le up / Ge down); a runtime step
+gets a sign-branch CFG (header: step > 0; mid: step < 0; the rest
+block is the zero case); an INT step of 0 is the IR0604 step-0
+panic at the step's span — Term::Abort's FIRST PRODUCER — and a
+FLOAT 0/-0.0 step runs zero iterations, like the tree. Two sub-
+findings: the step-0 abort needed the abort term's SPAN in the .ir
+arena (bk_afile/bk_alo/bk_ahi columns; the printers drop the span
+on both sides so the --emit=mir text is unchanged — only cgen reads
+it, for the panic site), and the zero-comparison's const kind must
+follow the STEP SLOT's type (the limit's — the var's own type is
+not reliably Float at lowering). Regressions:
+ui/run-pass/num-for-direction.ir (down/boundary/runtime/float-up/
+float-down) and ui/panics/for-step-zero.ir (exit 101 on every
+tier, the exact IR0604 message and span).
+
+**The strictness symbols moved into ir-rt**: with Term::Abort
+finally produced, compile.rs's Rt::Abort call became REACHABLE, and
+the first `ir build` of a step-0 program failed to LINK — irrt_abort
+was C-runtime-only by 5b design (no produced code called it). ir-rt
+now defines irrt_abort (the MIR interpreter's Term::Abort shape:
+IR0604, the caller's message, the site's span) and, for link
+completeness, irrt_not_a_function. The protocol battery's
+strictness cases upgraded from "the Rust leg reports the symbol's
+absence" to full driver-vs-driver parity (both legs panic
+identically) — a stronger pin than the old absence assertion.
+
+**The corpus-wide walk** (stage5c.rs l5_corpus_walk_full,
+STAGE5_FULL=1, native-tier emission with an explicit budget):
+ui/run-pass + ui/panics + ui/memory + both module trees + the
+examples, each through emit → cc -Werror → run vs the tree and
+native oracles (check-fail cases pin the front-end diagnostics
+through the cgen driver instead); plus a 150-program seeded
+grammar-soup fuzz leg — whatever checks clean goes through the C
+tier. The default (ungated) stage5c gauntlet now runs 33 corpus
+cases (l1-* through l5-*) through three-tier emitter text parity +
+-Werror compile + the four-way differential + ASan; stage5c is
+5/5, stage5 16/16.

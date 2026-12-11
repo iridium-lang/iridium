@@ -1,0 +1,7 @@
+-- An int `for` step of 0 is the IR0604 step-0 panic on EVERY tier
+-- (pinned after the 5c fix: the MIR/native tiers used to loop
+-- forever — the MIR tier's step budget fired, the native tier
+-- hung; the tree tier's panic is the specified behavior).
+for i = 1, 10, 0 do
+    print(i)
+end

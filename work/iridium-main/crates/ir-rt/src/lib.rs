@@ -711,6 +711,33 @@ pub fn rt_not_a_function(site: u32) -> ! {
     ))
 }
 
+/// The abort trampoline (compile.rs's Rt::Abort / runtime.c's
+/// irrt_abort). Stage 5c's step-0 num-for abort is Term::Abort's
+/// first producer — before it, the symbol was C-runtime-only by
+/// design (no produced code called it); now both runtimes define it,
+/// same shape as the MIR interpreter's Term::Abort arm: IR0604, the
+/// caller's message, the site's span, no label.
+#[no_mangle]
+pub extern "C" fn irrt_abort(msg: *const u8, len: usize, site: u32) -> ! {
+    let msg = unsafe { std::slice::from_raw_parts(msg, len) };
+    let msg = String::from_utf8_lossy(msg).into_owned();
+    panic_diag(Diagnostic::error(
+        code::BAD_OPERATION,
+        msg,
+        sites::span_of(site),
+    ))
+}
+
+/// The unresolved-callee trampoline (compile.rs's
+/// Rt::NotAFunctionStub / runtime.c's irrt_not_a_function) —
+/// unreachable from a well-typed program (the front end never
+/// lowers a call with the FID_MAX sentinel), defined so a Rust
+/// native link never depends on the C runtime's copy.
+#[no_mangle]
+pub extern "C" fn irrt_not_a_function(site: u32) -> ! {
+    rt_not_a_function(site)
+}
+
 pub fn rt_recursion_panic(name: &str, site: u32) -> ! {
     let depth = DEPTH.with(|c| c.get());
     panic_diag(Diagnostic::error(
