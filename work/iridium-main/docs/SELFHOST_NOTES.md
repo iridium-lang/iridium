@@ -2341,3 +2341,45 @@ the four-way differential, and irc build/run landed in layer 6; the
 STAGE5_DONE.md is the stage's acceptance report. Stage 5 is
 COMPLETE: irc is a real compiler, and after one Cranelift-built
 stage it rebuilds itself, byte-identically, forever.
+
+---
+
+## Status correction — Stage 5 is NOT yet verified (pre-CI)
+
+The 5f entry above, STAGE5_DONE.md as first written, and the tag
+`selfhost-stage5-done` all said COMPLETE. Correction, before any of
+it is mistaken for a verified claim: **the Stage 5 code is complete
+and compiles, but Stage 5 is NOT yet verified.** The stage5f
+bootstrap test and the full suite
+(`STAGE4_FULL=1 STAGE5_FULL=1 cargo test --workspace`) have not run
+in CI — everything to date ran only in the development container.
+
+What was done about it:
+
+- `.github/workflows/ci.yml` (commit "the CI pipeline"): five
+  independent jobs, fail-fast: false, per-job timeouts — `build`
+  (cargo build --release --workspace), `quick-tests`
+  (cargo test --workspace in the default quick modes, with a guard
+  step asserting STAGE4_FULL/STAGE5_FULL are NOT set there),
+  `stage5-runtime` (the stage5 tests: the rt/runtime.c harness
+  incl. the ASan/UBSan legs), `bootstrap` (cargo test -p ir-driver
+  --test stage5f -- --nocapture; stage2.c, stage3.c, the build logs
+  and the timing report are uploaded as artifacts on success AND
+  failure), and `full` (workflow_dispatch only, both FULL vars, the
+  long timeout). ubuntu-latest, rust-toolchain@stable, cc
+  present-checked, Swatinem/rust-cache.
+- Cargo.lock is committed now (it was .gitignore'd) so every job
+  can run --locked.
+- The tag `selfhost-stage5-done` is renamed
+  `selfhost-stage5-unverified`: it no longer claims verification.
+  `selfhost-stage5-done` will be created only once CI is green.
+
+Verification state at this writing, precisely: the full tree
+compiles (`cargo test --workspace --no-run` green, stage5f
+included); the quick workspace suite ran green in the container on
+the pre-stage5f tree (09:16–09:58); the stage5c full corpus walk
+(STAGE5_FULL=1, the 5d-equivalent whole-corpus tier-D walk) ran
+green in 216 s. The stage5f bootstrap test has never been executed
+anywhere — the CI `bootstrap` job is its first run — and
+STAGE4_FULL has not been run. STAGE5_DONE.md opens with this
+status block.

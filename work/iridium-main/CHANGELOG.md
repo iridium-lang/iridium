@@ -1,3 +1,32 @@
+## [Unreleased] — CI wiring + status: Stage 5 NOT yet verified
+
+Stage 5's code is complete and compiles (`cargo test --workspace
+--no-run` green, stage5f included), but it is NOT yet verified: the
+stage5f bootstrap test has never been executed anywhere — its
+first run is the CI `bootstrap` job — and the full suite
+(STAGE4_FULL=1/STAGE5_FULL=1) has not run. Locally green so far:
+the quick workspace suite (on the pre-stage5f tree) and the stage5c
+full corpus walk (STAGE5_FULL=1, 216 s). This entry wires up
+GitHub Actions so they can: `.github/workflows/ci.yml` with five
+independent jobs (fail-fast: false, per-job timeouts) — `build`
+(cargo build --release --workspace), `quick-tests`
+(cargo test --workspace in the default quick modes, a guard step
+asserting STAGE4_FULL/STAGE5_FULL are NOT set there),
+`stage5-runtime` (cargo test -p ir-driver --test stage5: the
+rt/runtime.c harness incl. the ASan/UBSan legs), `bootstrap`
+(cargo test -p ir-driver --test stage5f -- --nocapture, uploading
+stage2.c / stage3.c / build logs / the timing report as artifacts
+on success AND failure), and `full` (workflow_dispatch only,
+STAGE4_FULL=1 STAGE5_FULL=1, the long timeout). ubuntu-latest,
+rust-toolchain@stable, cc present-checked, Swatinem/rust-cache.
+
+Also in this entry: Cargo.lock is committed now (it was
+.gitignore'd) so the CI can run --locked; docs/STAGE5_DONE.md and
+SELFHOST_NOTES.md open with a NOT-YET-VERIFIED status correction;
+the tag `selfhost-stage5-done` is renamed
+`selfhost-stage5-unverified` — it no longer claims verification,
+and `selfhost-stage5-done` will be created only once CI is green.
+
 ## [Unreleased] — Stage 5, slice 5f: the bootstrap — Stage 5 COMPLETE
 
 The slice the whole stage existed for: after one `ir build`

@@ -1,6 +1,21 @@
 # STAGE5_DONE — Stage 5 acceptance report
 
-Stage 5 is complete: **`irc` is a real compiler**. It translates
+> **STATUS: NOT YET VERIFIED — AWAITING CI.** The Stage 5 code is
+> complete and compiles (`cargo test --workspace --no-run` green,
+> stage5f included), but the acceptance pinned below has not been
+> demonstrated end to end: **the stage5f bootstrap test has never
+> been executed anywhere** — its first run is the CI `bootstrap`
+> job — and the full suite (`STAGE4_FULL=1 STAGE5_FULL=1`) has not
+> run either. What has run locally: the quick workspace suite
+> (green, on the pre-stage5f tree) and the stage5c full corpus
+> walk (`STAGE5_FULL=1`, green, 216 s). The harnesses are wired up
+> in `.github/workflows/ci.yml` (jobs `quick-tests`,
+> `stage5-runtime`, `bootstrap`, `full`); this report's acceptance
+> claims hold only once those jobs are green. Until then the tag is
+> `selfhost-stage5-unverified` — `selfhost-stage5-done` will be
+> created only after CI is green.
+
+Stage 5's code is complete: **`irc` is a real compiler**. It translates
 `.ir` programs — including the compiler's own ~18,600-line source —
 into native executables through a C backend, with **no Rust in the
 loop after one Cranelift-built stage**, and the bootstrap is a
@@ -31,7 +46,8 @@ verified, the exact commands, and what is still Rust-only.
   each fixed with regressions.
 - **5f** — the bootstrap itself (this report's subject), plus the
   closing docs: this file, the `irc` section in USAGE.md, the 5f
-  slice log in SELFHOST_NOTES.md.
+  slice log in SELFHOST_NOTES.md. The harness is in; the bootstrap
+  test and the full suite await CI (the status block above).
 
 The plan's 5d (runtime-behavior corpus) and 5e (driver surface) were
 absorbed as 5c grew: the corpus walk already runs the whole UI corpus
@@ -82,7 +98,8 @@ cargo test --workspace --locked          # everything, including:
 cargo test -p ir-driver --test stage5f   # the bootstrap + the 33-case agreement
 ```
 
-Full mode (the gate before any Stage 5 commit):
+Full mode (the remaining gate — not yet run in CI; the manual
+`full` job):
 
 ```bash
 STAGE5_FULL=1 cargo test -p ir-driver --test stage5f   # + the whole UI walk
