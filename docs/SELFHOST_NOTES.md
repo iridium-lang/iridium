@@ -2383,3 +2383,70 @@ green in 216 s. The stage5f bootstrap test has never been executed
 anywhere — the CI `bootstrap` job is its first run — and
 STAGE4_FULL has not been run. STAGE5_DONE.md opens with this
 status block.
+
+## CI run 1 — the fixpoint HELD; two codegen bugs at the warning gate, fixed
+
+The CI `bootstrap` job was the stage5f bootstrap's first execution
+anywhere. Outcome, in order of the test's own assertions:
+
+- The corpus-walk leg (`bootstrap_corpus_walk_full`): **green** —
+  the 33-case layer corpus byte-identical through D1/D2/D3,
+  behaviorally diffed against the oracles.
+- The fixpoint: **HELD** — stage2.c == stage3.c byte-identical. On
+  the very first try, the compiler compiled by the compiler emitted
+  exactly what the Cranelift-built stage 1 emitted. This is the
+  property the whole stage existed for, and it survived its first
+  contact with reality untouched.
+- The strict pass (`cc -std=c11 -Wall -Wextra -Werror -pedantic`)
+  over the compiler's own C: **FAILED**, two distinct emitter bugs —
+  the first real bugs the C backend's output quality (as opposed to
+  its correctness) has surfaced:
+
+  1. **`-Werror=overlength-strings`**: `IRR_KEYS` — the interned
+     record-field-name blob, ~11.6 KB for the compiler's own
+     source — was emitted as ONE string literal. ISO C99 requires
+     compilers to support only 4095 characters in a string literal
+     (`5.2.4.1`), and gcc counts the length AFTER concatenation, so
+     the obvious chunked-literals fix does not exist (verified
+     empirically: two adjacent 3000-char literals still error). The
+     blob is now a `const char IRR_KEYS[] = {…}` byte-array
+     initializer — the IRR_SITES/IRR_SRC style, no length limit —
+     with byte-identical content, so `rt_init_keys`'s walk and the
+     whole runtime are untouched. Bytes ≥ 0x80 take an explicit
+     `(char)` cast (a bare `0xNN` above CHAR_MAX is
+     `-Werror=overflow`, also verified empirically).
+  2. **`-Werror=unused-but-set-variable`**: 11 slots in the
+     compiler's own MIR are write-only (an ignored parameter, a
+     discarded expression result) — declared and zeroed, stored to,
+     never value-read. The emitter now tracks value reads per
+     function (`place_val` and the `op_i64`/`op_f64`/`op_bool`
+     local fast paths mark; address-taken uses — `irrt_release`/
+     `irrt_drop` — never warn, so they need no mark) and emits one
+     `(void)vN;` per write-only slot at function exit — the same
+     idiom `irr_dispatch` already used for its parameters. The
+     tracker is deliberately conservative (a spurious `(void)` is
+     a harmless no-op; a missed one would be a warning), which is
+     why the fixed compiler C carries 30 `(void)` uses where gcc
+     only demanded 11.
+
+  Both fixes live in `compiler/cgen.ir` only — no Rust changes, no
+  runtime changes; and because all three tiers execute the same
+  emitter source, tier parity and the fixpoint hold by
+  construction (re-verified: see below).
+
+Local re-verification of the fixed tree (the exact stage5f steps,
+run directly, no test harness): stage1 `ir build` 3 s; stage2
+`irc build` 80 s → stage2.c 10.1 MB / 360 k lines; the strict pass
+**CLEAN in 27 s**; stage3 `irc build` via the cc-built D2 (2328 s
+on a slow container core) → **stage3.c == stage2.c** (fixpoint
+re-confirmed on the fixed emitter); the stage5c discipline green on
+a 6-case corpus smoke
+(l1-hello, l2-concat, l3-fns, l4-array, l4-record, l5-numfor:
+tree/mir/native byte-identical emission, strict compile clean,
+runtime behavior matching the `ir run` oracle).
+
+Still not verified: the quick workspace suite on the fixed tree,
+the stage5-runtime job, the full suite (`STAGE4_FULL=1
+STAGE5_FULL=1`), and everything on CI itself. The tag stays
+`selfhost-stage5-unverified` until the CI `bootstrap` job is green
+on the fixed tree.

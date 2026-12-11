@@ -1,19 +1,30 @@
 # STAGE5_DONE — Stage 5 acceptance report
 
-> **STATUS: NOT YET VERIFIED — AWAITING CI.** The Stage 5 code is
-> complete and compiles (`cargo test --workspace --no-run` green,
-> stage5f included), but the acceptance pinned below has not been
-> demonstrated end to end: **the stage5f bootstrap test has never
-> been executed anywhere** — its first run is the CI `bootstrap`
-> job — and the full suite (`STAGE4_FULL=1 STAGE5_FULL=1`) has not
-> run either. What has run locally: the quick workspace suite
-> (green, on the pre-stage5f tree) and the stage5c full corpus
-> walk (`STAGE5_FULL=1`, green, 216 s). The harnesses are wired up
-> in `.github/workflows/ci.yml` (jobs `quick-tests`,
-> `stage5-runtime`, `bootstrap`, `full`); this report's acceptance
-> claims hold only once those jobs are green. Until then the tag is
-> `selfhost-stage5-unverified` — `selfhost-stage5-done` will be
-> created only after CI is green.
+> **STATUS: NOT YET VERIFIED — the first CI run held the fixpoint and
+> surfaced two C-codegen bugs at the warning gate, both fixed; the
+> green run is still pending.** The CI `bootstrap` job executed the
+> stage5f test for the first time: the corpus-walk leg passed, and —
+> the headline — **the fixpoint held**: stage2.c == stage3.c,
+> byte-identical, the compiler compiled by the compiler emitting
+> exactly what the stage-1 (Cranelift) driver emitted. What failed is
+> the `-Werror` pass over the compiler's own C that follows the
+> fixpoint check, on two counts: `overlength-strings` (IRR_KEYS, the
+> ~11.6 KB interned-key blob, was one string literal — ISO C99 only
+> requires 4095, and gcc counts the length after concatenation, so
+> chunked literals do not help) and `unused-but-set-variable` (11
+> write-only MIR slots: declared, stored, never value-read). Both are
+> fixed in `compiler/cgen.ir`: IRR_KEYS is now a `const char[]`
+> byte-array initializer (IRR_SITES/IRR_SRC style — same bytes, no
+> length limit; the runtime walk is untouched), and write-only slots
+> get one `(void)vN;` use each at function exit (the dispatch's
+> existing idiom), driven by per-function value-read tracking. The
+> fixed tree passes the whole bootstrap locally: stage2.c
+> strict-clean under `-Wall -Wextra -Werror -pedantic` (27 s), the
+> fixpoint re-confirmed, corpus tier-parity + tier-D green on a
+> 6-case smoke. The full suite (`STAGE4_FULL=1 STAGE5_FULL=1`) has
+> still not run, and CI has not run on the fixed tree — until it is
+> green, the tag stays `selfhost-stage5-unverified`;
+> `selfhost-stage5-done` will be created only after that.
 
 Stage 5's code is complete: **`irc` is a real compiler**. It translates
 `.ir` programs — including the compiler's own ~18,600-line source —
@@ -47,7 +58,10 @@ verified, the exact commands, and what is still Rust-only.
 - **5f** — the bootstrap itself (this report's subject), plus the
   closing docs: this file, the `irc` section in USAGE.md, the 5f
   slice log in SELFHOST_NOTES.md. The harness is in; the bootstrap
-  test and the full suite await CI (the status block above).
+  test's first run (the CI `bootstrap` job) held the fixpoint and
+  flushed two codegen bugs out at the warning gate — both fixed
+  (see the status block above); the green run and the full suite
+  are what still await CI.
 
 The plan's 5d (runtime-behavior corpus) and 5e (driver surface) were
 absorbed as 5c grew: the corpus walk already runs the whole UI corpus
