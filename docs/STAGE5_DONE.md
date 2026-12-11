@@ -1,30 +1,42 @@
 # STAGE5_DONE — Stage 5 acceptance report
 
-> **STATUS: NOT YET VERIFIED — the first CI run held the fixpoint and
-> surfaced two C-codegen bugs at the warning gate, both fixed; the
-> green run is still pending.** The CI `bootstrap` job executed the
-> stage5f test for the first time: the corpus-walk leg passed, and —
-> the headline — **the fixpoint held**: stage2.c == stage3.c,
-> byte-identical, the compiler compiled by the compiler emitting
-> exactly what the stage-1 (Cranelift) driver emitted. What failed is
-> the `-Werror` pass over the compiler's own C that follows the
-> fixpoint check, on two counts: `overlength-strings` (IRR_KEYS, the
-> ~11.6 KB interned-key blob, was one string literal — ISO C99 only
-> requires 4095, and gcc counts the length after concatenation, so
-> chunked literals do not help) and `unused-but-set-variable` (11
-> write-only MIR slots: declared, stored, never value-read). Both are
-> fixed in `compiler/cgen.ir`: IRR_KEYS is now a `const char[]`
-> byte-array initializer (IRR_SITES/IRR_SRC style — same bytes, no
-> length limit; the runtime walk is untouched), and write-only slots
-> get one `(void)vN;` use each at function exit (the dispatch's
-> existing idiom), driven by per-function value-read tracking. The
-> fixed tree passes the whole bootstrap locally: stage2.c
-> strict-clean under `-Wall -Wextra -Werror -pedantic` (27 s), the
-> fixpoint re-confirmed, corpus tier-parity + tier-D green on a
-> 6-case smoke. The full suite (`STAGE4_FULL=1 STAGE5_FULL=1`) has
-> still not run, and CI has not run on the fixed tree — until it is
-> green, the tag stays `selfhost-stage5-unverified`;
-> `selfhost-stage5-done` will be created only after that.
+> **STATUS: NOT YET VERIFIED — CI run 2 held the fixpoint AND passed
+> the strict gate; the corpus-agreement leg then tripped three
+> TEST-HARNESS bugs (never-run code), all fixed and the whole ungated
+> flow re-verified locally; the green CI run is still pending.** Run 2
+> of the `bootstrap` job took stage5f past both of run 1's failures:
+> `cc -Werror -pedantic` over the compiler's own C **clean** (19-28 s)
+> and **the fixpoint held** — stage2.c == stage3.c, 359,577 lines /
+> 10,125,219 bytes — both now demonstrated by CI itself. The failure
+> moved into the corpus-agreement leg, harness code that had never
+> executed anywhere (run 1 died upstream of it), on three counts, all
+> fixed in `tests/stage5f.rs` (no compiler, no runtime changes):
+> (1) `compile_c` fed cc a `<case>.c.gen` path — cc picks the
+> language by extension and hands unknown suffixes to the linker, so
+> ld died parsing C as a linker script; the cc line now carries an
+> explicit `-x c … -x none` bracket (the `.gen` name stays — the CI
+> artifact glob matches it). (2) `install_driver` returned the
+> overwritten slot path, making the leg's "three-driver parity"
+> compare D3 with itself three times; it now returns each stage's own
+> `stageN-driver` path, so D1/D2/D3 parity is real. (3) the
+> C-vs-interpreter stderr compare used exit-code agreement as the
+> join condition where stage5c's rule (which stage5f's own comment
+> cites) is per-stream — the interpreter's stderr joins only when it
+> already agrees with native's (the depth-panic span and the
+> exit-time cycle report are the documented divergences); both
+> compare sites now mirror `stage5c.rs check_case`. Also
+> `quick-tests`/`bootstrap` timeouts 90 → 150 min: the same commit
+> measured 1288 s and 2618 s of stage5f test time across run-2 jobs —
+> a 2x runner spread — and quick-tests runs this test too. The fixed
+> tree passes the ENTIRE ungated stage5f flow locally (the exact
+> steps, run directly): stage1 3.7 s, stage2 78 s, strict pass clean,
+> stage3 → fixpoint, and the corpus agreement over all 33 l-cases —
+> D1/D2/D3 emissions byte-identical per case, every case
+> strict-clean, four-way diff green. The full suite
+> (`STAGE4_FULL=1 STAGE5_FULL=1`) has still not run, and CI has not
+> run on the fixed tree — until it is green, the tag stays
+> `selfhost-stage5-unverified`; `selfhost-stage5-done` will be
+> created only after that.
 
 Stage 5's code is complete: **`irc` is a real compiler**. It translates
 `.ir` programs — including the compiler's own ~18,600-line source —

@@ -2450,3 +2450,101 @@ the stage5-runtime job, the full suite (`STAGE4_FULL=1
 STAGE5_FULL=1`), and everything on CI itself. The tag stays
 `selfhost-stage5-unverified` until the CI `bootstrap` job is green
 on the fixed tree.
+
+## CI run 2 — the fixpoint and the strict gate green ON CI; three harness bugs in the never-run corpus leg, fixed
+
+Run 2 of the `bootstrap` job (the first on the run-1-fixed tree)
+took stage5f past both of run 1's failures. In the test's own
+order:
+
+- The corpus-walk leg (`bootstrap_corpus_walk_full`): green
+  (no-op — it is the STAGE5_FULL-gated leg; CI never sets it).
+- The bootstrap itself: **green end to end** — stage1
+  28-54 s, stage2 56-91 s, stage3 622-1235 s (the two run-2
+  jobs of the same commit measured a 2x runner spread), and the
+  two properties run 1 failed on now hold ON CI: the strict
+  pass (`cc -std=c11 -Wall -Wextra -Werror -pedantic -O1`) over
+  the compiler's own 10.1 MB C is **clean** (19-28 s), and the
+  **fixpoint held** — stage2.c == stage3.c, 359,577 lines /
+  10,125,219 bytes, the wrapper-fidelity check included.
+- The corpus-agreement leg: **FAILED on its first case** — and
+  the failure is not a compiler bug at all. Three bugs in the
+  harness's own never-executed code (run 1 died at the strict
+  gate, upstream of this leg), all in `tests/stage5f.rs`:
+
+  1. **`compile_c` fed cc a `.c.gen` path.** The helper writes
+     the emitted C to `<exe>.c.gen` (the kept-for-inspection
+     convention the CI artifact glob `*.c.gen` also matches) and
+     passed THAT path to cc. cc picks a file's language from
+     its extension; an unrecognized suffix is handed to the
+     LINKER as an object, and ld died parsing C text as a
+     linker script: "file format not recognized; treating as
+     linker script … :5: syntax error" (it read the C's first
+     lines as linker-script commands). stage5c's green helper
+     (`gen.c`, a plain `.c`) never hit this. Fix: the cc line
+     spells the language out — `-x c` before the file, `-x
+     none` after (restoring extension detection for
+     `rt/runtime.c`, which follows it). The `.gen` name itself
+     stays: the artifact contract is unchanged.
+  2. **The "three-driver emission parity" compared D3 with
+     itself.** `install_driver` installs each stage's build
+     into the slot (`cgen-driver`, the exe-dir lookup target
+     `irc` invokes) but RETURNED the slot path — which every
+     stage overwrites. The Fix struct's d1/d2/d3 were therefore
+     all the same PathBuf, and the leg's parity asserts (e1 ==
+     e2 == e3, "the fixpoint does not generalize") compared the
+     final binary's emission with itself, three times,
+     vacuously. run_bootstrap's own comments say the design
+     keeps each driver "a stable path of its own" (the
+     `stageN-driver` stems) precisely because the slot is
+     overwritten; the helper now returns those. The parity is
+     real now — and it HELD locally (below), which is also a
+     stronger result than CI's run-2 vacuous pass.
+  3. **The interpreter join condition contradicted stage5c's
+     rule.** `corpus_agreement` (and `walk_case_5f`) gated BOTH
+     the C-vs-tree exit-code and stderr compares on
+     `o_tree.code == o_nat.code`. But the rule the leg's own
+     comment cites ("the interpreter joins when it agrees with
+     native — see stage5c.rs check_case") is per-stream:
+     stderr joins only when the interpreter's stderr already
+     equals native's. l3-depth exposed the difference: exit
+     codes agree (101 == 101) while the stderrs legitimately
+     diverge — the native/C tier reports the depth panic at the
+     fn DECL site (irrt_check_depth's argument, `main.ir:3:15`)
+     while the interpreter reports the recursion CALL site with
+     the real path; norm_stderr strips the `-->` line but not
+     the snippet/caret lines under it. stage5c's comment
+     documents exactly this divergence (plus the exit-time
+     cycle report, l5-cycle-leak: native/C report IR0620 and
+     exit 101, the interpreter exits 0 — that one the
+     exit-code guard already skipped). Both sites now mirror
+     check_case: exit under exit-agreement, stderr under
+     stderr-agreement.
+
+  Plus one non-bug change in `.github/workflows/ci.yml`: the
+  bootstrap job's two run-2 executions of the same commit
+  measured 1288 s and 2618 s of stage5f test time — a 2x
+  runner spread (the stage legs alone: 621 s vs 1235 s) — and
+  `quick-tests` runs the same ungated stage5f on top of the
+  ~42-min quick suite, now with the corpus leg completing after
+  the fixpoint. Both jobs' timeouts go 90 → 150 minutes so a
+  slow runner cannot time a green run out.
+
+Local re-verification of the fixed tree (the exact stage5f
+steps, run directly, no test harness): stage1 `ir build` 3.7 s;
+stage2 `irc build` via D1 78 s (stage2.c 10,125,219 bytes —
+byte-identical to both CI runs'); the strict pass CLEAN 28 s;
+the corpus agreement over all 33 l-cases with the fixed cc
+line — D1/D2 emission parity per case (e1 == e2, all 33), every
+case's C strict-clean under `-Wall -Wextra -Werror -pedantic`,
+and the four-way diff (C vs `ir run` vs `ir build` native)
+green, including l3-depth and l5-cycle-leak under the corrected
+join rule; stage3 `irc build` via D2 → **stage3.c == stage2.c**
+(fixpoint re-confirmed on the fixed harness tree), and the
+corpus agreement re-run with D3: e3 == the saved e1 reference
+for all 33 cases (three-driver parity, real this time),
+compile + run + four-way diff green. The never-run surfaces
+that remain: the quick workspace suite on this tree, the
+stage5-runtime job, the full suite, and CI itself. The tag
+stays `selfhost-stage5-unverified` until the CI `bootstrap` job
+is green on it.

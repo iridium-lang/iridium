@@ -53,8 +53,11 @@ jobs:
     name: quick-tests (default quick modes)
     runs-on: ubuntu-latest
     # the quick workspace suite measured ~42 min in the dev container
-    # on a warm build; cold-compile + slower CI runners need headroom
-    timeout-minutes: 90
+    # on a warm build — and it runs stage5f's ungated bootstrap too,
+    # which CI run 2 measured at 1288-2618 s of test time by runner
+    # speed (the same commit, a 2x spread) plus the corpus leg now;
+    # cold-compile + a slow runner need the room
+    timeout-minutes: 150
     strategy:
       fail-fast: false
     steps:
@@ -94,7 +97,11 @@ jobs:
   bootstrap:
     name: "bootstrap (stage5f: stage1 -> stage2 -> stage3)"
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    # CI run 2 measured 2618 s of test time on a slow runner — the
+    # stage legs alone ranged 621-1235 s between jobs on the same
+    # commit — and the corpus agreement leg (~5-10 min) now completes
+    # after them; 150 gives even a 2x-slow runner room to finish
+    timeout-minutes: 150
     strategy:
       fail-fast: false
     steps:

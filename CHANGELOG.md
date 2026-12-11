@@ -1,3 +1,59 @@
+## [Unreleased] — CI run 2: the fixpoint and the strict gate green ON CI; three harness bugs in the never-run corpus leg, fixed
+
+CI run 2 took the bootstrap past both of run 1's failures — the
+strict pass over the compiler's own C is **clean** and the
+**fixpoint held**, both now demonstrated by CI itself, not just
+locally. What fell over this time is the corpus-agreement leg,
+test-harness code that had never executed anywhere (run 1 died at
+the strict gate, upstream of it). Three bugs, all in
+`tests/stage5f.rs` — no compiler, no runtime changes:
+
+- **cc of the corpus C failed on the very first case**:
+  `compile_c` writes the emitted text to `<case>.c.gen` and hands
+  THAT path to cc — and cc picks a file's language from its
+  extension, so an unrecognized one is passed through to the
+  LINKER as an object; ld then dies parsing C text as a linker
+  script ("file format not recognized; treating as linker
+  script … syntax error"). The cc line now spells the language
+  out — `-x c` before the file, `-x none` after (restoring
+  extension detection for `rt/runtime.c`). The `.gen` name stays:
+  the CI artifact glob (`*.c.gen`) collects these files on
+  failure.
+- **the "three-driver emission parity" compared the final binary
+  with itself**: `install_driver` returned the SLOT path
+  (`cgen-driver`), which every stage overwrites — so the Fix
+  struct's d1/d2/d3 were all the same PathBuf and the parity
+  asserts were vacuous (D3 vs D3 vs D3). It now returns each
+  build's own stable path (the `stageN-driver` stems — what the
+  run_bootstrap comments said the design keeps "so each driver
+  [has] a path of its own"), making the parity real: D1
+  (Cranelift), D2 and D3 (cc) must agree on every corpus
+  emission.
+- **the interpreter join condition contradicted stage5c's**:
+  `corpus_agreement`/`walk_case_5f` compared C-vs-tree stderr
+  under exit-code agreement, but stage5c's rule (and stage5f's
+  own comment) is per-stream: the interpreter's stderr joins
+  only when it already agrees with native's — the depth panic's
+  span is the fn DECL site on native/C while the interpreter
+  reports the CALL site (l3-depth), and a cycle alive at exit
+  reports IR0620/exits 101 while the interpreter exits 0
+  (l5-cycle-leak). Both sites now mirror `stage5c.rs
+  check_case` exactly.
+- **ci.yml**: the bootstrap job's two runs of the same commit
+  measured 1288 s and 2618 s of test time (the stage legs alone
+  ranged 621-1235 s — a 2x runner spread), and `quick-tests`
+  runs the same ungated stage5f test on top of the ~42-min quick
+  suite; both jobs' timeouts go 90 → 150 minutes so a slow
+  runner finishing the (now longer, corpus leg included) test
+  cannot time out red.
+
+Re-verified locally, the exact stage5f steps run directly (no
+harness): stage1 3.7 s, stage2 78 s, the strict pass clean
+(28 s), and the corpus agreement over all 33 l-cases — D1/D2/D3
+emissions byte-identical per case, every case strict-clean under
+`-Wall -Wextra -Werror -pedantic` through the fixed cc line, and
+the four-way diff (C vs tree vs native) green.
+
 ## [Unreleased] — CI run 1: the fixpoint HELD; two C-codegen bugs at the warning gate, fixed
 
 The first execution of the stage5f bootstrap anywhere — the CI
