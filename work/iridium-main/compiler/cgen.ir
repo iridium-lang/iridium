@@ -400,6 +400,7 @@ function new_ctx(lc, src: string)
             lab_exit_used = false,
             chain_heads = { },            -- per-fn stmt chains
             chain_next = { },
+            reads = { },                  -- per-fn: slot value-read marks
         },
         -- output line arrays (the file is assembled from these)
         out = {
@@ -605,6 +606,8 @@ function place_val(g, mf: int, prow: int): string
     if k == PL_LOCAL then
         local l = id_at(g.lc.m.pl_slot, prow)
         local kd = slot_kind(g, mf, l)
+        -- a value load of slot l: feeds the (void) pass at the exit
+        g.env.reads[l + 1] = 1
         if kd == KIND_BOXED then
             local t = tvar(g, "t")
             table.insert(g.out.body, "    Val " .. t .. " = " .. slot_var(l) .. ";")
@@ -806,6 +809,7 @@ function op_i64(g, mf: int, orow: int): string
     if place_view(g, mf, prow) == PL_LOCAL then
         local l = id_at(g.lc.m.pl_slot, prow)
         if slot_kind(g, mf, l) == KIND_INT then
+            g.env.reads[l + 1] = 1
             return slot_var(l)
         end
     end
@@ -833,6 +837,7 @@ function op_f64(g, mf: int, orow: int): string
     if place_view(g, mf, prow) == PL_LOCAL then
         local l = id_at(g.lc.m.pl_slot, prow)
         if slot_kind(g, mf, l) == KIND_FLOAT then
+            g.env.reads[l + 1] = 1
             return slot_var(l)
         end
     end
@@ -860,6 +865,7 @@ function op_bool(g, mf: int, orow: int): string
     if place_view(g, mf, prow) == PL_LOCAL then
         local l = id_at(g.lc.m.pl_slot, prow)
         if slot_kind(g, mf, l) == KIND_BOOL then
+            g.env.reads[l + 1] = 1
             return slot_var(l)
         end
     end
@@ -1709,6 +1715,14 @@ function emit_fn(g, mf: int)
     mark_labels(g, mf, first, nblk)
 
     g.env.nt = 0
+    -- per-fn value-read tracking for the (void) pass at the exit:
+    -- place_val and the typed operand fast paths mark a slot every
+    -- time its VALUE is loaded; an unmarked slot is write-only
+    local reads: int[] = { }
+    while #reads < nslots do
+        table.insert(reads, 0)
+    end
+    g.env.reads = reads
     table.insert(g.out.body, "")
     table.insert(g.out.body, "/* " .. sd_at(g.lc.m.mf_name, mf) .. " */")
     -- irr_main is extern (runtime.h declares it; irr_boot calls it);
@@ -1819,6 +1833,17 @@ function emit_fn(g, mf: int)
             end
         end
         l -= 1
+    end
+    -- write-only slots (a value never loaded: an ignored param, a
+    -- discarded expression result): the zeroing and the stores stay
+    -- (stores carry side effects), and one (void) use each keeps
+    -- -Werror=unused-but-set-variable quiet — the dispatch's idiom
+    l = 0
+    while l < nslots do
+        if not (is_main and l < nglob) and id_at(g.env.reads, l + 1) == 0 then
+            table.insert(g.out.body, "    (void)" .. slot_var(l) .. ";")
+        end
+        l += 1
     end
     table.insert(g.out.body, "    irrt_depth_exit();")
     table.insert(g.out.body, "    *ret = rv;")
@@ -1950,7 +1975,11 @@ function emit_preamble(g)
     -- and indexes through it), so the storage and the published
     -- pointer are two objects. The storage is padded to >= 1 slot
     -- (a zero-length array is not ISO C); IRR_N_KEYS stays exact.
-    table.insert(g.out.head, "const char IRR_KEYS[] = " .. keys_literal(g) .. ";")
+    -- The blob itself is a byte ARRAY, not a string literal — see
+    -- emit_keys_array (the overlength-strings rule counts the length
+    -- after concatenation, so a >4095-byte blob cannot be spelled
+    -- as literals at all).
+    emit_keys_array(g)
     local nptr = #g.st.keys
     if nptr < 1 then
         nptr = 1
@@ -2002,16 +2031,69 @@ function u32bytes(x: int): string
         ",0x" .. hd((x // 16777216) % 256 // 16 + 1) .. hd((x // 16777216) % 256 % 16 + 1)
 end
 
--- The interned key names as one C literal ("name\0name\0...").
-function keys_literal(g): string
-    local out = "\""
+-- One key-table byte as a char initializer: plain hex below 0x80,
+-- an explicit cast above (a bare 0xNN > CHAR_MAX is -Werror=
+-- overflow under -Wall; the cast is the documented implementation-
+-- defined conversion and lands the same byte either way).
+function key_byte(b: int): string
+    if b > 127 then
+        return "(char)0x" .. hd(b // 16 + 1) .. hd(b % 16 + 1)
+    end
+    return "0x" .. hd(b // 16 + 1) .. hd(b % 16 + 1)
+end
+
+-- The interned key names as a byte array ("name\0name\0..." — one
+-- NUL after every name, the walk's delimiter). NOT a string literal:
+-- the table is one logical string and -Woverlength-strings (on in
+-- the strict pass) counts the length AFTER concatenation — the
+-- compiler's own key table is ~11.6 KB, past the 4095 ISO C99
+-- requires, and no literal spelling avoids it. An initializer list
+-- has no such limit (IRR_SITES / IRR_SRC style); the byte sequence
+-- is exactly the blob the walk always consumed.
+function emit_keys_array(g)
+    table.insert(g.out.head, "const char IRR_KEYS[] = {")
+    local line = "    "
+    local cnt = 0
     local i = 1
     local n = #g.st.keys
     while i <= n do
-        out = out .. c_str_body(sd_at(g.st.keys, i)) .. "\\000"
+        local cps = string.codepoints(sd_at(g.st.keys, i))
+        local j = 1
+        local m = #cps
+        while j <= m do
+            local bytes = cp_bytes(id_at(cps, j))
+            local k = 1
+            local bn = #bytes
+            while k <= bn do
+                line = line .. key_byte(id_at(bytes, k)) .. ","
+                cnt += 1
+                if cnt == 16 then
+                    table.insert(g.out.head, line)
+                    line = "    "
+                    cnt = 0
+                end
+                k += 1
+            end
+            j += 1
+        end
+        line = line .. "0x00,"
+        cnt += 1
+        if cnt == 16 then
+            table.insert(g.out.head, line)
+            line = "    "
+            cnt = 0
+        end
         i += 1
     end
-    return out .. "\""
+    if n == 0 then
+        -- no keys: still a one-byte body ("{}" is not ISO C, and
+        -- the array must exist for IRR_KEYS_PTRS's filler to see)
+        table.insert(g.out.head, "    0x00,")
+    end
+    if cnt > 0 then
+        table.insert(g.out.head, line)
+    end
+    table.insert(g.out.head, "};")
 end
 
 function emit_dispatch(g)

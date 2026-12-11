@@ -1,3 +1,47 @@
+## [Unreleased] — CI run 1: the fixpoint HELD; two C-codegen bugs at the warning gate, fixed
+
+The first execution of the stage5f bootstrap anywhere — the CI
+`bootstrap` job — delivered the headline result: **the fixpoint
+held on the first try** (stage2.c == stage3.c, byte-identical; the
+corpus-walk leg green too). What failed was the strict pass over
+the compiler's own C that follows the fixpoint check — two emitter
+bugs, both output-quality issues, both now fixed in
+`compiler/cgen.ir` (no Rust changes, no runtime changes):
+
+- **IRR_KEYS as a string literal tripped
+  `-Werror=overlength-strings`**: the interned record-field-name
+  blob is ~11.6 KB for the compiler's own source, ISO C99 only
+  requires string literals of 4095 characters, and gcc counts the
+  length after concatenation (so chunked adjacent literals are no
+  fix — verified empirically). The blob is now a
+  `const char IRR_KEYS[] = {…}` byte-array initializer
+  (IRR_SITES/IRR_SRC style): byte-identical content, no length
+  limit, `rt_init_keys`'s walk untouched. Bytes ≥ 0x80 are emitted
+  with an explicit `(char)` cast (a bare hex constant above
+  CHAR_MAX is `-Werror=overflow`).
+- **11 write-only MIR slots tripped
+  `-Werror=unused-but-set-variable`** (an ignored parameter, a
+  discarded expression result: declared and stored to, never
+  value-read). The emitter now tracks slot value reads per
+  function (`place_val` + the `op_i64`/`op_f64`/`op_bool` local
+  fast paths mark; address-taken uses — drops/releases — never
+  warn) and emits one `(void)vN;` per write-only slot at function
+  exit, `irr_dispatch`'s existing idiom. The tracker is
+  conservative by design — the fixed compiler C carries 30 `(void)`
+  uses where gcc demanded 11, the extras harmless no-ops.
+
+Because all three execution tiers run the same emitter source,
+tier parity and the fixpoint hold by construction on the fixed
+tree — and they were re-verified directly (the stage5f steps run
+manually): stage1 3 s, stage2 80 s (stage2.c 10.1 MB / 360 k
+lines), the strict pass CLEAN in 27 s, stage3.c == stage2.c (stage3:
+2328 s on a slow container core), and
+the stage5c discipline green on a 6-case corpus smoke
+(tree/mir/native byte-identical, strict compile clean, behavior
+matching the `ir run` oracle). CI has not run on the fixed tree
+yet; the tag stays `selfhost-stage5-unverified` until the
+`bootstrap` job is green on it.
+
 ## [Unreleased] — CI wiring + status: Stage 5 NOT yet verified
 
 Stage 5's code is complete and compiles (`cargo test --workspace
