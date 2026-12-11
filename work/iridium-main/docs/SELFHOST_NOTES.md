@@ -2273,3 +2273,71 @@ swapped in both lowerings; temp slots' dummy-span shape; global
 type-flow + the and-chain narrowing + global-value-read borrows it
 exposed; the num-for direction bug) all fixed with regressions.
 STOPPING here for the 5d go-ahead.
+
+## Stage 5 slice 5f: the bootstrap — stage1 -> stage2 -> stage3, the fixpoint. Stage 5 COMPLETE
+
+tests/stage5f.rs, the slice the whole stage existed for. One home in
+the documented milestone shape (irc, cgen-driver and rt/ side by
+side, every env override stripped so the exe-dir lookups are what
+runs), every stage emitting from the SAME cwd with the SAME
+argument, so the only variable across stages is which binary
+compiled the emitter:
+
+* stage1 = `ir build cgen-driver.ir --out=stage1-driver` (Rust,
+  Cranelift — the one Rust binary in the loop; it is exactly the
+  driver the 5c gauntlet validated against all four tiers);
+* stage2 = stage1's `irc build cgen-driver.ir --out=stage2-driver`:
+  D1 runs the whole self-hosted front end on the compiler's own
+  source (18,556 lines across the 13-module graph), cgen.ir emits
+  stage2-driver.c, cc links D2 — the compiler compiled by the
+  compiler, executing on rt/runtime.c alone;
+* stage3 = stage2's `irc build` again: D2 emits stage3-driver.c, cc
+  links D3.
+
+The install_driver dance keeps each stage's binary at a stable path
+of its own while the documented `cgen-driver` slot always holds the
+compiling stage (stage1's build lands there first, D2 replaces it,
+D3 replaces D2 — the exe-dir lookup is what finds them).
+
+Acceptance, pinned: **the fixpoint** — stage2.c == stage3.c
+byte-identical, with the first diverging line in the failure
+message; an emitter compiled by Cranelift and the same emitter
+compiled by cc must produce the same text, because the emission is a
+pure function of the source. Shape/size sanity on the big C
+(irr_main, IRR_SRC, >100 KB, >1,000 lines — a real translation unit
+of the whole graph, not a stub). The first strict-flags compile of
+the full-size emission: one cc -Wall -Wextra -Werror -pedantic -O1
+-c pass, warning-clean. Wrapper fidelity + "stage3 re-checks the
+compiler source clean" as one pin: D3 invoked DIRECTLY on
+cgen-driver.ir (the documented cgen-driver FILE interface, the same
+argument irc passed) exits 0 and reproduces stage3.c byte for byte —
+exit 0 is only reachable through a fully clean front end, so it IS
+the clean check of the whole module graph. Then the corpus legs:
+
+* ungated, on every push: the 33-case l1-l5 layer corpus emitted by
+  D1, D2 and D3 directly — three byte-identical texts (the fixpoint
+  generalized off the compiler's own source) — then D3's text
+  compiled -Werror, run, and diffed against the tree and native
+  oracles with the 5c walk rule (native strict; the interpreter
+  joins when it already agrees with native). The full-walk leg
+  (run-pass + panics + memory + both module trees + the examples,
+  check-fail cases compared as front-end diagnostics) rides behind
+  STAGE5_FULL=1 like every full mode before it.
+* the timing report (the Stage 4 habit): per-stage wall seconds, C
+  bytes/lines, binary sizes — printed to the test's stderr on every
+  run, visible with -- --nocapture and in the CI log.
+
+The compile_c scratch names are derived from the exe (unique per
+case), so parallel legs never share a gen.c — a small hardening over
+5c's fixed name. Nothing else in the tree changed: no .ir, no C, no
+wrapper — the bootstrap is a pure consumer of everything 5b/5c
+built, which is the point.
+
+Slice bookkeeping: the plan's 5d (runtime-behavior corpus) and 5e
+(driver surface) were absorbed by 5c as it grew — the corpus walk
+already runs the whole UI corpus + examples through the C tier with
+the four-way differential, and irc build/run landed in layer 6; the
+5e doc remainder (USAGE.md's irc section) lands here. docs/
+STAGE5_DONE.md is the stage's acceptance report. Stage 5 is
+COMPLETE: irc is a real compiler, and after one Cranelift-built
+stage it rebuilds itself, byte-identically, forever.

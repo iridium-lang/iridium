@@ -1,3 +1,38 @@
+## [Unreleased] — Stage 5, slice 5f: the bootstrap — Stage 5 COMPLETE
+
+The slice the whole stage existed for: after one `ir build`
+(Cranelift), the compiler compiles ITSELF through its own C
+pipeline, and the result is a fixpoint. stage1 = ir build of
+cgen-driver.ir (the one Rust binary in the loop — the exact driver
+the 5c gauntlet validated against all four tiers); stage2 = stage1's
+`irc build cgen-driver.ir` (D1 emits stage2.c, cc links D2 — the
+compiler compiled by the compiler, no Cranelift anywhere, executing
+on rt/runtime.c alone); stage3 = stage2's `irc build` again. The
+pin: stage2.c == stage3.c byte-identical (first diverging line in
+the failure message) — an emitter compiled by Cranelift and the same
+emitter compiled by cc must agree, because the emission is a pure
+function of the source. Plus: the first -Werror -pedantic compile of
+the full-size emission (warning-clean); D3 invoked directly on the
+compiler's own source reproduces stage3.c byte for byte (wrapper
+fidelity, and exit 0 is only reachable through a fully clean front
+end — that IS the 18,556-line module graph re-checked clean);
+per-stage timing report on every run; and the corpus legs — the 33
+l1-l5 cases emitted by D1, D2 and D3 (three byte-identical texts,
+the fixpoint generalized), compiled and diffed against the tree and
+native oracles, with the whole UI walk behind STAGE5_FULL=1. The
+compile_c scratch names are per-exe now, so parallel legs never
+share one gen.c. No .ir, no C, no wrapper changed — the bootstrap is
+a pure consumer of everything 5b/5c built, which is the point.
+
+Docs: docs/STAGE5_DONE.md (the stage acceptance report), the irc
+section in USAGE.md (the 5e remainder), the 5f log in
+SELFHOST_NOTES.md. The plan's 5d/5e were absorbed by 5c as it grew
+(the corpus walk already covers the whole UI corpus + examples
+through the C tier; irc build/run landed in layer 6) — noted in
+SELFHOST_NOTES, nothing silently dropped. Stage 5 COMPLETE: irc is
+a real compiler, and after one Cranelift-built stage it rebuilds
+itself, byte-identically, forever.
+
 ## [Unreleased] — Stage 5, slice 5c (layer 6): irc build / irc run — 5c COMPLETE
 
 irc grows the two commands that close slice 5c's loop (std-only as

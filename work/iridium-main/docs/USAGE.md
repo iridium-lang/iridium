@@ -111,6 +111,46 @@ a signal. `os.getenv`, `os.getpid` and `os.remove` round out the
 process services; all four behave identically on the tree, MIR and
 native tiers.
 
+## The self-hosted path (`irc`)
+
+`irc` is the opt-in self-hosted compiler (Stage 5): the whole of
+`ir check` — lexer, parser, module expansion, the analysis with the
+move checks and parameter modes, the four MIR ownership analyses —
+runs from `compiler/*.ir`, and `build`/`run` compile through the C
+backend instead of Cranelift. The `ir` binary stays the default
+everywhere; `irc` adds nothing to your programs, it changes who
+compiles them.
+
+```
+irc check FILE [--emit=resolve-stable|types-stable] [--show-modes]
+irc build FILE [-o NAME | --out=NAME]     # emit C, cc it against rt/runtime.c
+irc run   FILE [-- ARGS]                   # build to a temp, run, clean up
+```
+
+The produced executable is standalone: no Rust, no Cranelift, no
+Iridium libraries — just the emitted C linked with `rt/runtime.c`
+(the C text is kept next to the output for inspection, like `ir
+build` keeps the `.o`). A rejected program prints the front end's
+diagnostics verbatim and exits 1; `--release` is rejected (the C
+backend emits the debug profile, leak tracking on — `ir build`'s
+default).
+
+`irc` finds its pieces next to its own binary or on `PATH`, and the
+environment can pin them explicitly: `IRC_FRONTEND` (check driver),
+`IRC_CGEN` (C-emission driver), `IRC_RT` (the directory holding
+runtime.c + runtime.h), `IRR_CC` (the C compiler, default `cc`),
+`IRR_CFLAGS` (extra cc flags). `IRR_MAX_DEPTH` defaults to 16384 —
+the self-hosted analyzer needs ~660+ frames on its own source.
+
+The bootstrap this enables is pinned by `tests/stage5f.rs`: after
+one `ir build` (stage 1, Cranelift), the compiler compiles *itself*
+through `irc build` (stage 2), and stage 2 does it again (stage 3) —
+stage 2's and stage 3's emitted C must be byte-identical, and both
+bootstrapped compilers must agree with the Rust tiers on the whole
+corpus. `irc --help` lists the full surface; the design notes are in
+`docs/SELFHOST_NOTES.md`, the acceptance report in
+`docs/STAGE5_DONE.md`.
+
 ## Token dump (`ir lex`)
 
 `ir lex FILE` tokenizes one file and prints the stream in the **stable
