@@ -2548,3 +2548,38 @@ that remain: the quick workspace suite on this tree, the
 stage5-runtime job, the full suite, and CI itself. The tag
 stays `selfhost-stage5-unverified` until the CI `bootstrap` job
 is green on it.
+
+## CI run 3 — GREEN end to end: the fixpoint, the strict gate, and the corpus agreement all verified ON CI; the tag flips
+
+Run 3 of the `bootstrap` job — the first on the run-2-fixed tree —
+completed the ENTIRE stage5f test green on GitHub Actions, ~1 h
+wall clock on ubuntu-latest. In the test's own order:
+
+- The corpus-walk leg (`bootstrap_corpus_walk_full`): green
+  (no-op — it is the STAGE5_FULL-gated leg; CI never sets it).
+- The bootstrap itself: **green end to end** — the strict pass
+  (`cc -std=c11 -Wall -Wextra -Werror -pedantic -O1`) over the
+  compiler's own 10.1 MB C clean, and **the fixpoint held**:
+  stage2.c == stage3.c, 359,577 lines / 10,125,219 bytes.
+- The corpus-agreement leg — run 2's failure, on its very first
+  case — **green over all 33 l-cases**: D1/D2/D3 emission parity
+  byte-identical per case (real parity now — the fixed
+  `install_driver` returns each stage's own `stageN-driver`
+  path), every case's C strict-clean through the fixed cc line
+  (`-x c … -x none`), and the four-way behavioral diff green,
+  including l3-depth and l5-cycle-leak under the corrected
+  per-stream join rule.
+
+What this settles: every property `tests/stage5f.rs` pins now
+holds on CI, on infrastructure nobody's laptop controls — Stage
+5's acceptance is machine-verified, and the three-run history
+(run 1: two codegen bugs; run 2: three harness bugs; run 3:
+green) is itself evidence the gates bite. The green run's
+per-stage timing table is in its `stage5f-timing.txt` artifact
+(ci.yml uploads it on success and failure alike).
+
+The tag flips: `selfhost-stage5-done` on the verified commit;
+`selfhost-stage5-unverified` is superseded, kept for the record
+(it marks the pre-verification state the packaging commit
+documented). Still never run: the full suite (`STAGE4_FULL=1
+STAGE5_FULL=1`) — the manual `full` job, on demand.

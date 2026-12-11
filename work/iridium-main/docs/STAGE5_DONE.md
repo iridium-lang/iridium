@@ -1,42 +1,31 @@
 # STAGE5_DONE — Stage 5 acceptance report
 
-> **STATUS: NOT YET VERIFIED — CI run 2 held the fixpoint AND passed
-> the strict gate; the corpus-agreement leg then tripped three
-> TEST-HARNESS bugs (never-run code), all fixed and the whole ungated
-> flow re-verified locally; the green CI run is still pending.** Run 2
-> of the `bootstrap` job took stage5f past both of run 1's failures:
-> `cc -Werror -pedantic` over the compiler's own C **clean** (19-28 s)
-> and **the fixpoint held** — stage2.c == stage3.c, 359,577 lines /
-> 10,125,219 bytes — both now demonstrated by CI itself. The failure
-> moved into the corpus-agreement leg, harness code that had never
-> executed anywhere (run 1 died upstream of it), on three counts, all
-> fixed in `tests/stage5f.rs` (no compiler, no runtime changes):
-> (1) `compile_c` fed cc a `<case>.c.gen` path — cc picks the
-> language by extension and hands unknown suffixes to the linker, so
-> ld died parsing C as a linker script; the cc line now carries an
-> explicit `-x c … -x none` bracket (the `.gen` name stays — the CI
-> artifact glob matches it). (2) `install_driver` returned the
-> overwritten slot path, making the leg's "three-driver parity"
-> compare D3 with itself three times; it now returns each stage's own
-> `stageN-driver` path, so D1/D2/D3 parity is real. (3) the
-> C-vs-interpreter stderr compare used exit-code agreement as the
-> join condition where stage5c's rule (which stage5f's own comment
-> cites) is per-stream — the interpreter's stderr joins only when it
-> already agrees with native's (the depth-panic span and the
-> exit-time cycle report are the documented divergences); both
-> compare sites now mirror `stage5c.rs check_case`. Also
-> `quick-tests`/`bootstrap` timeouts 90 → 150 min: the same commit
-> measured 1288 s and 2618 s of stage5f test time across run-2 jobs —
-> a 2x runner spread — and quick-tests runs this test too. The fixed
-> tree passes the ENTIRE ungated stage5f flow locally (the exact
-> steps, run directly): stage1 3.7 s, stage2 78 s, strict pass clean,
-> stage3 → fixpoint, and the corpus agreement over all 33 l-cases —
-> D1/D2/D3 emissions byte-identical per case, every case
-> strict-clean, four-way diff green. The full suite
-> (`STAGE4_FULL=1 STAGE5_FULL=1`) has still not run, and CI has not
-> run on the fixed tree — until it is green, the tag stays
-> `selfhost-stage5-unverified`; `selfhost-stage5-done` will be
-> created only after that.
+> **STATUS: VERIFIED ON CI — run 3 of the `bootstrap` job (the first
+> on the run-2-fixed tree) ran the ENTIRE stage5f test green
+> end-to-end on GitHub Actions, ~1 h wall clock on ubuntu-latest:
+> the strict pass over the compiler's own C clean, the fixpoint
+> held (stage2.c == stage3.c, 359,577 lines / 10,125,219 bytes),
+> and the 33-case corpus-agreement leg green — the leg that killed
+> run 2 on its first case.** Every property the harness pins now
+> holds ON CI, not just locally: D1/D2/D3 emission parity
+> byte-identical per case (real parity — run 2's second harness bug
+> had it comparing D3 with itself), every case's C strict-clean
+> through the fixed cc line, and the four-way behavioral diff
+> green, l3-depth and l5-cycle-leak included under the corrected
+> join rule. The road here ran through three CI runs: run 1
+> flushed two codegen bugs at the warning gate (IRR_KEYS as an
+> overlength string literal; write-only slots tripping
+> -Wunused-but-set) — fixed in `compiler/cgen.ir`; run 2 held the
+> fixpoint and passed the strict gate but tripped three harness
+> bugs in the never-run corpus leg (the `.c.gen` path handed to
+> cc; `install_driver` returning the overwritten slot path; the
+> interpreter stderr join contradicting stage5c's per-stream rule)
+> — fixed in `tests/stage5f.rs`; run 3 is the green one. The tag
+> flips to `selfhost-stage5-done` on the verified commit;
+> `selfhost-stage5-unverified` is superseded, kept for the record.
+> The one gate that has never run anywhere: the full suite
+> (`STAGE4_FULL=1 STAGE5_FULL=1`) — the manual `full` job, on
+> demand.
 
 Stage 5's code is complete: **`irc` is a real compiler**. It translates
 `.ir` programs — including the compiler's own ~18,600-line source —
@@ -69,11 +58,12 @@ verified, the exact commands, and what is still Rust-only.
   each fixed with regressions.
 - **5f** — the bootstrap itself (this report's subject), plus the
   closing docs: this file, the `irc` section in USAGE.md, the 5f
-  slice log in SELFHOST_NOTES.md. The harness is in; the bootstrap
-  test's first run (the CI `bootstrap` job) held the fixpoint and
-  flushed two codegen bugs out at the warning gate — both fixed
-  (see the status block above); the green run and the full suite
-  are what still await CI.
+  slice log in SELFHOST_NOTES.md. The harness is in; its CI runs
+  flushed two codegen bugs out at the warning gate (run 1) and
+  three harness bugs in the never-run corpus leg (run 2) — all
+  fixed, see the status block above — and run 3 went GREEN end to
+  end: fixpoint, strict gate, corpus agreement. Only the full
+  suite (the manual `full` job) still awaits.
 
 The plan's 5d (runtime-behavior corpus) and 5e (driver surface) were
 absorbed as 5c grew: the corpus walk already runs the whole UI corpus
@@ -132,9 +122,14 @@ STAGE5_FULL=1 cargo test -p ir-driver --test stage5f   # + the whole UI walk
 STAGE5_FULL=1 cargo test -p ir-driver --test stage5c   # the 5c corpus walk + fuzz leg
 ```
 
-The bootstrap test costs minutes, not hours (the plan's estimate:
-stage2 ≈ 40–90 s, stage3 ≈ 30–90 s, dominated by the 50x front-end
-ratio; the harness prints the measured table so drift is visible).
+The bootstrap test costs minutes on the dev container (the plan's
+estimate: stage2 ≈ 40–90 s, stage3 ≈ 30–90 s, dominated by the 50x
+front-end ratio) and about an hour on GitHub's hosted runners —
+run 2 measured the same commit's stage3 leg at 622 s in one job
+and 1235 s in another, a 2x runner spread the 150-min CI timeout
+prices in. The harness prints the measured table (per-stage wall
+seconds, C bytes/lines, binary sizes) so drift is visible; CI
+lifts it into the run's `stage5f-timing.txt` artifact.
 
 ## The standing rules (unchanged)
 

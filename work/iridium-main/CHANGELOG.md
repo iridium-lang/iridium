@@ -1,3 +1,30 @@
+## [Unreleased] — CI run 3: GREEN end to end — the fixpoint, the strict gate, and the 33-case corpus agreement all verified ON CI; the tag flips to selfhost-stage5-done
+
+Run 3 of the `bootstrap` job — the first on the run-2-fixed tree —
+executed the ENTIRE stage5f test green on GitHub Actions, ~1 h
+wall clock on ubuntu-latest. In the test's own order:
+
+- The bootstrap itself: green — the strict pass over the
+  compiler's own C clean, and **the fixpoint held** (stage2.c ==
+  stage3.c, 359,577 lines / 10,125,219 bytes).
+- The corpus-agreement leg — the one that killed run 2 on its
+  first case — green over all 33 l-cases: **real three-driver
+  parity** (D1/D2/D3 emissions byte-identical per case, through
+  the fixed `install_driver`), every case's C strict-clean under
+  the fixed `-x c` cc line, and the four-way behavioral diff
+  green, l3-depth and l5-cycle-leak included under the corrected
+  per-stream join rule.
+
+No compiler, runtime, harness, or CI changes in this commit —
+this is the verification record: STAGE5_DONE.md's status block
+flips to VERIFIED ON CI, and SELFHOST_NOTES.md gets the run-3
+entry. The tag flips: `selfhost-stage5-done` on the verified
+commit; `selfhost-stage5-unverified` is superseded, kept for the
+record. The green run's per-stage timing table is in its
+`stage5f-timing.txt` artifact. The one gate that has never run
+anywhere: the full suite (`STAGE4_FULL=1 STAGE5_FULL=1`) — the
+manual `full` job, on demand.
+
 ## [Unreleased] — CI run 2: the fixpoint and the strict gate green ON CI; three harness bugs in the never-run corpus leg, fixed
 
 CI run 2 took the bootstrap past both of run 1's failures — the
