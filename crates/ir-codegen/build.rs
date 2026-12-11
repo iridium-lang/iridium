@@ -44,8 +44,20 @@ fn main() {
     // crates/ir-codegen -> crates -> <workspace root>
     let ws = manifest.parent().unwrap().parent().unwrap().to_path_buf();
 
-    println!("cargo:rerun-if-changed={}", ws.join("crates/ir-rt/src").display());
-    println!("cargo:rerun-if-changed={}", ws.join("crates/ir-rt/Cargo.toml").display());
+    // The embedded runtime links ir-rt AND its workspace dependencies
+    // (ir-hir's stdfn/stdexec define the std-call table the runtime
+    // dispatches on; ir-span/ir-diag render its diagnostics). Watch
+    // every workspace crate so a stdlib change in ir-hir rebuilds the
+    // embedded lib — otherwise `ir build` would link a stale runtime
+    // that rejects the new discriminants ("unknown std function").
+    if let Ok(rd) = std::fs::read_dir(ws.join("crates")) {
+        let mut crates: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+        crates.sort();
+        for c in crates {
+            println!("cargo:rerun-if-changed={}", c.join("src").display());
+            println!("cargo:rerun-if-changed={}", c.join("Cargo.toml").display());
+        }
+    }
     // the embedded ABI depends on the target of the ir binary, not the host
     println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_OS");
     println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_ARCH");

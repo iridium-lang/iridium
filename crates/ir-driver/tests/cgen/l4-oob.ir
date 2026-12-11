@@ -1,0 +1,4 @@
+local a = { 1, 2, 3 }
+print("before")
+print(a[4])
+print("unreachable")

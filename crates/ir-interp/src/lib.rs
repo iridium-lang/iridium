@@ -40,6 +40,10 @@ pub enum Outcome {
     Ok,
     /// A runtime panic (IR06xx). Diagnostic already rendered.
     Panic(Diagnostic),
+    /// `os.exit(code)` was called: flush output, then terminate the
+    /// process with `code` (the driver performs the actual exit so
+    /// the interpreter stays testable and buffered prints survive).
+    Exit(i32),
 }
 
 /// Run a checked program (`Analysis` with no errors). `on_print`
@@ -52,6 +56,34 @@ pub fn run(
     run_with_budget(analysis, file, MAX_STEPS, on_print)
 }
 
+/// Like [`run`] with the program arguments for `os.args()`
+/// (`ir run FILE.ir -- a b` passes `["a", "b"]`).
+pub fn run_with_args(
+    analysis: &Analysis,
+    file: FileId,
+    args: &[String],
+    on_print: impl FnMut(&str),
+) -> Outcome {
+    run_full(analysis, file, args, MAX_STEPS, MAX_CALL_DEPTH, on_print)
+}
+
+/// Fully configured run: program arguments plus the resource
+/// budgets (`ir run --max-steps N --max-depth N`).
+pub fn run_full(
+    analysis: &Analysis,
+    file: FileId,
+    args: &[String],
+    max_steps: u64,
+    max_depth: usize,
+    mut on_print: impl FnMut(&str),
+) -> Outcome {
+    let mut vm = Vm::new(analysis, file, &mut on_print);
+    vm.args = args.to_vec();
+    vm.max_steps = max_steps;
+    vm.max_depth = max_depth;
+    vm.finish(vm.exec_chunk())
+}
+
 /// Like [`run`] with a custom statement budget (fuzzing, tests).
 pub fn run_with_budget(
     analysis: &Analysis,
@@ -61,10 +93,7 @@ pub fn run_with_budget(
 ) -> Outcome {
     let mut vm = Vm::new(analysis, file, &mut on_print);
     vm.max_steps = budget;
-    match vm.exec_chunk() {
-        Ok(()) => Outcome::Ok,
-        Err(d) => Outcome::Panic(d),
-    }
+    vm.finish(vm.exec_chunk())
 }
 
 // ---------- values ----------
@@ -148,6 +177,13 @@ struct Vm<'a, 'p> {
     steps: Cell<u64>,
     /// Statement budget for this run (see [`run_with_budget`]).
     max_steps: u64,
+    /// Call-depth budget (see [`run_full`]); default MAX_CALL_DEPTH.
+    max_depth: usize,
+    /// Program arguments (`os.args()`): `ir run f.ir -- a b`.
+    args: Vec<String>,
+    /// Set by `os.exit(code)`: the sentinel error unwinds to the
+    /// runner, which turns it into [`Outcome::Exit`].
+    exit_code: Cell<Option<i32>>,
 }
 
 /// Default hard cap on executed statements per run: legal programs
@@ -174,13 +210,46 @@ impl<'a, 'p> Vm<'a, 'p> {
             call_depth: Cell::new(0),
             steps: Cell::new(0),
             max_steps: MAX_STEPS,
+            max_depth: MAX_CALL_DEPTH,
+            args: Vec::new(),
+            exit_code: Cell::new(None),
         }
     }
 
     // ---- helpers ----
 
-    fn span_key(sp: Span) -> (usize, usize) {
-        (sp.lo, sp.hi)
+    /// Count one step against the budget; loops also tick per
+    /// iteration so an empty body cannot spin forever uncounted.
+    fn tick(&self, span: ir_span::Span) -> Result<(), Diagnostic> {
+        self.steps.set(self.steps.get() + 1);
+        if self.steps.get() > self.max_steps {
+            return Err(Diagnostic::error(
+                code::RECURSION_TOO_DEEP,
+                format!(
+                    "this program ran too long without finishing ({} steps)",
+                    self.max_steps
+                ),
+                span,
+            )
+            .help("check for a loop that never exits"));
+        }
+        Ok(())
+    }
+
+    /// Map the chunk result to an [`Outcome`], honoring a pending
+    /// `os.exit(code)`: the sentinel error it produced is dropped.
+    fn finish(&self, r: Result<(), Diagnostic>) -> Outcome {
+        if let Some(code) = self.exit_code.get() {
+            return Outcome::Exit(code);
+        }
+        match r {
+            Ok(()) => Outcome::Ok,
+            Err(d) => Outcome::Panic(d),
+        }
+    }
+
+    fn span_key(sp: Span) -> ir_span::SpanKey {
+        sp.key()
     }
 
     /// Creation site of the object a value holds, if tracked.
@@ -472,15 +541,7 @@ impl<'a, 'p> Vm<'a, 'p> {
     }
 
     fn exec_stmt(&self, stmt: &a::Stmt, frame: &Frame) -> Result<Flow, Diagnostic> {
-        self.steps.set(self.steps.get() + 1);
-        if self.steps.get() > self.max_steps {
-            return Err(Diagnostic::error(
-                code::RECURSION_TOO_DEEP,
-                "this program ran too long without finishing (5 million steps)".to_string(),
-                stmt.span(),
-            )
-            .help("check for a loop that never exits"));
-        }
+        self.tick(stmt.span())?;
         use a::Stmt as S;
         match stmt {
             S::Local { names, init, .. } => {
@@ -544,6 +605,9 @@ impl<'a, 'p> Vm<'a, 'p> {
             }
             S::While { cond, body, .. } => {
                 while self.eval(cond, frame)?.truthy() {
+                    // per-iteration tick: an empty body would otherwise
+                    // spin forever without ever counting a step
+                    self.tick(stmt.span())?;
                     match self.exec_block(body, frame)? {
                         Flow::Break => break,
                         Flow::Return(v) => return Ok(Flow::Return(v)),
@@ -554,6 +618,7 @@ impl<'a, 'p> Vm<'a, 'p> {
             }
             S::Repeat { body, cond, .. } => {
                 loop {
+                    self.tick(stmt.span())?;
                     match self.exec_block(body, frame)? {
                         Flow::Break => break,
                         Flow::Return(v) => return Ok(Flow::Return(v)),
@@ -588,6 +653,7 @@ impl<'a, 'p> Vm<'a, 'p> {
                             if let Some(res) = self.res(var.span).cloned() {
                                 self.write_var(&res, frame, Value::Int(i))?;
                             }
+                            self.tick(stmt.span())?;
                             match self.exec_block(body, frame)? {
                                 Flow::Break => break,
                                 Flow::Return(v) => return Ok(Flow::Return(v)),
@@ -620,6 +686,7 @@ impl<'a, 'p> Vm<'a, 'p> {
                                 );
                                 return Err(d);
                             }
+                            self.tick(stmt.span())?;
                             if let Some(res) = self.res(var.span).cloned() {
                                 self.write_var(&res, frame, Value::Float(f))?;
                             }
@@ -786,11 +853,11 @@ impl<'a, 'p> Vm<'a, 'p> {
                         }
                     }
                     (Value::Str(s), Value::Int(i)) => {
-                        // s[i]: 1-based code point as a 1-char string
-                        let chars: Vec<char> = s.chars().collect();
-                        if i >= 1 && (i as usize) <= chars.len() {
+                        // s[i]: 1-based code point, no whole-string collect
+                        let cp = s.chars().nth((i - 1).max(0) as usize);
+                        if i >= 1 && cp.is_some() {
                             Ok(Value::Str(Rc::new(
-                                chars[(i - 1) as usize].to_string(),
+                                cp.unwrap().to_string(),
                             )))
                         } else {
                             Ok(Value::Nil)
@@ -827,7 +894,7 @@ impl<'a, 'p> Vm<'a, 'p> {
                         &self
                             .an
                             .types
-                            .get(&(recv.span().lo, recv.span().hi))
+                            .get(&recv.span().key())
                             .cloned()
                             .unwrap_or(Ty::Unknown),
                         &method.name,
@@ -1037,7 +1104,7 @@ impl<'a, 'p> Vm<'a, 'p> {
             if let a::Expr::Var(bn) = &**base {
                 // std namespace first (a user local shadows it —
                 // namespaces.get below only has user namespaces)
-                if !matches!(bn.name.as_str(), "string" | "math" | "table")
+                if !StdFn::NAMESPACES.contains(&bn.name.as_str())
                     || self.an.program.namespaces.contains_key(&bn.name)
                 {
                 } else if let Some(f) = StdFn::from_parts(&bn.name, &field.name) {
@@ -1150,11 +1217,11 @@ impl<'a, 'p> Vm<'a, 'p> {
             );
             return Err(d);
         }
-        if self.call_depth.get() >= MAX_CALL_DEPTH {
+        if self.call_depth.get() >= self.max_depth {
             let name = self.an.program.funcs[fid].name.clone();
             let d = Diagnostic::error(
                 code::RECURSION_TOO_DEEP,
-                format!("`{name}` called itself more than {MAX_CALL_DEPTH} times without returning"),
+                format!("`{name}` called itself more than {} times without returning", self.max_depth),
                 span,
             )
             .help("look for a missing base case in the recursion")
@@ -1243,13 +1310,12 @@ impl<'a, 'p> Vm<'a, 'p> {
                     Value::Int(i) => Ok(Value::Int(i)),
                     Value::Float(f) => Ok(Value::Float(f)),
                     Value::Str(s) => {
+                        // strings parse to a float (SPEC §2.4): the
+                        // declared float? is true on every path
                         let t = s.trim();
-                        if let Ok(i) = t.parse::<i64>() {
-                            Ok(Value::Int(i))
-                        } else if let Ok(f) = t.parse::<f64>() {
-                            Ok(Value::Float(f))
-                        } else {
-                            Ok(Value::Nil)
+                        match t.parse::<f64>() {
+                            Ok(f) => Ok(Value::Float(f)),
+                            Err(_) => Ok(Value::Nil),
                         }
                     }
                     _ => Ok(Value::Nil),
@@ -1292,6 +1358,37 @@ impl<'a, 'p> Vm<'a, 'p> {
     fn call_std(&self, f: StdFn, argv: Vec<Value>, span: Span) -> Result<Value, Diagnostic> {
         if matches!(f, StdFn::TableMap | StdFn::TableFilter) {
             return self.call_hof(f, argv, span);
+        }
+        // os.args is host state: the arguments the driver passed
+        // after `--` (native binaries read their own argv[1..]).
+        if matches!(f, StdFn::OsArgs) {
+            let items: Vec<Value> = self
+                .args
+                .iter()
+                .map(|a| Value::Str(Rc::new(a.clone())))
+                .collect();
+            return Ok(Value::Array(Rc::new(RefCell::new(items))));
+        }
+        // os.exit never returns: record the code and unwind with a
+        // sentinel error; the runner turns it into Outcome::Exit.
+        // The sentinel is never rendered (see `finish`).
+        if matches!(f, StdFn::OsExit) {
+            let code = match argv.first() {
+                Some(Value::Int(i)) => *i as i32,
+                _ => {
+                    return Err(Diagnostic::error(
+                        code::BAD_OPERATION,
+                        "os.exit: the exit code must be an int".to_string(),
+                        span,
+                    ))
+                }
+            };
+            self.exit_code.set(Some(code));
+            return Err(Diagnostic::error(
+                code::BAD_OPERATION,
+                "os.exit".to_string(),
+                Span::dummy(),
+            ));
         }
         stdexec::call_std(&TreeHost, f, &argv).map_err(|msg| {
             Diagnostic::error(
@@ -1761,6 +1858,8 @@ mod tests {
         let out = run(&an, fid, |line| lines.push(line.to_string()));
         match out {
             Outcome::Ok => (lines, None),
+            // no test source calls os.exit; treat it as completion
+            Outcome::Exit(_) => (lines, None),
             Outcome::Panic(d) => (lines, Some(d)),
         }
     }

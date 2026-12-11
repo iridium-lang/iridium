@@ -3,6 +3,8 @@
 //!   ir run FILE.ir [--emit=tokens|ast] [--time] [--error-format=json]
 //!                [--color=auto|always|never]
 //!   ir check FILE.ir [--show-modes] ...
+//!   ir lex FILE.ir                stable token dump (see docs/USAGE.md)
+//!   ir parse FILE.ir              stable AST dump (see docs/USAGE.md)
 //!   ir explain CODE
 //!   ir version | --version
 //!
@@ -33,17 +35,21 @@ const USAGE: &str = "\
 ir — the Iridium compiler
 
 USAGE:
-    ir run FILE.ir [OPTIONS]        type-check, then run in the checked interpreter
+    ir run FILE.ir [OPTIONS] [-- ARGS]  type-check, then run in the checked interpreter
     ir build FILE.ir [OPTIONS]      compile to a native executable
     ir check FILE.ir [OPTIONS]      type-check only
+    ir lex FILE.ir                  print the token stream in the stable dump format
+    ir parse FILE.ir                print the AST in the stable dump format
     ir fmt FILE.ir                  format in place (IRR_FMT_CHECK=1 to check only)
-    ir repl                         interactive REPL
+    ir repl [-- ARGS]               interactive REPL
     ir explain CODE                 long-form explanation of a diagnostic code
     ir --version | version          print the version
     ir --help | -h                  print this summary
 
 OPTIONS:
-    --emit=tokens|ast|mir           dump tokens / AST / lowered MIR instead of running
+    --emit=tokens|ast|mir|resolve-stable|types-stable
+                                  dump tokens / AST / lowered MIR / resolutions
+                                  / type tables instead of running
   --backend=tree|mir              execution tier (default tree; mir runs the
                                   Phase 4 MIR interpreter)
     --show-modes                    (check) print inferred parameter modes
@@ -53,6 +59,16 @@ OPTIONS:
     --deny-warnings                 treat warnings as errors
     --release                       (build) optimize; no leak tracking
     -o NAME | --out=NAME            (build) output executable name
+    -- ARGS                         (run/repl) program arguments, returned by
+                                  os.args() (native binaries read their own
+                                  argv[1..] instead)
+    --max-steps N                  (run) interpreter step budget
+                                  (default 5000000; interpreters only —
+                                  native code has no step counter)
+    --max-depth N                  (run) interpreter call-depth budget
+                                  (default 512, max 100000; interpreters
+                                  only — native binaries read the same
+                                  budget from IRR_MAX_DEPTH)
 
 EXIT CODES:
     0    success (program ran, or no errors found)
@@ -68,6 +84,12 @@ enum Command {
     /// Phase 5: compile to a native executable.
     Build { file: String },
     Explain { code: String },
+    /// Stage 2: the stable token dump (`ir lex`, see ir-lexer's
+    /// `dump` module for the format).
+    Lex { file: String },
+    /// Stage 3: the stable AST dump (`ir parse`, see ir-parser's
+    /// `dump` module for the format).
+    Parse { file: String },
     /// Phase 8: format a source file in place.
     Fmt { file: String },
     /// Phase 8: interactive read-eval-print loop.
@@ -90,6 +112,13 @@ struct Cli {
     release: bool,
     /// `ir build -o NAME`
     output: Option<String>,
+    /// Everything after `--`: program arguments for `os.args()`
+    /// (`ir run FILE.ir -- a b` / `ir repl -- a b`).
+    prog_args: Vec<String>,
+    /// `--max-steps N`: interpreter statement budget.
+    max_steps: Option<u64>,
+    /// `--max-depth N`: interpreter call-depth budget.
+    max_depth: Option<usize>,
 }
 
 /// Execution tier for `ir run` (Phase 4): the Phase 2 tree-walker
@@ -112,10 +141,19 @@ impl Cli {
         let mut deny_warnings = false;
         let mut release = false;
         let mut output = None;
+        let mut prog_args: Vec<String> = Vec::new();
+        let mut max_steps = None;
+        let mut max_depth = None;
 
         let mut it = args.iter();
         while let Some(a) = it.next() {
             let arg = a.as_str();
+            // `--`: everything after is a program argument (os.args),
+            // never an `ir` option — mirrors cargo test -- args
+            if arg == "--" {
+                prog_args.extend(it.cloned());
+                break;
+            }
             match arg {
                 "run" | "check" | "build" => {
                     let file = it
@@ -145,6 +183,20 @@ impl Cli {
                         .clone();
                     cmd = Some(Command::Explain { code });
                 }
+                "lex" => {
+                    let f = it
+                        .next()
+                        .ok_or_else(|| "`ir lex` needs a file".to_string())?
+                        .clone();
+                    cmd = Some(Command::Lex { file: f });
+                }
+                "parse" => {
+                    let f = it
+                        .next()
+                        .ok_or_else(|| "`ir parse` needs a file".to_string())?
+                        .clone();
+                    cmd = Some(Command::Parse { file: f });
+                }
                 "help" | "--help" | "-h" => cmd = Some(Command::Help),
                 "version" | "--version" | "-V" => cmd = Some(Command::Version),
                 "--show-modes" => show_modes = true,
@@ -152,6 +204,20 @@ impl Cli {
                 "--error-format=json" => json = true,
                 "--deny-warnings" => deny_warnings = true,
                 "--release" => release = true,
+                "--max-steps" => {
+                    let v = it
+                        .next()
+                        .ok_or_else(|| "--max-steps needs a number".to_string())?
+                        .clone();
+                    max_steps = Some(v.parse::<u64>().map_err(|_| format!("--max-steps needs a number, got `{v}`"))?);
+                }
+                "--max-depth" => {
+                    let v = it
+                        .next()
+                        .ok_or_else(|| "--max-depth needs a number".to_string())?
+                        .clone();
+                    max_depth = Some(v.parse::<usize>().map_err(|_| format!("--max-depth needs a number, got `{v}`"))?);
+                }
                 _ if arg.starts_with("--out=") => {
                     output = Some(arg["--out=".len()..].to_string());
                 }
@@ -164,6 +230,14 @@ impl Cli {
                 }
                 _ if arg.starts_with("--emit=") => {
                     emit = Some(arg["--emit=".len()..].to_string());
+                }
+                _ if arg.starts_with("--max-steps=") => {
+                    let v = &arg["--max-steps=".len()..];
+                    max_steps = Some(v.parse::<u64>().map_err(|_| format!("--max-steps needs a number, got `{v}`"))?);
+                }
+                _ if arg.starts_with("--max-depth=") => {
+                    let v = &arg["--max-depth=".len()..];
+                    max_depth = Some(v.parse::<usize>().map_err(|_| format!("--max-depth needs a number, got `{v}`"))?);
                 }
                 "--backend=mir" => backend = Backend::Mir,
                 "--backend=tree" => backend = Backend::Tree,
@@ -180,7 +254,23 @@ impl Cli {
         }
 
         let cmd = cmd.ok_or("no command given")?;
-        Ok(Cli { cmd, emit, backend, show_modes, time, json, color, deny_warnings, release, output })
+        let cli = Cli { cmd, emit, backend, show_modes, time, json, color, deny_warnings, release, output, prog_args, max_steps, max_depth };
+        // validate budgets: >= 1, and depth is capped because the
+        // interpreters recurse natively on fixed-size thread stacks
+        if let Some(n) = cli.max_steps {
+            if n == 0 {
+                return Err("--max-steps must be at least 1".to_string());
+            }
+        }
+        if let Some(n) = cli.max_depth {
+            if n == 0 {
+                return Err("--max-depth must be at least 1".to_string());
+            }
+            if n > 100_000 {
+                return Err("--max-depth must be at most 100000 (the interpreters recurse on fixed-size stacks)".to_string());
+            }
+        }
+        Ok(cli)
     }
 
     fn run(self) -> ExitCode {
@@ -200,6 +290,12 @@ impl Cli {
                 ExitCode::SUCCESS
             }
             Command::Explain { code } => self.explain(code),
+            Command::Lex { file } => {
+                return self.cmd_lex(&file);
+            }
+            Command::Parse { file } => {
+                return self.cmd_parse(&file);
+            }
             Command::Check { file } => self.compile_and(FilePurpose::Check, file),
             Command::Run { file } => self.compile_and(FilePurpose::Run, file),
             Command::Build { file } => self.compile_and(FilePurpose::Build, file),
@@ -275,6 +371,20 @@ impl Cli {
 
         let analysis = ir_hir::analyze(&chunk, file);
         diags.extend(analysis.diags.clone());
+
+        // Stage 4 oracle: the stable resolution dump (see
+        // docs/USAGE.md). Printed even when the analysis found errors,
+        // mirroring `ir parse` dumping recovered ASTs.
+        if self.emit.as_deref() == Some("resolve-stable") {
+            print!("{}", ir_hir::dump::resolve_stable(&analysis));
+        }
+
+        // Stage 4 oracle (slice 4b): the stable type-tables dump —
+        // expression types, resolution rows, function signatures and
+        // slot types. Same rules as resolve-stable.
+        if self.emit.as_deref() == Some("types-stable") {
+            print!("{}", ir_hir::dump::types_stable(&analysis));
+        }
 
         // MIR: lower + ownership analyses (IR0384 partial moves,
         // IR0390 definite init, IR0502 iterator invalidation). Only
@@ -367,6 +477,9 @@ impl Cli {
 
         // run on a big-stack thread; the analysis moves into it
         let backend = self.backend;
+        let prog_args = self.prog_args.clone();
+        let max_steps = self.max_steps.unwrap_or(ir_interp::MAX_STEPS);
+        let max_depth = self.max_depth.unwrap_or(ir_interp::MAX_CALL_DEPTH);
         let out = std::thread::Builder::new()
             .stack_size(512 * 1024 * 1024)
             .spawn(move || {
@@ -380,12 +493,18 @@ impl Cli {
                     }
                 };
                 match backend {
-                    Backend::Tree => ir_interp::run(&analysis, file, print),
+                    Backend::Tree => ir_interp::run_full(&analysis, file, &prog_args, max_steps, max_depth, print),
                     Backend::Mir => {
                         let mir = ir_mir::lower::lower_program(&analysis);
-                        match ir_mir::interp::run(&mir, &analysis, &mut |l: &str| print(l)) {
+                        // the forwarding closure only borrows `print`
+                        // (itself non-capturing), so it is Send and the
+                        // MIR runner can stream lines per line from its
+                        // interpreter thread
+                        let mut fwd = |l: &str| print(l);
+                        match ir_mir::interp::run_full(&mir, &analysis, &prog_args, max_steps, max_depth, &mut fwd) {
                             ir_mir::interp::Outcome::Ok => ir_interp::Outcome::Ok,
                             ir_mir::interp::Outcome::Panic(d) => ir_interp::Outcome::Panic(d),
+                            ir_mir::interp::Outcome::Exit(c) => ir_interp::Outcome::Exit(c),
                         }
                     }
                 }
@@ -399,6 +518,14 @@ impl Cli {
                     eprintln!("timing: run {run_t:?}... total {:?}", t0.elapsed());
                 }
                 ExitCode::SUCCESS
+            }
+            ir_interp::Outcome::Exit(code) => {
+                // os.exit(code): the program asked to stop. Flush any
+                // pending output, then pass the code through (the OS
+                // keeps the low 8 bits on Unix).
+                use std::io::Write;
+                let _ = std::io::stdout().flush();
+                ExitCode::from(code as u8)
             }
             ir_interp::Outcome::Panic(d) => {
                 let all = vec![d];
@@ -420,6 +547,69 @@ impl Cli {
             out.push_str(&ir_diag::render_all(diags, sm, self.color));
         }
         eprint!("{out}");
+    }
+
+    /// `ir lex FILE` — Stage 2: print the token stream in the stable
+    /// dump format (ir-lexer's `dump` module) to stdout; lexical
+    /// diagnostics go to stderr through the standard renderer, like
+    /// `ir check`. Exit 1 when any diagnostic is an error. No parsing,
+    /// no analysis: this is the oracle the self-hosted lexer
+    /// (compiler/lexer.ir) is held against.
+    fn cmd_lex(&self, path: &str) -> ExitCode {
+        let src = match std::fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error: cannot read {path}: {e}");
+                return ExitCode::from(2);
+            }
+        };
+        let mut sm = ir_span::SourceMap::new();
+        let file = sm.load(path, &src);
+        let (toks, diags) = ir_lexer::tokenize(file, &src);
+        for t in &toks {
+            println!("{}", ir_lexer::stable_line(t));
+        }
+        if !diags.is_empty() {
+            self.print_diags(&diags, &sm);
+        }
+        let has_errors = diags.iter().any(|d| d.level != ir_diag::Level::Warning);
+        if has_errors {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        }
+    }
+
+    /// `ir parse FILE` — Stage 3: print the AST in the stable dump
+    /// format (ir-parser's `dump` module) to stdout; lexical AND parse
+    /// diagnostics go to stderr through the standard renderer, like
+    /// `ir check`. Exit 1 when any diagnostic is an error. Lexing and
+    /// parsing only — no module expansion, no analysis: this is the
+    /// oracle the self-hosted parser (compiler/parser.ir) is held
+    /// against.
+    fn cmd_parse(&self, path: &str) -> ExitCode {
+        let src = match std::fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error: cannot read {path}: {e}");
+                return ExitCode::from(2);
+            }
+        };
+        let mut sm = ir_span::SourceMap::new();
+        let file = sm.load(path, &src);
+        let (toks, mut diags) = ir_lexer::tokenize(file, &src);
+        let (chunk, pdiags) = ir_parser::parse(toks);
+        diags.extend(pdiags);
+        print!("{}", ir_parser::dump::stable_dump(&chunk));
+        if !diags.is_empty() {
+            self.print_diags(&diags, &sm);
+        }
+        let has_errors = diags.iter().any(|d| d.level != ir_diag::Level::Warning);
+        if has_errors {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        }
     }
 
     /// `ir fmt FILE`: parse, pretty-print, write back. Prints a diff
@@ -470,7 +660,7 @@ impl Cli {
     /// `local` declarations persist across lines by accumulating them
     /// into a prelude.
     fn cmd_repl(&self) -> ExitCode {
-        crate::repl::run()
+        crate::repl::run(&self.prog_args)
     }
 
     fn print_modes(&self, an: &ir_hir::Analysis) {

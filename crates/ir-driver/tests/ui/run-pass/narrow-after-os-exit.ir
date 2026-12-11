@@ -1,0 +1,9 @@
+-- SPEC §2.5: `os.exit` never returns, so a guard that exits through
+-- it narrows like a return guard. This run hits the guard: the exit
+-- code is the observable part.
+local xs = { 10, 20 }
+local v = xs[3]
+if v == nil then
+    os.exit(42)
+end
+print(v + 1)

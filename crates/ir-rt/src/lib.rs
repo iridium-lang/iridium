@@ -80,7 +80,53 @@ pub struct RcHeader {
 pub struct IrStr {
     pub hdr: RcHeader,
     pub len: usize,
+    /// Lazily-built code-point index (null until the first indexed
+    /// op). .ir programs are single-threaded, so the lazy build
+    /// needs no synchronization. Shared refcounted strings share the
+    /// index; it is freed with the string.
+    pub cpidx: *mut IrCpIndex,
     pub bytes: [u8; 0],
+}
+
+/// The code-point index of one string: `n` code points and the byte
+/// offset of each code-point start, `offs[0..=n]` (`offs[n] ==
+/// len`). Built once per string on the first indexed operation —
+/// `#s`, `s[i]`, `string.sub`, `string.byte`, `string.codepoints` —
+/// which makes every one of them O(1) lookups instead of a full
+/// UTF-8 re-decode (the old behavior re-collected the whole string
+/// per call: quadratic on per-token slicing, e.g. the self-hosted
+/// lexer on its own source).
+pub struct IrCpIndex {
+    pub n: u32,
+    pub offs: Box<[u32]>,
+}
+
+/// Build `p`'s code-point index if it does not exist yet. Returns
+/// the shared index.
+pub fn ensure_cpidx(p: *mut IrStr) -> *const IrCpIndex {
+    unsafe {
+        if (*p).cpidx.is_null() {
+            let text = str_ref(p);
+            let mut offs = Vec::with_capacity(text.chars().count() + 1);
+            for (i, _) in text.char_indices() {
+                offs.push(i as u32);
+            }
+            offs.push(text.len() as u32);
+            let n = (offs.len() - 1) as u32;
+            (*p).cpidx = Box::into_raw(Box::new(IrCpIndex { n, offs: offs.into_boxed_slice() }));
+        }
+        (*p).cpidx
+    }
+}
+
+/// Free a string's index (ref_dec, when the last ref drops).
+fn cpidx_free(p: *mut IrStr) {
+    unsafe {
+        if !(*p).cpidx.is_null() {
+            drop(Box::from_raw((*p).cpidx));
+            (*p).cpidx = std::ptr::null_mut();
+        }
+    }
 }
 
 /// Arrays and records are Rust `Box`es with an RcHeader prefix; the
@@ -236,6 +282,7 @@ pub fn str_new(bytes: &str) -> *mut IrStr {
             IrStr {
                 hdr: RcHeader { refs: 1, site: leak_note_site(), len0: bytes.len() as u32 },
                 len: bytes.len(),
+                cpidx: std::ptr::null_mut(),
                 bytes: [],
             },
         );
@@ -306,6 +353,10 @@ pub fn ref_dec(p: *mut c_void, kind: u8) {
         if (*h).refs == 0 {
             leak_on_free(p);
             match kind {
+                TAG_STR => {
+                    // free the code-point index with its string
+                    cpidx_free(p as *mut IrStr);
+                }
                 TAG_ARRAY => {
                     let body = &mut (*(p as *mut IrArray)).body;
                     for v in body.vec.iter() {
@@ -660,11 +711,38 @@ pub fn rt_not_a_function(site: u32) -> ! {
     ))
 }
 
+/// The abort trampoline (compile.rs's Rt::Abort / runtime.c's
+/// irrt_abort). Stage 5c's step-0 num-for abort is Term::Abort's
+/// first producer — before it, the symbol was C-runtime-only by
+/// design (no produced code called it); now both runtimes define it,
+/// same shape as the MIR interpreter's Term::Abort arm: IR0604, the
+/// caller's message, the site's span, no label.
+#[no_mangle]
+pub extern "C" fn irrt_abort(msg: *const u8, len: usize, site: u32) -> ! {
+    let msg = unsafe { std::slice::from_raw_parts(msg, len) };
+    let msg = String::from_utf8_lossy(msg).into_owned();
+    panic_diag(Diagnostic::error(
+        code::BAD_OPERATION,
+        msg,
+        sites::span_of(site),
+    ))
+}
+
+/// The unresolved-callee trampoline (compile.rs's
+/// Rt::NotAFunctionStub / runtime.c's irrt_not_a_function) —
+/// unreachable from a well-typed program (the front end never
+/// lowers a call with the FID_MAX sentinel), defined so a Rust
+/// native link never depends on the C runtime's copy.
+#[no_mangle]
+pub extern "C" fn irrt_not_a_function(site: u32) -> ! {
+    rt_not_a_function(site)
+}
+
 pub fn rt_recursion_panic(name: &str, site: u32) -> ! {
     let depth = DEPTH.with(|c| c.get());
     panic_diag(Diagnostic::error(
         code::RECURSION_TOO_DEEP,
-        format!("`{name}` called itself more than {} times without returning", MAX_CALL_DEPTH),
+        format!("`{name}` called itself more than {} times without returning", max_call_depth()),
         sites::span_of(site),
     )
     .help("look for a missing base case in the recursion")
@@ -707,9 +785,28 @@ pub fn rt_ipairs_call(site: u32) -> ! {
     ))
 }
 
-/// Call-depth budget (same number as the interpreter: differential
-/// parity for recursion-too-deep).
+/// Call-depth budget default (same number as the interpreter:
+/// differential parity for recursion-too-deep).
 pub const MAX_CALL_DEPTH: usize = 512;
+
+/// The native tier's effective call-depth budget: `MAX_CALL_DEPTH`,
+/// or `IRR_MAX_DEPTH` when the environment carries a positive number
+/// (read once per process). The interpreters take the same budget
+/// from `--max-depth`; native binaries have no CLI, so the knob lives
+/// in the environment — deep-recursion programs (the self-hosted
+/// parser on nested input) need it. The value still trades against
+/// the real thread stack: every level is a native frame.
+pub fn max_call_depth() -> usize {
+    use std::sync::OnceLock;
+    static BUDGET: OnceLock<usize> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        std::env::var("IRR_MAX_DEPTH")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|v| *v >= 1)
+            .unwrap_or(MAX_CALL_DEPTH)
+    })
+}
 
 thread_local! {
     static DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1145,7 +1242,11 @@ pub extern "C" fn irrt_len(v: *const Val, site: u32) -> i64 {
     unsafe {
         let v = *v;
         match v.tag {
-            TAG_STR => str_ref(v.str_ptr()).chars().count() as i64,
+            TAG_STR => {
+                // O(1) through the code-point index (built once per
+                // string) instead of a full UTF-8 walk per call
+                (*ensure_cpidx(v.str_ptr())).n as i64
+            }
             TAG_ARRAY => array_len(v.arr_ptr()) as i64,
             _ => rt_len_on(&v, site),
         }
@@ -1194,11 +1295,17 @@ pub extern "C" fn irrt_index(base: *const Val, index: *const Val, out: *mut Val,
                 }
             }
             (TAG_STR, TAG_INT) => {
-                let s = str_ref(base.str_ptr());
-                let chars: Vec<char> = s.chars().collect();
+                // O(1) through the code-point index: the old path
+                // collected the whole string into a Vec<char> per
+                // character read
+                let p = base.str_ptr();
+                let idx = &*ensure_cpidx(p);
                 let i = index.as_int();
-                if i >= 1 && (i as usize) <= chars.len() {
-                    Val::from_str_ptr(str_new(&chars[(i - 1) as usize].to_string()))
+                if i >= 1 && (i as u32) <= idx.n {
+                    let lo = idx.offs[(i - 1) as usize] as usize;
+                    let hi = idx.offs[i as usize] as usize;
+                    let s = str_ref(p);
+                    Val::from_str_ptr(str_new(&s[lo..hi]))
                 } else {
                     Val::nil()
                 }
@@ -1378,8 +1485,9 @@ pub extern "C" fn irrt_tostring(v: *const Val, out: *mut Val) {
     }
 }
 
-/// tonumber(x): int→int, float→float, string→parsed (int then float),
-/// else nil — exactly the interpreter's rules.
+/// tonumber(x): int→int, float→float, string→parsed float (nil if it
+/// is not a number), else nil — the declared type (int? / float? /
+/// float?) is true on every path, on every tier.
 #[no_mangle]
 pub extern "C" fn irrt_tonumber(v: *const Val, out: *mut Val) {
     unsafe {
@@ -1389,12 +1497,9 @@ pub extern "C" fn irrt_tonumber(v: *const Val, out: *mut Val) {
         TAG_INT | TAG_FLOAT => v,
         TAG_STR => {
             let t = str_ref(v.str_ptr()).trim();
-            if let Ok(i) = t.parse::<i64>() {
-                Val::int(i)
-            } else if let Ok(f) = t.parse::<f64>() {
-                Val::float(f)
-            } else {
-                Val::nil()
+            match t.parse::<f64>() {
+                Ok(f) => Val::float(f),
+                Err(_) => Val::nil(),
             }
         }
         _ => Val::nil(),
@@ -1529,7 +1634,7 @@ pub extern "C" fn irrt_gset(i: usize, v: *const Val) {
 #[no_mangle]
 pub extern "C" fn irrt_check_depth(name: *const u8, name_len: usize, site: u32) {
     let d = DEPTH.with(|c| c.get());
-    if d >= MAX_CALL_DEPTH {
+    if d >= max_call_depth() {
         let slice = unsafe { std::slice::from_raw_parts(name, name_len) };
         let n = String::from_utf8_lossy(slice).into_owned();
         rt_recursion_panic(&n, site); // includes the depth note

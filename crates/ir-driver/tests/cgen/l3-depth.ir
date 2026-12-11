@@ -1,0 +1,8 @@
+-- runaway recursion: every tier's depth budget is 512 by default
+-- (the C binary reads IRR_MAX_DEPTH like the Rust native tier)
+function loop(n: int): int
+    return loop(n + 1)
+end
+print("before")
+print(loop(0))
+print("unreachable")

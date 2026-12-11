@@ -9,6 +9,10 @@
 use ir_diag::{code, Diagnostic};
 use ir_span::{FileId, Span};
 
+mod dump;
+
+pub use dump::{stable_escape, stable_float, stable_line};
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Tok {
     // literals
@@ -47,6 +51,78 @@ impl Tok {
             Newline => "end of line".into(),
             Eof => "end of file".into(),
             t => format!("`{}`", t.text()),
+        }
+    }
+
+    /// Stable kind name for the token dump (see the `dump` module):
+    /// the exact Rust variant name, identical to compiler/token.ir's
+    /// `KIND_NAMES` rows. The match is exhaustive, so adding a variant
+    /// fails the build until this table (and the Stage 1 pin, and
+    /// compiler/token.ir) is updated.
+    pub fn stable_name(&self) -> &'static str {
+        use Tok::*;
+        match self {
+            Int(_) => "Int",
+            Float(_) => "Float",
+            Str(_) => "Str",
+            True => "True",
+            False => "False",
+            Nil => "Nil",
+            Ident(_) => "Ident",
+            And => "And",
+            Break => "Break",
+            Do => "Do",
+            Else => "Else",
+            Elseif => "Elseif",
+            End => "End",
+            For => "For",
+            Function => "Function",
+            If => "If",
+            In => "In",
+            Local => "Local",
+            Not => "Not",
+            Or => "Or",
+            Repeat => "Repeat",
+            Return => "Return",
+            Then => "Then",
+            Until => "Until",
+            While => "While",
+            Plus => "Plus",
+            Minus => "Minus",
+            Star => "Star",
+            Slash => "Slash",
+            Percent => "Percent",
+            Caret => "Caret",
+            DoubleSlash => "DoubleSlash",
+            EqEq => "EqEq",
+            NotEq => "NotEq",
+            Lt => "Lt",
+            Gt => "Gt",
+            Le => "Le",
+            Ge => "Ge",
+            Assign => "Assign",
+            PlusEq => "PlusEq",
+            MinusEq => "MinusEq",
+            StarEq => "StarEq",
+            SlashEq => "SlashEq",
+            PercentEq => "PercentEq",
+            ConcatEq => "ConcatEq",
+            DotDot => "DotDot",
+            Hash => "Hash",
+            LParen => "LParen",
+            RParen => "RParen",
+            LBrace => "LBrace",
+            RBrace => "RBrace",
+            LBracket => "LBracket",
+            RBracket => "RBracket",
+            Comma => "Comma",
+            Semicolon => "Semicolon",
+            Colon => "Colon",
+            Dot => "Dot",
+            Pipe => "Pipe",
+            Question => "Question",
+            Newline => "Newline",
+            Eof => "Eof",
         }
     }
 

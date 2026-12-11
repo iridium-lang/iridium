@@ -1,0 +1,19 @@
+error[IR0303]: `io.read_file` takes 1 argument, but 0 were given
+  --> crates/ir-driver/tests/ui/compile-fail/io-read-file.ir:2:11
+   |
+ 2 | local a = io.read_file()
+   |           ^^^^^^^^^^^^^
+error[IR0303]: `io.read_file` expects string for argument 1, found int
+  --> crates/ir-driver/tests/ui/compile-fail/io-read-file.ir:3:24
+   |
+ 3 | local b = io.read_file(42)
+   |                        ^ this is a int
+error[IR0305]: `c` is declared as int but the value is string?
+  --> crates/ir-driver/tests/ui/compile-fail/io-read-file.ir:4:7
+   |
+ 4 | local c: int = io.read_file("data.txt")
+   |       ^ declared type
+   |                ----------------------- this value
+   |
+   = help: change the annotation or the value
+error: could not compile due to 3 previous errors

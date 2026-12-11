@@ -1,0 +1,5243 @@
+-- compiler/analyze.ir — Stage 4 self-hosted port of the HIR analysis
+-- (crates/ir-hir/src/analyze.rs), slices 4a+4b+4c+4d: NAME RESOLUTION,
+-- SCOPES, TYPE INFERENCE, FLOW NARROWING, and STDLIB VALIDATION.
+--
+-- Slice 4a ported (see git history): hoisting, scope frames, the
+-- resolution table, the IR0101/IR0008/IR0009 family, module expansion
+-- (compiler/modules.ir), closest/edit-distance suggestions, the
+-- resolution dump.
+--
+-- Slice 4b adds, exactly as in Rust:
+--   * the TYPE TABLE (every expression's inferred type, keyed by the
+--     expression span — compiler/ty.ir is the type arena),
+--   * expression and statement typing: literals, variables, fields
+--     (records, name-sorted), indexing (arrays are T?, strings
+--     string?), binary/unary operator rules, table constructors
+--     (records and arrays, element unification), `is`,
+--   * call typing: user calls (arity + per-argument unification),
+--     builtins (print/tostring/tonumber/copy/type_of/ipairs), std
+--     calls in dotted form and in method-sugar form (s:upper() —
+--     the receiver's inferred type picks the std function; the one
+--     resolution family slice 4a could not produce), method-call
+--     sugar on user namespaces (receiver shape check against the
+--     namespace's `new` return), math.pi / math.e constants,
+--   * the multi-round fixpoint, with the SAME round structure as
+--     Rust: round 1 over the hoisted functions, propagate_arg_types,
+--     pass C0 over the main chunk, propagate again, DISCARD all
+--     round-1/C0 diagnostics, truncate body locals back to params
+--     and globals back to the hoisted set, then the final rounds
+--     (functions in id order, then main). `local function` decls are
+--     visited once (local_fn_decls keys them by decl span); later
+--     rounds take the re-declare path, which re-runs the body's
+--     check WITHOUT re-collecting the return type — exactly like
+--     Rust, so a local function's inferred return type is whatever
+--     its FIRST analysis found,
+--   * call-site argument types propagate into Unknown parameters
+--     (walk_calls), function return types collect from `return`
+--     expressions (block-trailing rets and if/loop arm rets only —
+--     mid-block Stmt::Return does NOT contribute, Rust quirk),
+--     assignment type-flow into Unknown locals, IR0306 record-shape
+--     reassignment checks,
+--   * the 4b diagnostics, byte-identical: IR0301 (int/float mix),
+--     IR0302 (comparison mismatch), IR0303 (user-call arity and
+--     argument type, array index type, method receiver shape, and
+--     the builtin tostring/tonumber/copy arity shapes), IR0304
+--     (callee not a function), IR0305 (annotation vs init), IR0306
+--     (record shape reassign), IR0410 (unknown field / field on a
+--     non-record / record indexed by position), IR0440 (unknown
+--     method), IR0604 static (bad operation: operators, indexing,
+--     heterogeneous array literals, concat), IR0001 (closures),
+--   * the types dump (`ir check --emit=types-stable`).
+-- Slice 4c adds, exactly as in Rust (SPEC §2.5):
+--   * the narrow-frame STACK (one stack, two frame kinds): scope
+--     frames pushed by `check_stmt`'s if-arm-0 / else arm (the
+--     condition's inverse) and by the ipairs/pairs body (value
+--     variables narrow to the element type), popped when the arm
+--     ends; rest-of-block frames pushed by `check_block` after an
+--     early-exit guard (`if x == nil then return/break/continue/
+--     os.exit(...) end` — the FIRST arm must not fall through),
+--     popped when the enclosing block ends (AFTER the trailing
+--     return's values are checked — they are narrowed too),
+--   * `narrow_from_cond`: ONLY the direct `x ~= nil` / `x == nil`
+--     shapes on a plain VAR (either operand side, one `not` unwrap
+--     via double inversion), ONLY Opt-declared slots (nothing to
+--     narrow otherwise), a single variable per condition (and/or
+--     chains narrow nothing),
+--   * reads in `check_var`: the innermost frame holding the slot
+--     wins; assignments and top-level `local` re-binding a used
+--     global slot clear the entry from EVERY frame (the new value
+--     may be nil again),
+--   * a user record field named `exit` is NOT os.exit: the early-
+--     exit test reads the callee's RESOLUTION row (Std os.exit),
+--     and a record field never resolves there,
+--   * `while`/`repeat` conditions and elseif arms never narrow.
+--
+-- Slice 4d adds, exactly as in Rust (check_std_args and the builtin
+-- misuse shapes):
+--   * std call VALIDATION on every dotted and method-sugar call:
+--     min/max arity ("`string.sub` takes 2 arguments, but 1 was
+--     given" — want is min when too few, max when too many, no
+--     ceiling for the variadic format/char/byte/min/max), parameter
+--     shapes ("`io.read_file` expects string for argument 1, found
+--     int"; Unknown passes everything; only the optional-int slot
+--     admits Opt/nil), and the mutating-table temporary check
+--     ("`table.sort` needs a variable to modify"),
+--   * IR0383 copy-of-copy (with Rust's suggestion — the analyzer's
+--     only .suggest(), rendered after the helps),
+--   * the IR0304 ipairs/pairs misuse shape (only `for ... in` may
+--     call it).
+--
+-- Deliberately NOT here (Stage 5; the differential harness never
+-- compares them): the runtime re-emissions of IR03xx/IR04xx/IR06xx
+-- and the runtime-only codes (IR0601, IR0602, IR0603, IR0605,
+-- IR0620). The registered-but-never-emitted codes (IR0420, IR0421,
+-- IR0510, IRW01xx, IR0099) are not implemented on either side.
+--
+-- Fidelity notes (quirks of the Rust analyzer this port preserves):
+--   * Local functions start from an EMPTY scope (Rust's
+--     analyze_local_fn_with_self: `vec![Scope::default()]`): their
+--     bodies cannot see globals. Top-level `function`s start from a
+--     copy of the hoisted top scope (parameters merge into the copy,
+--     sorted) — the FIXED semantics (the Rust analyzer's
+--     scopes[0]-accumulation leak was fixed right before this
+--     slice; every function starts from the pristine hoisted
+--     snapshot).
+--   * Top-level `local x` names are HOISTED as globals before
+--     checking, so a use before the `local` line still resolves.
+--   * A method's implicit `self` parameter carries the BASE name's
+--     span (FuncName target.base.span), not the method name's.
+--   * `x.y(1)` with `x` undefined reports IR0101 for `x` TWICE (the
+--     Field callee path checks the base, then falls into the generic
+--     Field path which checks it again).
+--   * `math.pi` / `math.e` short-circuit before the base is checked:
+--     no resolution row, no diagnostic, type float.
+--   * A top-level function reference resolves to an "empty-namespace
+--     NsFunc" whose name string is the decimal function id; the dump
+--     prints those rows as `fn F`.
+--   * Mid-block `return e` statements (dead code after them) do not
+--     contribute to the function's collected return type.
+--   * `local function` re-declared across rounds re-binds through a
+--     span search of the enclosing function's locals (or the
+--     globals), pushing a fresh binding when the final rounds
+--     truncated the old one away.
+--
+-- Phase 1 discipline (lexer.ir / parser.ir style): every array read
+-- is funneled through a typed helper (P.id_at / sd_at); all state
+-- lives in the analyzer record `an` (and the parser record `p` for
+-- the tree), and every function takes them as its first parameters;
+-- `#an.field` and field extraction never happen in a function that
+-- later uses the record whole (count funnels instead). The type
+-- arena is an.t (compiler/ty.ir's record), passed to ty functions as
+-- `TY.f(an.t, ...)` — a field of a parameter record, the modules.ir
+-- l.p pattern.
+
+local P = require("./parser")
+local A = require("./ast")
+local diag = require("./diag")
+local S = require("./stdfn")
+local TY = require("./ty")
+
+-- ---------------------------------------------------------------------------
+-- Vocabulary: resolution kinds and builtin ids
+-- ---------------------------------------------------------------------------
+
+-- Res variants (crates/ir-hir lib.rs). The pin test in
+-- crates/ir-driver/tests/stage4.rs matches these numbers against the
+-- Rust enum exhaustively.
+RK_GLOBAL = 1   -- a = global row (1-based)
+RK_LOCAL = 2    -- a = fn row (1-based), b = local row (1-based, shared store)
+RK_BUILTIN = 3  -- a = builtin id 1..6
+RK_NSFN = 4     -- s = "ns.method", or s = "" with a = fn row (top-level fn ref)
+RK_STD = 5      -- a = stdfn row (1-based = discriminant + 1)
+RK_ERROR = 6
+
+-- Builtin functions (crates/ir-hir lib.rs, Builtin enum order).
+B_PRINT = 1
+B_TOSTRING = 2
+B_TONUMBER = 3
+B_COPY = 4
+B_TYPEOF = 5
+B_ITER = 6
+
+BUILTIN_NAMES = {
+    "print", "tostring", "tonumber", "copy", "type_of", "ipairs",
+}
+
+-- Builtin::from_name. Returns the builtin id or 0.
+function builtin_from_name(n: string): int
+    if n == "print" then
+        return B_PRINT
+    end
+    if n == "ipairs" or n == "pairs" then
+        return B_ITER
+    end
+    if n == "tostring" then
+        return B_TOSTRING
+    end
+    if n == "tonumber" then
+        return B_TONUMBER
+    end
+    if n == "copy" then
+        return B_COPY
+    end
+    if n == "type_of" then
+        return B_TYPEOF
+    end
+    return 0
+end
+
+-- Builtin::name (Builtin::Iter prints "ipairs").
+function builtin_name(id: int): string
+    local n = BUILTIN_NAMES[id]
+    if n ~= nil then
+        return n
+    end
+    return "?"
+end
+
+-- ---------------------------------------------------------------------------
+-- The analyzer record
+-- ---------------------------------------------------------------------------
+
+function sd_at(xs: string[], i: int): string
+    local v = xs[i]
+    if v ~= nil then
+        return v
+    end
+    return ""
+end
+
+-- A resolution value (the Res payload) as a small record: k (kind),
+-- a, b, s. Built fresh in lookup and the res_* constructors, passed
+-- whole (records through parameters are borrows).
+function res_global(g: int)
+    return { k = RK_GLOBAL, a = g, b = 0, s = "" }
+end
+
+function res_local(fid: int, loc: int)
+    return { k = RK_LOCAL, a = fid, b = loc, s = "" }
+end
+
+function res_builtin(b: int)
+    return { k = RK_BUILTIN, a = b, b = 0, s = "" }
+end
+
+-- A top-level function reference (Rust: NsFunc("", "<decimal fid>")).
+function res_fn(fid: int)
+    return { k = RK_NSFN, a = fid, b = 0, s = "" }
+end
+
+-- A namespace method value (Rust: NsFunc(ns, method)).
+function res_ns(nsmethod: string)
+    return { k = RK_NSFN, a = 0, b = 0, s = nsmethod }
+end
+
+function res_std(sid: int)
+    return { k = RK_STD, a = sid, b = 0, s = "" }
+end
+
+function res_error()
+    return { k = RK_ERROR, a = 0, b = 0, s = "" }
+end
+
+function new_analyzer(p)
+    return {
+        file = p.file,
+        cur_fn = 0,          -- 0 = main chunk, else the fn row (1-based)
+        loop_depth = 0,
+
+        -- the type arena (compiler/ty.ir); access only through
+        -- TY.f(an.t, ...) — never extract it into a local
+        t = TY.new_types(),
+
+        -- the resolution table: rows keyed (file, lo, hi), bucketed by
+        -- lo (chains hold same-offset rows across files through rt_next)
+        rt_file = { },
+        rt_lo = { },
+        rt_hi = { },
+        rt_k = { },
+        rt_a = { },
+        rt_b = { },
+        rt_s = { },
+        rt_next = { },
+        bucket_head = { },
+
+        -- the TYPE table, same shape: rows keyed (file, lo, hi) with a
+        -- type id payload, bucketed by lo (tt_next chains)
+        tt_file = { },
+        tt_lo = { },
+        tt_hi = { },
+        tt_ty = { },
+        tt_next = { },
+        tbucket_head = { },
+
+        -- `local function` declarations by decl-span key (the
+        -- multi-round idempotency table; first visit pushes the FnInfo
+        -- row, later rounds re-declare against it)
+        lfd_file = { },
+        lfd_lo = { },
+        lfd_hi = { },
+        lfd_fid = { },
+        lfd_next = { },
+        lfdbucket_head = { },
+
+        -- scopes: name-sorted rows + the frame-boundary stack. fr[i]
+        -- is frame i's exclusive start; frame i ends at fr[i+1] and
+        -- the innermost frame runs to sc_nrows. The top scope frame
+        -- (rows 1..top_rows) is shared and read-only during function
+        -- analysis: a function's frame 1 is the MERGE of the top
+        -- rows (virtual, never copied) and its own tail rows
+        -- (merge_top = 1) — see begin_function.
+        sc_name = { },
+        sc_k = { },
+        sc_a = { },
+        sc_b = { },
+        sc_s = { },
+        sc_nrows = 0,
+        -- the hoisting-phase index: row ids sorted by name (the rows
+        -- themselves are in declaration order until hoist_finalize).
+        -- top_collect/top_has binary-search it and shift int rows;
+        -- finalize permutes the real rows by it in one O(k) pass
+        -- (the old linear scans and insertion sort were the
+        -- profiler's fourth quadratic: hoisting alone was 2.1 s of
+        -- the self-check)
+        sc_index = { },
+        fr = { },
+        top_rows = 0,
+        merge_top = 0,
+
+        -- functions (fn row = Rust fid + 1); locals in one shared
+        -- store, each row carrying its OWNER fn and its Rust per-fn
+        -- index (`loc_idx`) — nested `local function` params interleave
+        -- with the enclosing function's locals by time, exactly like
+        -- Rust's per-function Vec<LocalInfo> assigns indices, so
+        -- ranges would not work (the 4a battery caught that). Body
+        -- locals truncated away between analysis rounds are marked
+        -- dead (loc_dead=1) — Rust's Vec::truncate — and re-declared
+        -- by the final rounds with the SAME indices.
+        fn_name = { },
+        fn_lo = { },
+        fn_hi = { },
+        fn_file = { },
+        fn_body = { },
+        fn_nparams = { },
+        fn_nlocals = { },
+        fn_ret = { },        -- type id (starts unknown; collect_ret_ty fills)
+        loc_name = { },
+        loc_lo = { },
+        loc_hi = { },
+        loc_file = { },
+        loc_param = { },
+        loc_owner = { },
+        loc_idx = { },
+        loc_ty = { },        -- type id
+        loc_dead = { },      -- 1 = truncated away between rounds
+
+        -- main-chunk globals (glob row = Rust idx + 1)
+        glob_name = { },
+        glob_lo = { },
+        glob_hi = { },
+        glob_file = { },
+        glob_ty = { },
+        hoisted_globals = 0,
+
+        -- namespaces: collect rows, finalized (sorted) after hoisting
+        ns_c_ns = { },
+        ns_c_method = { },
+        ns_c_fid = { },
+        ns_name = { },
+        ns_m_start = { },
+        ns_m_end = { },
+        nsm_name = { },
+        nsm_fid = { },
+
+        -- enum types: collect rows, finalized after hoisting
+        enum_c_name = { },
+        enum_c_var = { },
+        enum_c_group = { },   -- row -> group index (1-based collect order)
+        enum_name = { },
+        enum_v_start = { },
+        enum_v_end = { },
+        enum_var = { },
+
+        -- diagnostics (like the parser's stores; dfile because
+        -- module spans live in other files)
+        dcodes = { },
+        dmsgs = { },
+        dfile = { },
+        dlos = { },
+        dhis = { },
+        dlabels = { },
+        dsecfile = { },
+        dseclos = { },
+        dsechi = { },
+        dsectext = { },
+        dsec2file = { },
+        dsec2los = { },
+        dsec2hi = { },
+        dsec2text = { },
+        dhelps = { },
+        dhelp2s = { },
+        dnotes = { },
+        -- the (single) suggestion slot (4d): Rust's analyzer attaches a
+        -- Suggestion to exactly one diagnostic (IR0383); rows default
+        -- to "no suggestion" (dsg_msg empty) and attach_suggest fills
+        -- the last row
+        dsg_file = { },
+        dsg_lo = { },
+        dsg_hi = { },
+        dsg_ins = { },
+        dsg_app = { },
+        dsg_msg = { },
+
+        -- the stable dump lines (filled by resolve_lines / types_lines)
+        lines = { },
+        tlines = { },
+
+        -- the collect_ret_ty accumulator (Option<Ty>; no closures in
+        -- .ir, so it lives here between the helper calls)
+        ret_acc = 0,
+
+        -- the flow-narrowing frame stack (4c, SPEC §2.5): frames of
+        -- narrowed slots, innermost last. Each frame is a record of
+        -- three parallel arrays (kd: 1 = local by row, 2 = global by
+        -- row; row; ty — 0 marks an entry cleared by clear_narrow).
+        -- The stack is balanced by construction (every push is
+        -- paired with a pop before the enclosing block ends), so —
+        -- exactly like Rust's Cx::narrow — the rounds never reset it.
+        narrow = { },
+
+        -- the moved-out sets (4f, Rust's Scope.moved: one
+        -- BTreeMap<String, Span> per scope): rows of (name, move
+        -- span), framed exactly like the scope rows through the
+        -- parallel mv_fr boundary stack (pushed and popped with an.fr
+        -- at the same sites; the begin_* wholesale resets truncate).
+        -- Nothing iterates a moved map, so rows stay in mark order
+        -- within a frame (is_moved/mark/unmark are point lookups).
+        mv_name = { },
+        mv_file = { },
+        mv_lo = { },
+        mv_hi = { },
+        mv_nrows = 0,
+        mv_fr = { },
+
+        -- the parameter-mode store (4f, Rust's FnInfo.param_modes):
+        -- flat rows in fnm_mode, one start index per fn row (0 =
+        -- never inferred; fn_push appends the 0). The count is the
+        -- fn's param count, so later rounds overwrite in place —
+        -- Vec<Mode> assignment, rows never die.
+        fnm_mode = { },
+        fnm_start = { },
+
+        -- the per-fn param-row memo (see fn_params_of): flat rows in
+        -- fpc_rows, one start index per fn row (0 = not built)
+        fpc_rows = { },
+        fpc_start = { },
+
+        -- the mode-scan accumulator (Rust's &mut Mode walks the body
+        -- per parameter; no closures in .ir, so the slot lives here
+        -- between the scan helper calls) — 1 read / 2 mutate /
+        -- 3 consume
+        scan_mode = 0,
+
+        -- the --show-modes dump lines (4f's oracle surface)
+        mlines = { },
+
+        -- the stdfn row of os.exit (the only never-returning callee
+        -- the early-exit guard recognizes; computed once)
+        std_os_exit = S.std_id("os", "exit"),
+    }
+end
+
+-- ---------------------------------------------------------------------------
+-- The resolution table
+-- ---------------------------------------------------------------------------
+
+-- Insert or overwrite one row (Rust's BTreeMap<SpanKey, Res>::insert).
+function rt_set(an, file: int, lo: int, hi: int, res)
+    -- lazy bucket growth: head is indexed by lo + 1
+    while #an.bucket_head < lo + 1 do
+        table.insert(an.bucket_head, 0)
+    end
+    local row = P.id_at(an.bucket_head, lo + 1)
+    while row ~= 0 do
+        if P.id_at(an.rt_file, row) == file and P.id_at(an.rt_hi, row) == hi then
+            an.rt_k[row] = res.k
+            an.rt_a[row] = res.a
+            an.rt_b[row] = res.b
+            an.rt_s[row] = res.s
+            return
+        end
+        row = P.id_at(an.rt_next, row)
+    end
+    table.insert(an.rt_file, file)
+    table.insert(an.rt_lo, lo)
+    table.insert(an.rt_hi, hi)
+    table.insert(an.rt_k, res.k)
+    table.insert(an.rt_a, res.a)
+    table.insert(an.rt_b, res.b)
+    table.insert(an.rt_s, res.s)
+    table.insert(an.rt_next, P.id_at(an.bucket_head, lo + 1))
+    an.bucket_head[lo + 1] = #an.rt_file
+end
+
+-- Count funnel (`#an.rt_file` never appears where an is used whole).
+function rt_count(an): int
+    return #an.rt_file
+end
+
+-- Set the resolution for a NAME-bearing node (its own file and span).
+function set_res_node(an, p, id: int, res)
+    rt_set(an, P.file_of(p, id), P.lo_of(p, id), P.hi_of(p, id), res)
+end
+
+-- Read the resolution row at a node's own span, nil when absent
+-- (the res-table twin of tt_get; used by the 4c early-exit test to
+-- see whether a call's callee resolved to Std os.exit). The record
+-- return must be collected BEFORE the nil (the ret-type inference
+-- keeps the first arm's type when unification fails — lookup's
+-- shape, not an early `return nil`).
+function rt_get_node(an, p, id: int)
+    local file = P.file_of(p, id)
+    local lo = P.lo_of(p, id)
+    local hi = P.hi_of(p, id)
+    if lo + 1 <= #an.bucket_head then
+        local row = P.id_at(an.bucket_head, lo + 1)
+        while row ~= 0 do
+            if P.id_at(an.rt_file, row) == file and P.id_at(an.rt_hi, row) == hi then
+                return {
+                    k = P.id_at(an.rt_k, row),
+                    a = P.id_at(an.rt_a, row),
+                    b = P.id_at(an.rt_b, row),
+                    s = sd_at(an.rt_s, row),
+                }
+            end
+            row = P.id_at(an.rt_next, row)
+        end
+    end
+    return nil
+end
+
+-- ---------------------------------------------------------------------------
+-- The type table
+-- ---------------------------------------------------------------------------
+
+-- Insert or overwrite one type row (BTreeMap<SpanKey, Ty>::insert).
+function tt_set(an, file: int, lo: int, hi: int, ty: int)
+    while #an.tbucket_head < lo + 1 do
+        table.insert(an.tbucket_head, 0)
+    end
+    local row = P.id_at(an.tbucket_head, lo + 1)
+    while row ~= 0 do
+        if P.id_at(an.tt_file, row) == file and P.id_at(an.tt_hi, row) == hi then
+            an.tt_ty[row] = ty
+            return
+        end
+        row = P.id_at(an.tt_next, row)
+    end
+    table.insert(an.tt_file, file)
+    table.insert(an.tt_lo, lo)
+    table.insert(an.tt_hi, hi)
+    table.insert(an.tt_ty, ty)
+    table.insert(an.tt_next, P.id_at(an.tbucket_head, lo + 1))
+    an.tbucket_head[lo + 1] = #an.tt_file
+end
+
+-- Count funnel.
+function tt_count(an): int
+    return #an.tt_file
+end
+
+-- Look up a type row; 0 when absent.
+function tt_get(an, file: int, lo: int, hi: int): int
+    if lo + 1 > #an.tbucket_head then
+        return 0
+    end
+    local row = P.id_at(an.tbucket_head, lo + 1)
+    while row ~= 0 do
+        if P.id_at(an.tt_file, row) == file and P.id_at(an.tt_hi, row) == hi then
+            return P.id_at(an.tt_ty, row)
+        end
+        row = P.id_at(an.tt_next, row)
+    end
+    return 0
+end
+
+-- Set the type of a node (its own file and span).
+function set_ty_node(an, p, id: int, ty: int)
+    tt_set(an, P.file_of(p, id), P.lo_of(p, id), P.hi_of(p, id), ty)
+end
+
+-- expr_ty: the node's type-table row, 0 when absent (Rust's Option).
+function expr_ty(an, p, id: int): int
+    return tt_get(an, P.file_of(p, id), P.lo_of(p, id), P.hi_of(p, id))
+end
+
+-- ---------------------------------------------------------------------------
+-- The local_fn_decls table (span key -> fid), bucketed like the rest
+-- ---------------------------------------------------------------------------
+
+function lfd_set(an, file: int, lo: int, hi: int, fid: int)
+    while #an.lfdbucket_head < lo + 1 do
+        table.insert(an.lfdbucket_head, 0)
+    end
+    local row = P.id_at(an.lfdbucket_head, lo + 1)
+    while row ~= 0 do
+        if P.id_at(an.lfd_file, row) == file and P.id_at(an.lfd_hi, row) == hi then
+            an.lfd_fid[row] = fid
+            return
+        end
+        row = P.id_at(an.lfd_next, row)
+    end
+    table.insert(an.lfd_file, file)
+    table.insert(an.lfd_lo, lo)
+    table.insert(an.lfd_hi, hi)
+    table.insert(an.lfd_fid, fid)
+    table.insert(an.lfd_next, P.id_at(an.lfdbucket_head, lo + 1))
+    an.lfdbucket_head[lo + 1] = #an.lfd_fid
+end
+
+function lfd_get(an, file: int, lo: int, hi: int): int
+    if lo + 1 > #an.lfdbucket_head then
+        return 0
+    end
+    local row = P.id_at(an.lfdbucket_head, lo + 1)
+    while row ~= 0 do
+        if P.id_at(an.lfd_file, row) == file and P.id_at(an.lfd_hi, row) == hi then
+            return P.id_at(an.lfd_fid, row)
+        end
+        row = P.id_at(an.lfd_next, row)
+    end
+    return 0
+end
+
+-- ---------------------------------------------------------------------------
+-- Scopes
+-- ---------------------------------------------------------------------------
+
+-- Count funnel for the frame stack.
+function fr_count(an): int
+    return #an.fr
+end
+
+-- Remove scope rows above row n (the arrays shrink with the counter).
+function sc_truncate_to(an, n: int)
+    while an.sc_nrows > n do
+        table.remove(an.sc_name, an.sc_nrows)
+        table.remove(an.sc_k, an.sc_nrows)
+        table.remove(an.sc_a, an.sc_nrows)
+        table.remove(an.sc_b, an.sc_nrows)
+        table.remove(an.sc_s, an.sc_nrows)
+        an.sc_nrows -= 1
+    end
+end
+
+-- Push a frame: rows above fr[#fr] become the new frame. The moved
+-- rows get their boundary at the same moment (the two stacks are
+-- pushed and popped in lockstep — #mv_fr == #fr always).
+function sc_push(an)
+    table.insert(an.fr, an.sc_nrows)
+    table.insert(an.mv_fr, an.mv_nrows)
+end
+
+-- Pop the innermost frame (truncate its rows away — both row sets).
+function sc_pop(an)
+    local keep = P.id_at(an.fr, #an.fr)
+    local keep_mv = P.id_at(an.mv_fr, #an.mv_fr)
+    table.remove(an.fr, #an.fr)
+    table.remove(an.mv_fr, #an.mv_fr)
+    sc_truncate_to(an, keep)
+    mv_truncate_to(an, keep_mv)
+end
+
+-- Binary search over the sorted rows [flo..fhi]: the row whose
+-- name equals `name`, or 0. The frames' rows are name-sorted (the
+-- BTreeMap-port invariant), so every scope scan — declare's
+-- position search, lookup per frame, lookup_global — is
+-- logarithmic. The linear scans that used to live here were the
+-- profiler's third quadratic (per-statement O(scope) over a
+-- growing top frame: bare `local` chains scaled x4.3 per doubling).
+function sc_find(an, name: string, flo: int, fhi: int): int
+    local lo = flo
+    local hi = fhi
+    while lo <= hi do
+        local mid = (lo + hi) // 2
+        local nm = sd_at(an.sc_name, mid)
+        if nm == name then
+            return mid
+        end
+        if nm < name then
+            lo = mid + 1
+        else
+            hi = mid - 1
+        end
+    end
+    return 0
+end
+
+-- Binary search: the first row in [flo..fhi] whose name is >=
+-- `name` (fhi+1 when every row sorts earlier) — declare's insert
+-- position.
+function sc_lower_bound(an, name: string, flo: int, fhi: int): int
+    local lo = flo
+    local hi = fhi + 1
+    while lo < hi do
+        local mid = (lo + hi) // 2
+        if sd_at(an.sc_name, mid) < name then
+            lo = mid + 1
+        else
+            hi = mid
+        end
+    end
+    return lo
+end
+
+-- Declare into the current (innermost) frame, name-sorted, with
+-- same-frame overwrite (BTreeMap insert semantics). Rows of outer
+-- frames are never touched: the current frame is the tail region.
+-- The insert position comes from a binary search (the rows are
+-- sorted); the tail shift is the only linear part.
+function declare(an, name: string, res)
+    local flo = 1
+    local nfr = #an.fr
+    if nfr > 0 then
+        flo = P.id_at(an.fr, nfr) + 1
+    end
+    local pos = sc_lower_bound(an, name, flo, an.sc_nrows)
+    if pos <= an.sc_nrows and sd_at(an.sc_name, pos) == name then
+        an.sc_k[pos] = res.k
+        an.sc_a[pos] = res.a
+        an.sc_b[pos] = res.b
+        an.sc_s[pos] = res.s
+        return
+    end
+    -- append, then shift the tail right down to pos
+    table.insert(an.sc_name, name)
+    table.insert(an.sc_k, res.k)
+    table.insert(an.sc_a, res.a)
+    table.insert(an.sc_b, res.b)
+    table.insert(an.sc_s, res.s)
+    an.sc_nrows += 1
+    local j = an.sc_nrows
+    while j > pos do
+        an.sc_name[j] = sd_at(an.sc_name, j - 1)
+        an.sc_k[j] = P.id_at(an.sc_k, j - 1)
+        an.sc_a[j] = P.id_at(an.sc_a, j - 1)
+        an.sc_b[j] = P.id_at(an.sc_b, j - 1)
+        an.sc_s[j] = sd_at(an.sc_s, j - 1)
+        j -= 1
+    end
+    an.sc_name[pos] = name
+    an.sc_k[pos] = res.k
+    an.sc_a[pos] = res.a
+    an.sc_b[pos] = res.b
+    an.sc_s[pos] = res.s
+end
+
+-- Lookup walking frames innermost-first, sorted rows with binary
+-- search. Returns the res record or nil.
+function lookup(an, name: string)
+    local f = #an.fr
+    while f >= 1 do
+        local flo = P.id_at(an.fr, f) + 1
+        local fhi = an.sc_nrows
+        if f < #an.fr then
+            fhi = P.id_at(an.fr, f + 1)
+        end
+        local r = sc_find(an, name, flo, fhi)
+        if r ~= 0 then
+            return {
+                k = P.id_at(an.sc_k, r),
+                a = P.id_at(an.sc_a, r),
+                b = P.id_at(an.sc_b, r),
+                s = sd_at(an.sc_s, r),
+            }
+        end
+        -- the merged frame 1 (see begin_function): the tail run
+        -- missed, so the virtual top run gets its turn — the tail
+        -- row would have been the clone's overwrite, so tail-first
+        -- order preserves the clone's shadowing exactly
+        if f == 1 and an.merge_top == 1 then
+            local r2 = sc_find(an, name, 1, an.top_rows)
+            if r2 ~= 0 then
+                return {
+                    k = P.id_at(an.sc_k, r2),
+                    a = P.id_at(an.sc_a, r2),
+                    b = P.id_at(an.sc_b, r2),
+                    s = sd_at(an.sc_s, r2),
+                }
+            end
+        end
+        f -= 1
+    end
+    return nil
+end
+
+-- Lookup in the TOP scope frame only (Rust's lookup_global:
+-- scopes.first()). Only meaningful in main-chunk contexts (during a
+-- `local function` body the cur_fn is set and this is never called).
+-- The record return comes before the nil return: a nil-typed first
+-- return would poison the function's type (the smap_get rule).
+function lookup_global(an, name: string)
+    local fhi = an.top_rows
+    if #an.fr >= 2 then
+        fhi = P.id_at(an.fr, 2)
+    end
+    local r = sc_find(an, name, 1, fhi)
+    if r ~= 0 then
+        return {
+            k = P.id_at(an.sc_k, r),
+            a = P.id_at(an.sc_a, r),
+            b = P.id_at(an.sc_b, r),
+            s = sd_at(an.sc_s, r),
+        }
+    end
+    return nil
+end
+
+-- ---------------------------------------------------------------------------
+-- The moved-out sets (4f): Rust's Scope { names, moved } carries one
+-- moved map per scope, so this second row set shares the scope rows'
+-- frame LIFETIME (mv_fr parallels an.fr push for push). Within a frame
+-- the rows are unordered — nothing iterates a moved map.
+-- ---------------------------------------------------------------------------
+
+-- Rust's Vec::truncate twin for the moved rows.
+function mv_truncate_to(an, n: int)
+    while an.mv_nrows > n do
+        table.remove(an.mv_name, an.mv_nrows)
+        table.remove(an.mv_file, an.mv_nrows)
+        table.remove(an.mv_lo, an.mv_nrows)
+        table.remove(an.mv_hi, an.mv_nrows)
+        an.mv_nrows -= 1
+    end
+end
+
+-- Rust's Cx::mark_moved: insert-or-overwrite into the INNERMOST
+-- frame's moved map (BTreeMap::insert — same-frame overwrite, never
+-- touching outer frames even when the name lives there).
+function mark_moved(an, name: string, file: int, lo: int, hi: int)
+    local flo = 1
+    local nfr = #an.mv_fr
+    if nfr > 0 then
+        flo = P.id_at(an.mv_fr, nfr) + 1
+    end
+    local i = an.mv_nrows
+    while i >= flo do
+        if sd_at(an.mv_name, i) == name then
+            an.mv_file[i] = file
+            an.mv_lo[i] = lo
+            an.mv_hi[i] = hi
+            return
+        end
+        i -= 1
+    end
+    table.insert(an.mv_name, name)
+    table.insert(an.mv_file, file)
+    table.insert(an.mv_lo, lo)
+    table.insert(an.mv_hi, hi)
+    an.mv_nrows += 1
+end
+
+-- Rust's Cx::unmark_moved: remove from the innermost frame only (a
+-- re-assignment or fresh binding revives the name).
+function unmark_moved(an, name: string)
+    local flo = 1
+    local nfr = #an.mv_fr
+    if nfr > 0 then
+        flo = P.id_at(an.mv_fr, nfr) + 1
+    end
+    local i = an.mv_nrows
+    while i >= flo do
+        if sd_at(an.mv_name, i) == name then
+            table.remove(an.mv_name, i)
+            table.remove(an.mv_file, i)
+            table.remove(an.mv_lo, i)
+            table.remove(an.mv_hi, i)
+            an.mv_nrows -= 1
+            return
+        end
+        i -= 1
+    end
+end
+
+-- Rust's Cx::is_moved: walk frames innermost-first; a moved mark in
+-- frame f wins, but a scope of frame f DECLARING the name shadows any
+-- outer mark (a fresh binding). The merged frame 1's virtual top run
+-- counts as declaring (the clone's one map). Returns the move-span
+-- record or nil (the record return comes first — the smap_get rule).
+function is_moved(an, name: string)
+    local f = #an.mv_fr
+    while f >= 1 do
+        local mlo = P.id_at(an.mv_fr, f) + 1
+        local mhi = an.mv_nrows
+        if f < #an.mv_fr then
+            mhi = P.id_at(an.mv_fr, f + 1)
+        end
+        local i = mhi
+        while i >= mlo do
+            if sd_at(an.mv_name, i) == name then
+                return { file = P.id_at(an.mv_file, i), lo = P.id_at(an.mv_lo, i), hi = P.id_at(an.mv_hi, i) }
+            end
+            i -= 1
+        end
+        local slo = P.id_at(an.fr, f) + 1
+        local shi = an.sc_nrows
+        if f < #an.fr then
+            shi = P.id_at(an.fr, f + 1)
+        end
+        if sc_find(an, name, slo, shi) ~= 0 then
+            return nil
+        end
+        if f == 1 and an.merge_top == 1 then
+            if sc_find(an, name, 1, an.top_rows) ~= 0 then
+                return nil
+            end
+        end
+        f -= 1
+    end
+    return nil
+end
+
+-- Reset the frame stack for a hoisted function's analysis. Rust sets
+-- `scopes = vec![top_scope.clone()]` and declares the params INTO that
+-- clone — one merged, sorted map — so all_names (the IR0101
+-- suggestion order) lists top-scope names and params INTERLEAVED in
+-- sort order, not top-then-params. The copy that used to live here
+-- cost top_rows pushes per function per round — quadratic over a
+-- program's functions (the profiler's second finding) — so the
+-- merged view is now VIRTUAL: frame 1 is the tail region
+-- (top_rows+1..) and the top rows merge in on read (merge_top = 1):
+-- lookup scans the tail then the top (shadowing is identical — the
+-- tail row is the clone's overwrite), all_names two-pointer merges
+-- the sorted runs (a name in both emits once, exactly the clone's
+-- one-row-per-name). Rows 1..top_rows are never written here.
+function begin_function(an)
+    sc_truncate_to(an, an.top_rows)
+    mv_truncate_to(an, 0)
+    while #an.fr > 0 do
+        table.remove(an.fr, #an.fr)
+    end
+    while #an.mv_fr > 0 do
+        table.remove(an.mv_fr, #an.mv_fr)
+    end
+    table.insert(an.fr, an.top_rows)
+    table.insert(an.mv_fr, 0)
+    an.merge_top = 1
+end
+
+-- Reset for the main chunk: the top scope frame is the base. The top
+-- scope's moved map is empty by construction (hoisting never marks),
+-- so the base mv frame starts empty — exactly the clone Rust starts
+-- from.
+function begin_main(an)
+    sc_truncate_to(an, an.top_rows)
+    mv_truncate_to(an, 0)
+    while #an.fr > 0 do
+        table.remove(an.fr, #an.fr)
+    end
+    while #an.mv_fr > 0 do
+        table.remove(an.mv_fr, #an.mv_fr)
+    end
+    table.insert(an.fr, 0)
+    table.insert(an.mv_fr, 0)
+    an.merge_top = 0
+end
+
+-- Reset for a `local function` body: an EMPTY base frame (Rust's
+-- vec![Scope::default()] — locals of enclosing scopes invisible).
+-- entry_nrows must be the row count on entry; the caller restores.
+-- The moved rows are NOT truncated: rows below the current count
+-- belong to the enclosing stack (restored wholesale later), and the
+-- base mv frame starts at the current count — empty, like the fresh
+-- Scope's moved map.
+function begin_local_fn(an, entry_nrows: int)
+    while #an.fr > 0 do
+        table.remove(an.fr, #an.fr)
+    end
+    while #an.mv_fr > 0 do
+        table.remove(an.mv_fr, #an.mv_fr)
+    end
+    table.insert(an.fr, entry_nrows)
+    table.insert(an.mv_fr, an.mv_nrows)
+    an.merge_top = 0
+end
+
+-- ---------------------------------------------------------------------------
+-- Functions, locals, globals
+-- ---------------------------------------------------------------------------
+
+function fn_count(an): int
+    return #an.fn_name
+end
+
+-- Append one function row (name, span, body block node). Returns the
+-- 1-based fn row. Its local count starts at zero; loc_push assigns
+-- each local its own Rust index in the owner fn. The return type
+-- starts unknown (Rust: Ty::Unknown).
+function fn_push(an, name: string, file: int, lo: int, hi: int, body: int): int
+    table.insert(an.fn_name, name)
+    table.insert(an.fn_lo, lo)
+    table.insert(an.fn_hi, hi)
+    table.insert(an.fn_file, file)
+    table.insert(an.fn_body, body)
+    table.insert(an.fn_nparams, 0)
+    table.insert(an.fn_nlocals, 0)
+    table.insert(an.fn_ret, TY.T_UNKNOWN)
+    table.insert(an.fnm_start, 0)
+    table.insert(an.fpc_start, 0)
+    return #an.fn_name
+end
+
+-- Append one local row owned by function fid, with its span's file
+-- (the re-declare path searches by span KEY, which needs the file)
+-- and its type. Returns the 1-based row; the row records its Rust
+-- per-fn index (loc_idx) so resolution rows print Rust's LocalIdx no
+-- matter how rows interleave.
+function loc_push(an, fid: int, name: string, file: int, lo: int, hi: int, is_param: int, ty: int): int
+    table.insert(an.loc_name, name)
+    table.insert(an.loc_lo, lo)
+    table.insert(an.loc_hi, hi)
+    table.insert(an.loc_file, file)
+    table.insert(an.loc_param, is_param)
+    table.insert(an.loc_owner, fid)
+    table.insert(an.loc_idx, P.id_at(an.fn_nlocals, fid))
+    table.insert(an.loc_ty, ty)
+    table.insert(an.loc_dead, 0)
+    an.fn_nlocals[fid] = P.id_at(an.fn_nlocals, fid) + 1
+    if is_param == 1 then
+        an.fn_nparams[fid] = P.id_at(an.fn_nparams, fid) + 1
+    end
+    return #an.loc_name
+end
+
+-- Rust's `funcs[fid].locals.truncate(keep)` where keep = the param
+-- count: every non-param row of fid dies (the final rounds re-declare
+-- the body's locals with the SAME per-fn indices, exactly like the
+-- truncated Vec refill).
+function fn_clear_body_locals(an, fid: int)
+    local i = 1
+    local n = #an.loc_owner
+    while i <= n do
+        if P.id_at(an.loc_owner, i) == fid and P.id_at(an.loc_param, i) == 0 then
+            an.loc_dead[i] = 1
+        end
+        i += 1
+    end
+    an.fn_nlocals[fid] = P.id_at(an.fn_nparams, fid)
+end
+
+-- The param rows of function fid, in declaration order (a fresh
+-- array of absolute row ids). Params are exactly the owner's live
+-- rows flagged loc_param (params never die). The walk over the
+-- whole local store is MEMOIZED per fn (fpc_start/fpc_rows): params
+-- are immutable once the fn exists (hoist_params runs at fn_push,
+-- before any call site can resolve to it), and 4f's compute_modes
+-- asks for them at every consume-relevant call site — without the
+-- memo the self-check paid O(call sites x all locals) here.
+function fn_params_of(an, fid: int): int[]
+    local out: int[] = { }
+    local start = P.id_at(an.fpc_start, fid)
+    if start == 0 then
+        start = #an.fpc_rows + 1
+        local i = 1
+        local n = #an.loc_owner
+        while i <= n do
+            if P.id_at(an.loc_owner, i) == fid and P.id_at(an.loc_param, i) == 1 then
+                table.insert(an.fpc_rows, i)
+            end
+            i += 1
+        end
+        an.fpc_start[fid] = start
+    end
+    local np = P.id_at(an.fn_nparams, fid)
+    local i = 1
+    while i <= np do
+        table.insert(out, P.id_at(an.fpc_rows, start + i - 1))
+        i += 1
+    end
+    return out
+end
+
+-- Find the LIVE local row of fid whose span key matches (Rust's
+-- re-declare binding search: `cx.key(l.span) == key`). 0 = absent.
+function fn_find_local_by_key(an, fid: int, file: int, lo: int, hi: int): int
+    local i = 1
+    local n = #an.loc_owner
+    while i <= n do
+        if P.id_at(an.loc_owner, i) == fid and P.id_at(an.loc_dead, i) == 0 then
+            if P.id_at(an.loc_file, i) == file and P.id_at(an.loc_lo, i) == lo and P.id_at(an.loc_hi, i) == hi then
+                return i
+            end
+        end
+        i += 1
+    end
+    return 0
+end
+
+function glob_count(an): int
+    return #an.glob_name
+end
+
+-- Append one global row. Returns the 1-based row.
+function glob_push(an, name: string, file: int, lo: int, hi: int, ty: int): int
+    table.insert(an.glob_name, name)
+    table.insert(an.glob_lo, lo)
+    table.insert(an.glob_hi, hi)
+    table.insert(an.glob_file, file)
+    table.insert(an.glob_ty, ty)
+    return #an.glob_name
+end
+
+-- Find the global row whose span key matches (the re-declare
+-- search). 0 = absent.
+function glob_find_by_key(an, file: int, lo: int, hi: int): int
+    local i = 1
+    local n = #an.glob_name
+    while i <= n do
+        if P.id_at(an.glob_file, i) == file and P.id_at(an.glob_lo, i) == lo and P.id_at(an.glob_hi, i) == hi then
+            return i
+        end
+        i += 1
+    end
+    return 0
+end
+
+-- Rust's `globals.truncate(hoisted)`: rows are appended in time
+-- order and truncation always cuts a suffix.
+function glob_truncate_to(an, nrows: int)
+    while #an.glob_name > nrows do
+        table.remove(an.glob_name, #an.glob_name)
+        table.remove(an.glob_lo, #an.glob_lo)
+        table.remove(an.glob_hi, #an.glob_hi)
+        table.remove(an.glob_file, #an.glob_file)
+        table.remove(an.glob_ty, #an.glob_ty)
+    end
+end
+
+-- The type of a resolved binding (res_ty): the local/global row's
+-- type, or unknown for other shapes.
+function res_ty(an, res): int
+    if res.k == RK_LOCAL then
+        return P.id_at(an.loc_ty, res.b)
+    end
+    if res.k == RK_GLOBAL then
+        return P.id_at(an.glob_ty, res.a)
+    end
+    return TY.T_UNKNOWN
+end
+-- ---------------------------------------------------------------------------
+-- Hoisting collect rows (top scope, namespaces, enums)
+-- ---------------------------------------------------------------------------
+
+-- Collect-phase declare into the top scope: UNSORTED rows with
+-- BTreeMap overwrite semantics (a later hoist of the same name
+-- replaces the resolution). Sorted once, after hoisting.
+-- First position in sc_index (1..#sc_index+1) whose row's name is
+-- >= `name` (binary search over the sorted index).
+function scidx_lower_bound(an, name: string): int
+    local lo = 1
+    local hi = #an.sc_index + 1
+    while lo < hi do
+        local mid = (lo + hi) // 2
+        if sd_at(an.sc_name, P.id_at(an.sc_index, mid)) < name then
+            lo = mid + 1
+        else
+            hi = mid
+        end
+    end
+    return lo
+end
+
+function top_collect(an, name: string, res)
+    local pos = scidx_lower_bound(an, name)
+    if pos <= #an.sc_index and sd_at(an.sc_name, P.id_at(an.sc_index, pos)) == name then
+        local row = P.id_at(an.sc_index, pos)
+        an.sc_k[row] = res.k
+        an.sc_a[row] = res.a
+        an.sc_b[row] = res.b
+        an.sc_s[row] = res.s
+        return
+    end
+    table.insert(an.sc_name, name)
+    table.insert(an.sc_k, res.k)
+    table.insert(an.sc_a, res.a)
+    table.insert(an.sc_b, res.b)
+    table.insert(an.sc_s, res.s)
+    an.sc_nrows += 1
+    local row = an.sc_nrows
+    -- insert the row id at pos: append then shift the int tail right
+    table.insert(an.sc_index, row)
+    local j = #an.sc_index
+    while j > pos do
+        an.sc_index[j] = P.id_at(an.sc_index, j - 1)
+        j -= 1
+    end
+    an.sc_index[pos] = row
+end
+
+-- Collect-phase lookup in the top rows (what has been hoisted so far).
+function top_has(an, name: string): bool
+    local pos = scidx_lower_bound(an, name)
+    if pos <= #an.sc_index and sd_at(an.sc_name, P.id_at(an.sc_index, pos)) == name then
+        return true
+    end
+    return false
+end
+
+-- Namespace registration: (ns, method) -> fid, LAST registration
+-- wins (BTreeMap insert overwrites).
+function ns_collect(an, ns: string, method: string, fid: int)
+    local i = 1
+    local n = #an.ns_c_ns
+    while i <= n do
+        if sd_at(an.ns_c_ns, i) == ns and sd_at(an.ns_c_method, i) == method then
+            an.ns_c_fid[i] = fid
+            return
+        end
+        i += 1
+    end
+    table.insert(an.ns_c_ns, ns)
+    table.insert(an.ns_c_method, method)
+    table.insert(an.ns_c_fid, fid)
+end
+
+-- Enum registration: a re-declared type name replaces the variant
+-- list (BTreeMap insert overwrites).
+function enum_collect(an, name: string, variants: string[])
+    local i = 1
+    local n = #an.enum_c_name
+    while i <= n do
+        if sd_at(an.enum_c_name, i) == name then
+            -- drop the old group's variant rows
+            local g = P.id_at(an.enum_c_group, i)
+            local w = #an.enum_c_var
+            while w >= 1 do
+                if P.id_at(an.enum_c_group, w) == g then
+                    table.remove(an.enum_c_var, w)
+                    table.remove(an.enum_c_group, w)
+                end
+                w -= 1
+            end
+            local j = 1
+            local vn = #variants
+            while j <= vn do
+                table.insert(an.enum_c_var, sd_at(variants, j))
+                table.insert(an.enum_c_group, i)
+                j += 1
+            end
+            return
+        end
+        i += 1
+    end
+    local gnew = #an.enum_c_name + 1
+    table.insert(an.enum_c_name, name)
+    local j = 1
+    local vn = #variants
+    while j <= vn do
+        table.insert(an.enum_c_var, sd_at(variants, j))
+        table.insert(an.enum_c_group, gnew)
+        j += 1
+    end
+end
+
+
+-- ---------------------------------------------------------------------------
+-- Pass A: hoisting (with parameter types)
+-- ---------------------------------------------------------------------------
+
+-- Resolve a type annotation node (resolve_type_ann): Named maps to
+-- the scalar kinds / enum names (enum state is the COLLECT rows —
+-- membership only, so a FuncDecl before its `type` declaration sees
+-- nothing, exactly like Rust's incrementally-filled BTreeMap);
+-- Optional wraps in T?, Array in T[].
+function resolve_type_ann(an, p, ann: int): int
+    local k = P.kind_of(p, ann)
+    if k == A.TYPE_NAMED then
+        local nm = P.child_a(p, ann)
+        local name = P.name_text(p, nm)
+        if name == "number" or name == "float" then
+            return TY.T_FLOAT
+        end
+        if name == "int" or name == "integer" then
+            return TY.T_INT
+        end
+        if name == "string" then
+            return TY.T_STR
+        end
+        if name == "bool" or name == "boolean" then
+            return TY.T_BOOL
+        end
+        if enum_known(an, name) then
+            return TY.ty_enum(an.t, name)
+        end
+        return TY.T_UNKNOWN
+    end
+    if k == A.TYPE_OPTIONAL then
+        return TY.ty_opt(an.t, resolve_type_ann(an, p, P.child_a(p, ann)))
+    end
+    if k == A.TYPE_ARRAY then
+        return TY.ty_array(an.t, resolve_type_ann(an, p, P.child_a(p, ann)))
+    end
+    return TY.T_UNKNOWN
+end
+
+-- Register the params of a freshly pushed fn row (a PARAM node chain
+-- under the FN_BODY / FUNCTION node). Declared annotations are REAL
+-- types (Rust honors them at hoisting; unannotated is unknown).
+function hoist_params(an, p, fid: int, params_head: int)
+    local id = params_head
+    while id ~= 0 do
+        local nm = P.child_a(p, id)
+        local annty = P.child_b(p, id)
+        local pty = TY.T_UNKNOWN
+        if annty ~= 0 then
+            pty = resolve_type_ann(an, p, annty)
+        end
+        loc_push(an, fid, P.name_text(p, nm), P.file_of(p, nm), P.lo_of(p, nm), P.hi_of(p, nm), 1, pty)
+        id = P.next_of(p, id)
+    end
+end
+
+-- The chain length of a sibling list.
+function count_chain(p, head: int): int
+    local n = 0
+    local id = head
+    while id ~= 0 do
+        n += 1
+        id = P.next_of(p, id)
+    end
+    return n
+end
+
+function hoist_toplevel(an, p, block: int)
+    local stmt = P.child_a(p, block)
+    while stmt ~= 0 do
+        local k = P.kind_of(p, stmt)
+        if k == A.FUNC_DECL then
+            local target = P.child_a(p, stmt)
+            local body = P.child_b(p, stmt)
+            local base = P.child_a(p, target)
+            local path = P.child_b(p, target)
+            local method = P.child_c(p, target)
+            local base_name = P.name_text(p, base)
+            if count_chain(p, path) > 0 or method ~= 0 then
+                -- function A.b() / function A:b(): a namespace method
+                local method_name = ""
+                if method ~= 0 then
+                    method_name = P.name_text(p, method)
+                else
+                    local last = path
+                    local nxt = P.next_of(p, last)
+                    while nxt ~= 0 do
+                        last = nxt
+                        nxt = P.next_of(p, last)
+                    end
+                    method_name = P.name_text(p, last)
+                end
+                local fid = fn_push(an, base_name .. "." .. method_name, P.file_of(p, stmt), P.lo_of(p, stmt), P.hi_of(p, stmt), P.child_c(p, body))
+                if method ~= 0 then
+                    -- the implicit self parameter carries the BASE
+                    -- name's span (Rust: target.base.span)
+                    loc_push(an, fid, "self", P.file_of(p, base), P.lo_of(p, base), P.hi_of(p, base), 1, TY.T_UNKNOWN)
+                end
+                hoist_params(an, p, fid, P.child_a(p, body))
+                ns_collect(an, base_name, method_name, fid)
+            else
+                local fid = fn_push(an, base_name, P.file_of(p, stmt), P.lo_of(p, stmt), P.hi_of(p, stmt), P.child_c(p, body))
+                hoist_params(an, p, fid, P.child_a(p, body))
+                top_collect(an, base_name, res_fn(fid))
+            end
+        elseif k == A.TYPE_DECL then
+            local nm = P.child_a(p, stmt)
+            local vars: string[] = { }
+            local v = P.child_b(p, stmt)
+            while v ~= 0 do
+                table.insert(vars, P.name_text(p, P.child_a(p, v)))
+                v = P.next_of(p, v)
+            end
+            enum_collect(an, P.name_text(p, nm), vars)
+        elseif k == A.ASSIGN then
+            local t = P.child_a(p, stmt)
+            while t ~= 0 do
+                if P.kind_of(p, t) == A.VAR then
+                    local nm = P.child_a(p, t)
+                    local name = P.name_text(p, nm)
+                    if not top_has(an, name) then
+                        local g = glob_push(an, name, P.file_of(p, nm), P.lo_of(p, nm), P.hi_of(p, nm), TY.T_UNKNOWN)
+                        top_collect(an, name, res_global(g))
+                    end
+                end
+                t = P.next_of(p, t)
+            end
+        elseif k == A.LOCAL then
+            local nt = P.child_a(p, stmt)
+            while nt ~= 0 do
+                local nm = P.child_a(p, nt)
+                local name = P.name_text(p, nm)
+                if not top_has(an, name) then
+                    local g = glob_push(an, name, P.file_of(p, nm), P.lo_of(p, nm), P.hi_of(p, nm), TY.T_UNKNOWN)
+                    top_collect(an, name, res_global(g))
+                end
+                nt = P.next_of(p, nt)
+            end
+        end
+        stmt = P.next_of(p, stmt)
+    end
+end
+
+-- Order the hoisted top rows by name (one O(k) permutation through
+-- the hoisting-phase index — the old insertion sort was quadratic on
+-- the same data), then pin the shared top frame boundary.
+function hoist_finalize(an)
+    local n = an.sc_nrows
+    local ni = #an.sc_index
+    if ni == n and n > 0 then
+        local nn: string[] = { }
+        local nk: int[] = { }
+        local na: int[] = { }
+        local nb: int[] = { }
+        local ns_: string[] = { }
+        local i = 1
+        while i <= n do
+            local row = P.id_at(an.sc_index, i)
+            table.insert(nn, sd_at(an.sc_name, row))
+            table.insert(nk, P.id_at(an.sc_k, row))
+            table.insert(na, P.id_at(an.sc_a, row))
+            table.insert(nb, P.id_at(an.sc_b, row))
+            table.insert(ns_, sd_at(an.sc_s, row))
+            i += 1
+        end
+        an.sc_name = nn
+        an.sc_k = nk
+        an.sc_a = na
+        an.sc_b = nb
+        an.sc_s = ns_
+    end
+    an.sc_index = { }
+    an.top_rows = n
+    while #an.fr > 0 do
+        table.remove(an.fr, #an.fr)
+    end
+    table.insert(an.fr, 0)
+    -- the moved sets are empty during hoisting (nothing marks before
+    -- the checks), so the base mv frame is a plain empty one
+    while #an.mv_fr > 0 do
+        table.remove(an.mv_fr, #an.mv_fr)
+    end
+    table.insert(an.mv_fr, 0)
+    an.hoisted_globals = #an.glob_name
+    ns_finalize(an)
+    enum_finalize(an)
+end
+
+-- Sort the collected namespace rows by (ns, method) — BTreeMap
+-- iteration order — and build the ns/method range tables.
+function ns_finalize(an)
+    local n = #an.ns_c_ns
+    local i = 2
+    while i <= n do
+        local ns = sd_at(an.ns_c_ns, i)
+        local m = sd_at(an.ns_c_method, i)
+        local f = P.id_at(an.ns_c_fid, i)
+        local j = i - 1
+        while j >= 1 do
+            local jns = sd_at(an.ns_c_ns, j)
+            local jm = sd_at(an.ns_c_method, j)
+            if jns > ns or (jns == ns and jm > m) then
+                an.ns_c_ns[j + 1] = sd_at(an.ns_c_ns, j)
+                an.ns_c_method[j + 1] = sd_at(an.ns_c_method, j)
+                an.ns_c_fid[j + 1] = P.id_at(an.ns_c_fid, j)
+                j -= 1
+            else
+                break
+            end
+        end
+        an.ns_c_ns[j + 1] = ns
+        an.ns_c_method[j + 1] = m
+        an.ns_c_fid[j + 1] = f
+        i += 1
+    end
+    local r = 1
+    while r <= n do
+        local cur = sd_at(an.ns_c_ns, r)
+        local start = #an.nsm_name + 1
+        local e = r
+        while e <= n and sd_at(an.ns_c_ns, e) == cur do
+            table.insert(an.nsm_name, sd_at(an.ns_c_method, e))
+            table.insert(an.nsm_fid, P.id_at(an.ns_c_fid, e))
+            e += 1
+        end
+        table.insert(an.ns_name, cur)
+        table.insert(an.ns_m_start, start)
+        table.insert(an.ns_m_end, #an.nsm_name + 1)
+        r = e
+    end
+end
+
+-- Sort the collected enum groups by type name and build the range
+-- tables (variants keep declaration order within a group).
+function enum_finalize(an)
+    local groups = #an.enum_c_name
+    local order: int[] = { }
+    local i = 1
+    while i <= groups do
+        table.insert(order, i)
+        i += 1
+    end
+    i = 2
+    while i <= groups do
+        local g = P.id_at(order, i)
+        local nm = sd_at(an.enum_c_name, g)
+        local j = i - 1
+        while j >= 1 and sd_at(an.enum_c_name, P.id_at(order, j)) > nm do
+            order[j + 1] = P.id_at(order, j)
+            j -= 1
+        end
+        order[j + 1] = g
+        i += 1
+    end
+    i = 1
+    while i <= groups do
+        local g = P.id_at(order, i)
+        table.insert(an.enum_name, sd_at(an.enum_c_name, g))
+        local start = #an.enum_var + 1
+        local w = 1
+        local vn = #an.enum_c_var
+        while w <= vn do
+            if P.id_at(an.enum_c_group, w) == g then
+                table.insert(an.enum_var, sd_at(an.enum_c_var, w))
+            end
+            w += 1
+        end
+        table.insert(an.enum_v_start, start)
+        table.insert(an.enum_v_end, #an.enum_var + 1)
+        i += 1
+    end
+end
+
+-- Find a namespace method (find_ns_func): the method row's fid, or 0.
+function find_ns_func(an, ns: string, method: string): int
+    local i = 1
+    local n = #an.ns_name
+    while i <= n do
+        if sd_at(an.ns_name, i) == ns then
+            local s = P.id_at(an.ns_m_start, i)
+            local e = P.id_at(an.ns_m_end, i)
+            local j = s
+            while j < e do
+                if sd_at(an.nsm_name, j) == method then
+                    return P.id_at(an.nsm_fid, j)
+                end
+                j += 1
+            end
+            return 0
+        end
+        i += 1
+    end
+    return 0
+end
+
+-- Does any namespace define this method? (user_has)
+function any_ns_has_method(an, method: string): bool
+    local i = 1
+    local n = #an.nsm_name
+    while i <= n do
+        if sd_at(an.nsm_name, i) == method then
+            return true
+        end
+        i += 1
+    end
+    return false
+end
+
+-- The first namespace (sorted order) defining this method: its NAME
+-- ("" when none). Rust iterates &namespaces (sorted), first hit wins;
+-- the caller joins ns .. "." .. method for the res row.
+function ns_first_with_method(an, method: string): string
+    local i = 1
+    local n = #an.ns_name
+    while i <= n do
+        local s = P.id_at(an.ns_m_start, i)
+        local e = P.id_at(an.ns_m_end, i)
+        local j = s
+        while j < e do
+            if sd_at(an.nsm_name, j) == method then
+                return sd_at(an.ns_name, i)
+            end
+            j += 1
+        end
+        i += 1
+    end
+    return ""
+end
+
+-- Does the enum type exist?
+function enum_known(an, name: string): bool
+    local i = 1
+    local n = #an.enum_name
+    while i <= n do
+        if sd_at(an.enum_name, i) == name then
+            return true
+        end
+        i += 1
+    end
+    return false
+end
+-- ---------------------------------------------------------------------------
+-- Suggestions (closest / edit_distance)
+-- ---------------------------------------------------------------------------
+
+-- Rust's edit_distance over code points (Levenshtein, one row).
+function edit_distance(a: string, b: string): int
+    local ca = string.codepoints(a)
+    local cb = string.codepoints(b)
+    local la = #ca
+    local lb = #cb
+    local dp: int[] = { }
+    local j = 0
+    while j <= lb do
+        table.insert(dp, j)
+        j += 1
+    end
+    local i = 1
+    while i <= la do
+        local prev = P.id_at(dp, 1)
+        dp[1] = i
+        j = 1
+        while j <= lb do
+            local tmp = P.id_at(dp, j + 1)
+            local cost = 1
+            local ai = P.id_at(ca, i)
+            local bj = P.id_at(cb, j)
+            if ai == bj then
+                cost = 0
+            end
+            local v = tmp + 1
+            local w = P.id_at(dp, j) + 1
+            if w < v then
+                v = w
+            end
+            local u = prev + cost
+            if u < v then
+                v = u
+            end
+            dp[j + 1] = v
+            prev = tmp
+            j += 1
+        end
+        i += 1
+    end
+    return P.id_at(dp, lb + 1)
+end
+
+-- Rust's closest: first candidate at distance <= 3 wins; later
+-- candidates only win on a STRICTLY smaller distance.
+function closest(name: string, candidates: string[]): string
+    local best_d = 4
+    local best_s = ""
+    local i = 1
+    local n = #candidates
+    while i <= n do
+        local c = sd_at(candidates, i)
+        local d = edit_distance(name, c)
+        if d <= 3 and d < best_d then
+            best_d = d
+            best_s = c
+        end
+        i += 1
+    end
+    return best_s
+end
+
+-- Rust's all_names: every scope's names outermost-to-innermost
+-- (sorted within each frame — the rows are), skipping empty and
+-- all-ASCII-digit names, then the globals table in index order.
+function all_names(an): string[]
+    local out: string[] = { }
+    local f = 1
+    local nfr = #an.fr
+    while f <= nfr do
+        local flo = P.id_at(an.fr, f) + 1
+        local fhi = an.sc_nrows
+        if f < nfr then
+            fhi = P.id_at(an.fr, f + 1)
+        end
+        if f == 1 and an.merge_top == 1 then
+            -- the merged frame 1 (see begin_function): a two-pointer
+            -- merge of the virtual top run (rows 1..top_rows) and the
+            -- tail run — one entry per name, sorted, exactly what the
+            -- copied clone used to hold. A name in both runs comes
+            -- from the tail (the clone's overwrite row)
+            local i = 1
+            local t = an.top_rows
+            local j = flo
+            while i <= t or j <= fhi do
+                local pick_top = false
+                if i <= t and j <= fhi then
+                    local tn = sd_at(an.sc_name, i)
+                    local jn = sd_at(an.sc_name, j)
+                    if tn < jn then
+                        pick_top = true
+                    end
+                elseif i <= t then
+                    pick_top = true
+                end
+                local nm
+                if pick_top then
+                    nm = sd_at(an.sc_name, i)
+                    i += 1
+                else
+                    nm = sd_at(an.sc_name, j)
+                    j += 1
+                    if i <= t and sd_at(an.sc_name, i) == nm then
+                        i += 1
+                    end
+                end
+                if nm ~= "" and not all_digits(nm) then
+                    table.insert(out, nm)
+                end
+            end
+        else
+            local i = flo
+            while i <= fhi do
+                local nm = sd_at(an.sc_name, i)
+                if nm ~= "" and not all_digits(nm) then
+                    table.insert(out, nm)
+                end
+                i += 1
+            end
+        end
+        f += 1
+    end
+    local g = 1
+    local gn = #an.glob_name
+    while g <= gn do
+        table.insert(out, sd_at(an.glob_name, g))
+        g += 1
+    end
+    return out
+end
+
+function all_digits(s: string): bool
+    local cps = string.codepoints(s)
+    local i = 1
+    local n = #cps
+    if n == 0 then
+        return false
+    end
+    while i <= n do
+        local c = P.id_at(cps, i)
+        if c < 48 or c > 57 then
+            return false
+        end
+        i += 1
+    end
+    return true
+end
+
+
+-- ---------------------------------------------------------------------------
+-- Diagnostics
+-- ---------------------------------------------------------------------------
+
+-- One diagnostic with up to two secondary labels, two helps, a
+-- note and a suggestion (the 4b codes need the first four; IR0383
+-- needs the fifth). Empty strings mean "absent". Rust's renderer
+-- prints: primary snippet (labels in order), then helps in push
+-- order, then suggestions, then notes — make_diags wires that order.
+function push_diag(an, code: string, msg: string, file: int, lo: int, hi: int, label: string, secfile: int, seclo: int, sechi: int, sectext: string, sec2file: int, sec2lo: int, sec2hi: int, sec2text: string, help: string, help2: string, note: string)
+    table.insert(an.dcodes, code)
+    table.insert(an.dmsgs, msg)
+    table.insert(an.dfile, file)
+    table.insert(an.dlos, lo)
+    table.insert(an.dhis, hi)
+    table.insert(an.dlabels, label)
+    table.insert(an.dsecfile, secfile)
+    table.insert(an.dseclos, seclo)
+    table.insert(an.dsechi, sechi)
+    table.insert(an.dsectext, sectext)
+    table.insert(an.dsec2file, sec2file)
+    table.insert(an.dsec2los, sec2lo)
+    table.insert(an.dsec2hi, sec2hi)
+    table.insert(an.dsec2text, sec2text)
+    table.insert(an.dhelps, help)
+    table.insert(an.dhelp2s, help2)
+    table.insert(an.dnotes, note)
+    table.insert(an.dsg_file, 0)
+    table.insert(an.dsg_lo, 0)
+    table.insert(an.dsg_hi, 0)
+    table.insert(an.dsg_ins, "")
+    table.insert(an.dsg_app, 0)
+    table.insert(an.dsg_msg, "")
+end
+
+-- Attach a suggestion to the LAST pushed diagnostic (Rust's
+-- Diagnostic::suggest — the analyzer's only user is IR0383). The
+-- terminal renderer prints just the message ("= help: <msg>", after
+-- the helps); the span, insertion and applicability ride along for
+-- the JSON renderer Stage 5 will need.
+function attach_suggest(an, file: int, lo: int, hi: int, insertion: string, app: int, msg: string)
+    local n = #an.dcodes
+    if n == 0 then
+        return
+    end
+    an.dsg_file[n] = file
+    an.dsg_lo[n] = lo
+    an.dsg_hi[n] = hi
+    an.dsg_ins[n] = insertion
+    an.dsg_app[n] = app
+    an.dsg_msg[n] = msg
+end
+
+-- Count funnel.
+function diag_count(an): int
+    return #an.dcodes
+end
+
+-- Discard every diagnostic (the round-1/C0 reset: Rust's
+-- `std::mem::take(&mut cx.diags)`).
+function clear_diags(an)
+    an.dcodes = { }
+    an.dmsgs = { }
+    an.dfile = { }
+    an.dlos = { }
+    an.dhis = { }
+    an.dlabels = { }
+    an.dsecfile = { }
+    an.dseclos = { }
+    an.dsechi = { }
+    an.dsectext = { }
+    an.dsec2file = { }
+    an.dsec2los = { }
+    an.dsec2hi = { }
+    an.dsec2text = { }
+    an.dhelps = { }
+    an.dhelp2s = { }
+    an.dnotes = { }
+    an.dsg_file = { }
+    an.dsg_lo = { }
+    an.dsg_hi = { }
+    an.dsg_ins = { }
+    an.dsg_app = { }
+    an.dsg_msg = { }
+end
+
+-- Convert to diag.ir records (the parser's make_diags shape, with
+-- per-diag file ids).
+function make_diags(an)
+    local out = { diag.error("", "", 0, 0, 0) }
+    table.remove(out, 1)
+    local i = 1
+    local n = #an.dcodes
+    while i <= n do
+        local c = sd_at(an.dcodes, i)
+        local m = sd_at(an.dmsgs, i)
+        local f = P.id_at(an.dfile, i)
+        local lo = P.id_at(an.dlos, i)
+        local hi = P.id_at(an.dhis, i)
+        local lab = sd_at(an.dlabels, i)
+        local h = sd_at(an.dhelps, i)
+        local h2 = sd_at(an.dhelp2s, i)
+        local nt = sd_at(an.dnotes, i)
+        local sfl = P.id_at(an.dsecfile, i)
+        local slo = P.id_at(an.dseclos, i)
+        local shi = P.id_at(an.dsechi, i)
+        local st = sd_at(an.dsectext, i)
+        local s2fl = P.id_at(an.dsec2file, i)
+        local s2lo = P.id_at(an.dsec2los, i)
+        local s2hi = P.id_at(an.dsec2hi, i)
+        local s2t = sd_at(an.dsec2text, i)
+        local d = diag.error(c, m, f, lo, hi)
+        if lab ~= "" then
+            diag.label(d, lab)
+        end
+        if st ~= "" then
+            diag.secondary(d, sfl, slo, shi, st)
+        end
+        if s2t ~= "" then
+            diag.secondary(d, s2fl, s2lo, s2hi, s2t)
+        end
+        if h ~= "" then
+            diag.help(d, h)
+        end
+        if h2 ~= "" then
+            diag.help(d, h2)
+        end
+        local sg = sd_at(an.dsg_msg, i)
+        if sg ~= "" then
+            diag.suggest(d, P.id_at(an.dsg_file, i), P.id_at(an.dsg_lo, i), P.id_at(an.dsg_hi, i), sd_at(an.dsg_ins, i), P.id_at(an.dsg_app, i), sg)
+        end
+        if nt ~= "" then
+            diag.note(d, nt)
+        end
+        table.insert(out, d)
+        i += 1
+    end
+    return out
+end
+
+-- ---------------------------------------------------------------------------
+-- Std call helpers (typing 4b; VALIDATION 4d)
+-- ---------------------------------------------------------------------------
+
+-- StdFn::method_for: the std function behind `recv:name()`, or 0.
+-- One Opt layer unwraps (s?:upper() keeps the sugar); the receiver's
+-- base type picks the namespace; on a table receiver `append` spells
+-- `insert`.
+function std_method_for(an, rt: int, name: string): int
+    local base = rt
+    if TY.ty_kind_of(an.t, base) == TY.K_OPT then
+        base = TY.ty_payload(an.t, base)
+    end
+    local bk = TY.ty_kind_of(an.t, base)
+    local ns = ""
+    if bk == TY.K_STR then
+        ns = "string"
+    elseif bk == TY.K_ARRAY then
+        ns = "table"
+    elseif bk == TY.K_INT or bk == TY.K_FLOAT then
+        ns = "math"
+    else
+        return 0
+    end
+    local mname = name
+    if ns == "table" and name == "append" then
+        mname = "insert"
+    end
+    return S.std_id(ns, mname)
+end
+
+-- The return type of a std call (StdFn::ret_ty), built in the arena
+-- from the STD_RET shape table.
+function std_ret_ty(an, sid: int): int
+    local shape = S.std_ret(sid)
+    if shape == "" then
+        return TY.T_UNKNOWN
+    end
+    if shape == "int" then
+        return TY.T_INT
+    end
+    if shape == "float" then
+        return TY.T_FLOAT
+    end
+    if shape == "bool" then
+        return TY.T_BOOL
+    end
+    if shape == "string" then
+        return TY.T_STR
+    end
+    if shape == "nil" then
+        return TY.T_NIL
+    end
+    if shape == "unknown" then
+        return TY.T_UNKNOWN
+    end
+    if shape == "int[]" then
+        return TY.ty_array(an.t, TY.T_INT)
+    end
+    if shape == "string[]" then
+        return TY.ty_array(an.t, TY.T_STR)
+    end
+    if shape == "unknown[]" then
+        return TY.ty_array(an.t, TY.T_UNKNOWN)
+    end
+    if shape == "int?" then
+        return TY.ty_opt(an.t, TY.T_INT)
+    end
+    if shape == "string?" then
+        return TY.ty_opt(an.t, TY.T_STR)
+    end
+    return TY.T_UNKNOWN
+end
+
+-- Do two record types have the same FIELD NAMES in the same sorted
+-- order? (Rust's `want_fields.keys().ne(have_fields.keys())` — an
+-- iterator sequence comparison.)
+function rec_keys_equal(an, a: int, b: int): bool
+    local ra = TY.ty_rec_head(an.t, a)
+    local rb = TY.ty_rec_head(an.t, b)
+    while ra ~= 0 and rb ~= 0 do
+        if TY.ty_rf_name(an.t, ra) ~= TY.ty_rf_name(an.t, rb) then
+            return false
+        end
+        ra = TY.ty_rf_next(an.t, ra)
+        rb = TY.ty_rf_next(an.t, rb)
+    end
+    return ra == 0 and rb == 0
+end
+
+-- ---------------------------------------------------------------------------
+-- Std call VALIDATION (slice 4d, check_std_args' port)
+-- ---------------------------------------------------------------------------
+
+-- Param::accepts: does the parameter shape pk admit the type t? (The
+-- Unknown type passes every shape — Rust's matches! arms; Opt passes
+-- only the optional-int slot.)
+function std_param_accepts(an, pk: int, t: int): bool
+    if pk == S.P_ANY then
+        return true
+    end
+    local k = TY.ty_kind_of(an.t, t)
+    if pk == S.P_STR then
+        return k == TY.K_STR or k == TY.K_UNKNOWN
+    end
+    if pk == S.P_INT then
+        return k == TY.K_INT or k == TY.K_UNKNOWN
+    end
+    if pk == S.P_OPTINT then
+        return k == TY.K_INT or k == TY.K_NIL or k == TY.K_OPT or k == TY.K_UNKNOWN
+    end
+    if pk == S.P_NUM then
+        return k == TY.K_INT or k == TY.K_FLOAT or k == TY.K_UNKNOWN
+    end
+    -- S.P_ARR
+    return k == TY.K_ARRAY or k == TY.K_UNKNOWN
+end
+
+-- Check one argument against its declared parameter shape (the
+-- IR0303 "expects T for argument N, found U" arm of check_std_args).
+-- The argument's type is READ, not re-checked — callers have already
+-- visited every argument expression.
+function std_check_param(an, p, sid: int, arg: int, i: int, full: string)
+    local pk = S.std_param(sid, i)
+    if pk == 0 then
+        -- past the declared shapes: Rust's params().get(i) is None and
+        -- the else-branch is empty (extra arguments of variadic calls
+        -- are accepted silently; fixed-arity calls already errored on
+        -- the max-arity test above)
+        return
+    end
+    local t = expr_ty(an, p, arg)
+    if t == 0 then
+        t = TY.T_UNKNOWN
+    end
+    if not std_param_accepts(an, pk, t) then
+        push_diag(an, "IR0303", "`" .. full .. "` expects " .. S.param_show(pk) .. " for argument " .. tostring(i) .. ", found " .. TY.ty_show(an.t, t), P.file_of(p, arg), P.lo_of(p, arg), P.hi_of(p, arg), "this is a " .. TY.ty_show(an.t, t), 0, 0, 0, "", 0, 0, 0, "", "", "", "")
+    end
+end
+
+-- check_std_args, the shared arity + parameter-shape validation.
+-- `call` is the whole call expression (arity errors point at it);
+-- `recv` is the method-sugar receiver node (0 for dotted calls —
+-- then the argument list is just the args chain, and the receiver
+-- IS argument 1 when nonzero, exactly like Rust's check_std_call_recv
+-- building [recv] + args). Arity: want = min when too few, want = max
+-- when too many (max = -1 means no ceiling). The four MUTATING table
+-- functions reject a temporary (call-expression) first argument.
+function std_check_args(an, p, sid: int, call: int, recv: int, args_head: int)
+    local full = S.std_full(sid)
+    local min = S.std_min(sid)
+    local max = S.std_max(sid)
+    local n = 0
+    if recv ~= 0 then
+        n = 1
+    end
+    local a = args_head
+    while a ~= 0 do
+        n += 1
+        a = P.next_of(p, a)
+    end
+    if n < min then
+        arity_err(an, full, min, n, P.file_of(p, call), P.lo_of(p, call), P.hi_of(p, call))
+    elseif max ~= -1 and n > max then
+        arity_err(an, full, max, n, P.file_of(p, call), P.lo_of(p, call), P.hi_of(p, call))
+    end
+    local i = 0
+    if recv ~= 0 then
+        i = 1
+        std_check_param(an, p, sid, recv, 1, full)
+    end
+    a = args_head
+    while a ~= 0 do
+        i += 1
+        std_check_param(an, p, sid, a, i, full)
+        a = P.next_of(p, a)
+    end
+    -- mutating table functions need an assignable array: a Call node
+    -- in the first-argument slot is a temporary
+    if S.std_mutates(sid) then
+        local first = recv
+        if first == 0 then
+            first = args_head
+        end
+        if first ~= 0 and P.kind_of(p, first) == A.CALL then
+            push_diag(an, "IR0303", "`" .. full .. "` needs a variable to modify; this argument is a temporary", P.file_of(p, first), P.lo_of(p, first), P.hi_of(p, first), "", 0, 0, 0, "", 0, 0, 0, "", "store it first: `local xs = ...` then `" .. full .. "(xs, ...)`", "", "")
+        end
+    end
+end
+
+-- The union of all namespace method names, sorted and deduped (for
+-- IR0440's suggestion list and "defined methods" note).
+function all_ns_methods(an): string[]
+    local out: string[] = { }
+    local i = 1
+    local n = #an.nsm_name
+    while i <= n do
+        table.insert(out, sd_at(an.nsm_name, i))
+        i += 1
+    end
+    -- insertion sort by name
+    i = 2
+    while i <= n do
+        local v = sd_at(out, i)
+        local j = i - 1
+        while j >= 1 and sd_at(out, j) > v do
+            out[j + 1] = sd_at(out, j)
+            j -= 1
+        end
+        out[j + 1] = v
+        i += 1
+    end
+    -- dedup adjacent
+    local dedup: string[] = { }
+    i = 1
+    while i <= n do
+        if i == 1 or sd_at(dedup, #dedup) ~= sd_at(out, i) then
+            table.insert(dedup, sd_at(out, i))
+        end
+        i += 1
+    end
+    return dedup
+end
+
+-- A comma-separated `` `name` `` list (IR0410's fields note, IR0440's
+-- methods note and help).
+function quoted_list(names: string[]): string
+    local out = ""
+    local i = 1
+    local n = #names
+    while i <= n do
+        if i > 1 then
+            out = out .. ", "
+        end
+        out = out .. "`" .. sd_at(names, i) .. "`"
+        i += 1
+    end
+    return out
+end
+
+-- ---------------------------------------------------------------------------
+-- Flow narrowing (4c, SPEC §2.5) — the narrow-frame machinery
+-- ---------------------------------------------------------------------------
+
+-- One narrow frame: three parallel arrays. kd is the resolution
+-- kind of the narrowed slot (RK_LOCAL: row is the local row, the
+-- shared store's 1-based id — unique per function+index; RK_GLOBAL:
+-- row is the global row); ty holds the narrowed type id, or 0 after
+-- clear_narrow dropped the entry (a slot appears at most once per
+-- frame — narrow_from_cond inserts a single entry, the iterfor frame
+-- inserts one per DISTINCT value variable — so the within-frame scan
+-- order is irrelevant, like Rust's BTreeMap get).
+function nf_new()
+    return { kd = { }, row = { }, ty = { } }
+end
+
+function nf_add(fr, kd: int, row: int, ty: int)
+    table.insert(fr.kd, kd)
+    table.insert(fr.row, row)
+    table.insert(fr.ty, ty)
+end
+
+-- Append every entry of `src` into `dst` (the and-chain merge of
+-- narrow_from_cond; analysis.rs's BTreeMap::extend — a duplicate key
+-- is impossible to observe: the same variable narrows to the same
+-- inner type both times). Returns the running entry count.
+function nf_merge(dst, src): int
+    local j = 1
+    local n = #src.kd
+    while j <= n do
+        nf_add(dst, P.id_at(src.kd, j), P.id_at(src.row, j), P.id_at(src.ty, j))
+        j += 1
+    end
+    return #dst.kd
+end
+
+-- The slot row of a local/global res record (locals: b; globals: a).
+function res_row_of(res): int
+    if res.k == RK_LOCAL then
+        return res.b
+    end
+    return res.a
+end
+
+-- Drop all narrowing for the binding `res` (Cx::clear_narrow):
+-- assigning to a variable, or re-declaring its slot, replaces the
+-- value — the old "not nil here" fact no longer holds. The entry
+-- leaves EVERY frame (an outer arm's fact is about the same old
+-- value), marked by the 0 sentinel.
+function clear_narrow(an, res)
+    if res.k ~= RK_LOCAL and res.k ~= RK_GLOBAL then
+        return
+    end
+    local row = res_row_of(res)
+    local i = #an.narrow
+    while i >= 1 do
+        local fr = an.narrow[i]
+        local j = #fr.kd
+        while j >= 1 do
+            if P.id_at(fr.kd, j) == res.k and P.id_at(fr.row, j) == row then
+                fr.ty[j] = 0
+            end
+            j -= 1
+        end
+        i -= 1
+    end
+end
+
+-- The narrowed type of a binding (0 when no frame narrows it): scan
+-- the frame stack innermost-first; within a frame any live entry for
+-- the slot (a cleared 0 entry counts as absent — clear_narrow zeroes
+-- every frame together, so a 0 is never shadowed by a live outer
+-- entry).
+function narrow_lookup(an, res): int
+    if res.k ~= RK_LOCAL and res.k ~= RK_GLOBAL then
+        return 0
+    end
+    local row = res_row_of(res)
+    local i = #an.narrow
+    while i >= 1 do
+        local fr = an.narrow[i]
+        local j = #fr.kd
+        while j >= 1 do
+            if P.id_at(fr.kd, j) == res.k and P.id_at(fr.row, j) == row then
+                return P.id_at(fr.ty, j)
+            end
+            j -= 1
+        end
+        i -= 1
+    end
+    return 0
+end
+
+-- Extract `x ~= nil` / `x == nil` narrowing from a condition
+-- (narrow_from_cond). `inv` flips the sense (else arms, early-exit
+-- guards). Returns a frame record, or nil when the condition is not
+-- the shape: only a plain VAR against a nil LITERAL (either side,
+-- `not`-wrapped once via double inversion), only Opt-declared slots,
+-- and only when the arm's truth implies non-nil (Rust's
+-- `is_eq == neg`).
+function narrow_from_cond(an, p, cond: int, inv: int)
+    local c = cond
+    local neg = inv
+    if P.kind_of(p, c) == A.UN and P.ival_of(p, c) == A.UN_NOT then
+        c = P.child_a(p, c)
+        if neg == 0 then
+            neg = 1
+        else
+            neg = 0
+        end
+    end
+    -- `A and B` in a THEN arm proves BOTH (short-circuit: the body
+    -- runs only when every operand was truthy), so every operand's
+    -- own nil-test narrows. Under inversion nothing individual is
+    -- proven, so the chain narrows nothing there. (Added in 5c,
+    -- mirroring analysis.rs — the sole-comparison pattern was all
+    -- that worked; stdfn.ir's std_full hit the gap the moment
+    -- global type-flow started typing STD_NS/STD_NAME.)
+    if P.kind_of(p, c) == A.BIN and P.ival_of(p, c) == A.BIN_AND then
+        if neg == 1 then
+            return nil
+        end
+        local fr = nf_new()
+        local n = 0
+        local s1 = narrow_from_cond(an, p, P.child_a(p, c), 0)
+        if s1 ~= nil then
+            n = nf_merge(fr, s1)
+        end
+        local s2 = narrow_from_cond(an, p, P.child_b(p, c), 0)
+        if s2 ~= nil then
+            n = nf_merge(fr, s2)
+        end
+        if n == 0 then
+            return nil
+        end
+        return fr
+    end
+    if P.kind_of(p, c) == A.BIN then
+        local op = P.ival_of(p, c)
+        local lhs = P.child_a(p, c)
+        local rhs = P.child_b(p, c)
+        local v = 0
+        local is_eq = 0
+        if op == A.BIN_NE and P.kind_of(p, rhs) == A.NIL then
+            v = lhs
+        elseif op == A.BIN_EQ and P.kind_of(p, rhs) == A.NIL then
+            v = lhs
+            is_eq = 1
+        elseif op == A.BIN_NE and P.kind_of(p, lhs) == A.NIL then
+            v = rhs
+        elseif op == A.BIN_EQ and P.kind_of(p, lhs) == A.NIL then
+            v = rhs
+            is_eq = 1
+        else
+            return nil
+        end
+        if P.kind_of(p, v) == A.VAR then
+            local nm = P.child_a(p, v)
+            local res = lookup(an, P.name_text(p, nm))
+            if res == nil then
+                return nil
+            end
+            if res.k ~= RK_LOCAL and res.k ~= RK_GLOBAL then
+                return nil
+            end
+            local base = 0
+            if res.k == RK_LOCAL then
+                base = P.id_at(an.loc_ty, res.b)
+            else
+                base = P.id_at(an.glob_ty, res.a)
+            end
+            if TY.ty_kind_of(an.t, base) ~= TY.K_OPT then
+                return nil
+            end
+            if is_eq ~= neg then
+                return nil
+            end
+            local fr = nf_new()
+            nf_add(fr, res.k, res_row_of(res), TY.ty_payload(an.t, base))
+            return fr
+        end
+    end
+    return nil
+end
+
+-- Does executing this statement never fall through to the next one?
+-- `return`, `break` and `continue` leave the enclosing construct;
+-- `os.exit(code)` terminates the process (SPEC §13). Only the REAL
+-- std function counts: the callee's resolution row must be Std
+-- os.exit — a user record field or local named `os.exit` is an
+-- ordinary call that may return.
+function stmt_unconditionally_exits(an, p, s: int)
+    local k = P.kind_of(p, s)
+    if k == A.RETURN or k == A.BREAK or k == A.CONTINUE then
+        return true
+    end
+    if k == A.EXPR_STMT then
+        local e = P.child_a(p, s)
+        if P.kind_of(p, e) == A.CALL then
+            local res = rt_get_node(an, p, P.child_a(p, e))
+            if res ~= nil then
+                if res.k == RK_STD and res.a == an.std_os_exit then
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
+-- Can this block complete and fall through to whatever follows it?
+-- False when any top-level statement (or the trailing return, kept
+-- in the block's child_b) unconditionally exits.
+function block_unconditionally_exits(an, p, block: int)
+    if P.child_b(p, block) ~= 0 then
+        return true
+    end
+    local s = P.child_a(p, block)
+    while s ~= 0 do
+        if stmt_unconditionally_exits(an, p, s) then
+            return true
+        end
+        s = P.next_of(p, s)
+    end
+    return false
+end
+
+-- SPEC §2.5 flow narrowing after an early-exit guard: an `if` whose
+-- first arm tests `x == nil` (or `not (x ~= nil)`) and whose first
+-- arm cannot fall through proves `x ~= nil` for the rest of the
+-- enclosing block — control only reaches past the `end` when the
+-- condition was false. Returns the frame, or nil.
+function early_exit_narrowing(an, p, s: int)
+    if P.kind_of(p, s) == A.IF then
+        local arm = P.child_a(p, s)
+        if arm ~= 0 then
+            if block_unconditionally_exits(an, p, P.child_b(p, arm)) then
+                return narrow_from_cond(an, p, P.child_a(p, arm), 1)
+            end
+        end
+    end
+    return nil
+end
+
+-- ---------------------------------------------------------------------------
+-- The checking walk (typing)
+-- ---------------------------------------------------------------------------
+
+-- check_block: one SCOPE frame per block; statements, then the
+-- trailing return's values. Narrowing frames pushed by early-exit
+-- guards stay live for the REST of this block (reaching past the
+-- guard means the condition was false), covering the trailing
+-- return's values too; popped when the block ends.
+function check_block(an, p, block: int)
+    sc_push(an)
+    local held = 0
+    local stmt = P.child_a(p, block)
+    while stmt ~= 0 do
+        check_stmt(an, p, stmt)
+        local n = early_exit_narrowing(an, p, stmt)
+        if n ~= nil then
+            table.insert(an.narrow, n)
+            held += 1
+        end
+        stmt = P.next_of(p, stmt)
+    end
+    local ret = P.child_b(p, block)
+    if ret ~= 0 then
+        local v = P.child_a(p, ret)
+        while v ~= 0 do
+            check_expr(an, p, v)
+            v = P.next_of(p, v)
+        end
+    end
+    while held > 0 do
+        table.remove(an.narrow, #an.narrow)
+        held -= 1
+    end
+    sc_pop(an)
+end
+
+function check_stmt(an, p, stmt: int)
+    local k = P.kind_of(p, stmt)
+    if k == A.LOCAL then
+        check_local(an, p, stmt)
+    elseif k == A.ASSIGN then
+        check_assign(an, p, stmt)
+    elseif k == A.COMPOUND then
+        check_expr(an, p, P.child_a(p, stmt))
+        check_expr(an, p, P.child_b(p, stmt))
+    elseif k == A.EXPR_STMT then
+        check_expr(an, p, P.child_a(p, stmt))
+    elseif k == A.IF then
+        -- Flow narrowing (SPEC §2.5): arm 0's DIRECT condition
+        -- (`x ~= nil` sees x as T inside the arm; `x == nil` narrows
+        -- nothing there — it IS nil); only arm 0, never an elseif;
+        -- the else arm narrows on the INVERSE of the FIRST condition
+        -- (documented limitation — see SYNTAX.md).
+        local arm = P.child_a(p, stmt)
+        local i = 0
+        while arm ~= 0 do
+            check_expr(an, p, P.child_a(p, arm))
+            if i == 0 then
+                local n = narrow_from_cond(an, p, P.child_a(p, arm), 0)
+                if n ~= nil then
+                    table.insert(an.narrow, n)
+                    check_block(an, p, P.child_b(p, arm))
+                    table.remove(an.narrow, #an.narrow)
+                else
+                    check_block(an, p, P.child_b(p, arm))
+                end
+            else
+                check_block(an, p, P.child_b(p, arm))
+            end
+            arm = P.next_of(p, arm)
+            i += 1
+        end
+        local els = P.child_b(p, stmt)
+        if els ~= 0 then
+            local inv = narrow_from_cond(an, p, P.child_a(p, P.child_a(p, stmt)), 1)
+            if inv ~= nil then
+                table.insert(an.narrow, inv)
+                check_block(an, p, els)
+                table.remove(an.narrow, #an.narrow)
+            else
+                check_block(an, p, els)
+            end
+        end
+    elseif k == A.WHILE then
+        check_expr(an, p, P.child_a(p, stmt))
+        an.loop_depth += 1
+        check_block(an, p, P.child_b(p, stmt))
+        an.loop_depth -= 1
+    elseif k == A.REPEAT then
+        an.loop_depth += 1
+        check_block(an, p, P.child_a(p, stmt))
+        an.loop_depth -= 1
+        check_expr(an, p, P.child_b(p, stmt))
+    elseif k == A.NUM_FOR then
+        local var = P.child_a(p, stmt)
+        check_expr(an, p, P.child_b(p, stmt))
+        check_expr(an, p, P.child_c(p, stmt))
+        local step = P.child_d(p, stmt)
+        if step ~= 0 then
+            check_expr(an, p, step)
+        end
+        local st = expr_ty(an, p, P.child_b(p, stmt))
+        if st == 0 then
+            st = TY.T_INT
+        end
+        local lt = expr_ty(an, p, P.child_c(p, stmt))
+        if lt == 0 then
+            lt = TY.T_INT
+        end
+        local it = TY.T_INT
+        if TY.ty_eq(an.t, st, TY.T_FLOAT) or TY.ty_eq(an.t, lt, TY.T_FLOAT) then
+            it = TY.T_FLOAT
+        end
+        declare_typed_name(an, p, var, it)
+        an.loop_depth += 1
+        check_block(an, p, P.child_e(p, stmt))
+        an.loop_depth -= 1
+    elseif k == A.ITER_FOR then
+        check_iterfor(an, p, stmt)
+    elseif k == A.RETURN then
+        local rs = P.child_a(p, stmt)
+        local v = P.child_a(p, rs)
+        while v ~= 0 do
+            check_expr(an, p, v)
+            v = P.next_of(p, v)
+        end
+    elseif k == A.BREAK then
+        if an.loop_depth == 0 then
+            push_diag(an, "IR0008", "`break` is not inside a loop", P.file_of(p, stmt), P.lo_of(p, stmt), P.hi_of(p, stmt), "nothing to break out of here", 0, 0, 0, "", 0, 0, 0, "", "move it inside a `for` or `while` block, or use `return` to leave the function", "", "")
+        end
+    elseif k == A.CONTINUE then
+        if an.loop_depth == 0 then
+            push_diag(an, "IR0009", "`continue` is not inside a loop", P.file_of(p, stmt), P.lo_of(p, stmt), P.hi_of(p, stmt), "nothing to skip to here", 0, 0, 0, "", 0, 0, 0, "", "move it inside a `for` or `while` block", "", "")
+        end
+    elseif k == A.DROP then
+        local nm = P.child_a(p, stmt)
+        local name = P.name_text(p, nm)
+        local res = lookup(an, name)
+        if res ~= nil then
+            set_res_node(an, p, nm, res)
+        end
+        if lookup(an, name) == nil then
+            push_diag(an, "IR0101", "`" .. name .. "` is not defined", P.file_of(p, stmt), P.lo_of(p, stmt), P.hi_of(p, stmt), "nothing with this name is in scope", 0, 0, 0, "", 0, 0, 0, "", "", "", "")
+        end
+    end
+    -- FUNC_DECL / TYPE_DECL: already hoisted, nothing to do
+end
+
+-- Declare a loop/iter variable (NumFor var, IterFor names) with its
+-- type: a local when inside a function, a global in the main chunk.
+-- The res row and the scope declaration land on the NAME node.
+function declare_typed_name(an, p, nm: int, ty: int)
+    local name = P.name_text(p, nm)
+    if an.cur_fn ~= 0 then
+        local row = loc_push(an, an.cur_fn, name, P.file_of(p, nm), P.lo_of(p, nm), P.hi_of(p, nm), 0, ty)
+        set_res_node(an, p, nm, res_local(an.cur_fn, row))
+        declare(an, name, res_local(an.cur_fn, row))
+    else
+        local g = glob_push(an, name, P.file_of(p, nm), P.lo_of(p, nm), P.hi_of(p, nm), ty)
+        set_res_node(an, p, nm, res_global(g))
+        declare(an, name, res_global(g))
+    end
+end
+
+-- The binding res for a declared name inside a function: always a
+-- fresh local row (Rust pushes into funcs[cur_fn].locals).
+function bind_local_res(an, p, nm: int, ty: int)
+    local row = loc_push(an, an.cur_fn, P.name_text(p, nm), P.file_of(p, nm), P.lo_of(p, nm), P.hi_of(p, nm), 0, ty)
+    return res_local(an.cur_fn, row)
+end
+
+-- The binding res for a declared name in the main chunk: REUSE the
+-- hoisted global slot when the top scope holds a plain global for
+-- the name (Rust's `if let Some(Res::Global(idx)) = lookup_global`),
+-- else a fresh global row. `clr` (plain locals only) drops any flow
+-- narrowing on the old value first — the re-bound slot's new value
+-- may be nil again. The `local function` first-visit path passes 0:
+-- Rust's local-function binding does NOT clear (its slot holds a
+-- function value, never nil-able).
+function bind_global_res(an, p, nm: int, ty: int, clr: int)
+    local name = P.name_text(p, nm)
+    local g = lookup_global(an, name)
+    if g ~= nil then
+        if g.k == RK_GLOBAL then
+            if clr ~= 0 then
+                clear_narrow(an, g)
+            end
+            an.glob_ty[g.a] = ty
+            return res_global(g.a)
+        end
+    end
+    local row = glob_push(an, name, P.file_of(p, nm), P.lo_of(p, nm), P.hi_of(p, nm), ty)
+    return res_global(row)
+end
+
+-- The binding for one declared name, with its type.
+function bind_name(an, p, nm: int, ty: int, clr: int)
+    if an.cur_fn ~= 0 then
+        return bind_local_res(an, p, nm, ty)
+    end
+    return bind_global_res(an, p, nm, ty, clr)
+end
+
+-- `for k, v in ipairs(xs)` / `pairs(xs)`: only the argument is
+-- checked, the iterator name resolves to the Iter builtin and the
+-- iter CALL node is typed unknown; the value variables are Opt(elem)
+-- (the loop protocol can assign nil on the exiting iteration). Any
+-- other iterator expression is checked as an expression.
+function check_iterfor(an, p, stmt: int)
+    local names_head = P.child_a(p, stmt)
+    local iter = P.child_b(p, stmt)
+    local body = P.child_c(p, stmt)
+    local matched = false
+    if P.kind_of(p, iter) == A.CALL then
+        local func = P.child_a(p, iter)
+        if P.kind_of(p, func) == A.VAR then
+            local nm = P.child_a(p, func)
+            local fname = P.name_text(p, nm)
+            if fname == "ipairs" or fname == "pairs" then
+                matched = true
+                local arg = P.child_b(p, iter)
+                while arg ~= 0 do
+                    check_expr(an, p, arg)
+                    arg = P.next_of(p, arg)
+                end
+                set_res_node(an, p, func, res_builtin(B_ITER))
+                set_ty_node(an, p, iter, TY.T_UNKNOWN)
+                check_iterfor_body(an, p, names_head, iter, body)
+            end
+        end
+    end
+    if not matched then
+        check_expr(an, p, iter)
+        check_iterfor_body(an, p, names_head, 0, body)
+    end
+end
+
+-- Declare the loop variables and check the body. `iter_call` is the
+-- ipairs/pairs CALL node (0 for generic iterators: elem is unknown).
+-- Inside the body the value variables are guaranteed non-nil (the
+-- exit branch skips the body), so with a CONCRETE element type they
+-- narrow Opt(elem) -> elem (a separate narrow frame around the body
+-- check; Unknown elements narrow nothing, exactly like Rust's
+-- `elem != Ty::Unknown` filter).
+function check_iterfor_body(an, p, names_head: int, iter_call: int, body: int)
+    local elem = TY.T_UNKNOWN
+    if iter_call ~= 0 then
+        local arg = P.child_b(p, iter_call)
+        if arg ~= 0 then
+            local t = expr_ty(an, p, arg)
+            if t ~= 0 then
+                local tk = TY.ty_kind_of(an.t, t)
+                if tk == TY.K_ARRAY then
+                    elem = TY.ty_payload(an.t, t)
+                end
+            end
+        end
+    end
+    local i = 0
+    local nm = names_head
+    while nm ~= 0 do
+        local ty = TY.T_INT
+        if i > 0 then
+            ty = TY.ty_opt(an.t, elem)
+        end
+        declare_typed_name(an, p, nm, ty)
+        i += 1
+        nm = P.next_of(p, nm)
+    end
+    an.loop_depth += 1
+    local narrowed = false
+    if TY.ty_kind_of(an.t, elem) ~= TY.K_UNKNOWN then
+        local fr = nf_new()
+        local j = 0
+        local vn = names_head
+        while vn ~= 0 do
+            if j > 0 then
+                local res = lookup(an, P.name_text(p, vn))
+                if res ~= nil then
+                    if res.k == RK_LOCAL or res.k == RK_GLOBAL then
+                        nf_add(fr, res.k, res_row_of(res), elem)
+                    end
+                end
+            end
+            j += 1
+            vn = P.next_of(p, vn)
+        end
+        if #fr.kd > 0 then
+            table.insert(an.narrow, fr)
+            narrowed = true
+        end
+    end
+    check_block(an, p, body)
+    if narrowed then
+        table.remove(an.narrow, #an.narrow)
+    end
+    an.loop_depth -= 1
+end
+
+-- `local` declarations, including the `local function name(...) end`
+-- sugar (a named function VALUE bound before its body is analyzed, so
+-- the body can call itself; the body sees its own name and params and
+-- NOTHING else — Rust's analyze_local_fn_with_self starts from an
+-- empty scope). Analysis rounds revisit every statement: the FIRST
+-- visit pushes the FnInfo and analyzes the body (collecting the
+-- return type); later rounds look the fid up in local_fn_decls and
+-- take the re-declare path — re-running the body's check WITHOUT
+-- re-collecting the return type, exactly like Rust.
+function check_local(an, p, stmt: int)
+    local names_head = P.child_a(p, stmt)
+    local init_head = P.child_b(p, stmt)
+    if count_chain(p, names_head) == 1 and count_chain(p, init_head) == 1 then
+        local init = init_head
+        if P.kind_of(p, init) == A.FUNCTION then
+            local nt = names_head
+            local nm = P.child_a(p, nt)
+            local name = P.name_text(p, nm)
+            local key_fid = lfd_get(an, P.file_of(p, nm), P.lo_of(p, nm), P.hi_of(p, nm))
+            if key_fid ~= 0 then
+                -- re-declare this round's binding + resolutions
+                -- against the one true fid, re-run the body check,
+                -- and stop (no second FnInfo, no ret re-collection)
+                local res
+                if an.cur_fn ~= 0 then
+                    local row = fn_find_local_by_key(an, an.cur_fn, P.file_of(p, nm), P.lo_of(p, nm), P.hi_of(p, nm))
+                    if row == 0 then
+                        -- the final rounds truncated body locals to
+                        -- params; re-declare the binding fresh
+                        row = loc_push(an, an.cur_fn, name, P.file_of(p, nm), P.lo_of(p, nm), P.hi_of(p, nm), 0, TY.ty_func(an.t, key_fid))
+                    end
+                    res = res_local(an.cur_fn, row)
+                else
+                    local grow = glob_find_by_key(an, P.file_of(p, nm), P.lo_of(p, nm), P.hi_of(p, nm))
+                    if grow == 0 then
+                        -- a `local function` nested in a block is not
+                        -- hoisted, so the final rounds' globals truncation
+                        -- dropped its round-1 row: re-declare the binding
+                        -- as a FRESH global so the index is valid (the
+                        -- same fresh-row push the local path above does;
+                        -- Rust's old `Global(len)` fallback indexed one
+                        -- past the end — an ICE the 4c battery found)
+                        grow = glob_push(an, name, P.file_of(p, nm), P.lo_of(p, nm), P.hi_of(p, nm), TY.ty_func(an.t, key_fid))
+                    end
+                    res = res_global(grow)
+                end
+                set_res_node(an, p, nm, res)
+                set_ty_node(an, p, nm, TY.ty_func(an.t, key_fid))
+                declare(an, name, res)
+                -- re-run the body analysis so the (truncated) local
+                -- table is repopulated for this round
+                local saved_fn = an.cur_fn
+                local saved_merge = an.merge_top
+                local saved_fr: int[] = { }
+                local fi = 1
+                local fn_n = #an.fr
+                while fi <= fn_n do
+                    table.insert(saved_fr, P.id_at(an.fr, fi))
+                    fi += 1
+                end
+                local saved_mvfr: int[] = { }
+                fi = 1
+                local mv_n = #an.mv_fr
+                while fi <= mv_n do
+                    table.insert(saved_mvfr, P.id_at(an.mv_fr, fi))
+                    fi += 1
+                end
+                local entry = an.sc_nrows
+                local entry_mv = an.mv_nrows
+                an.cur_fn = key_fid
+                begin_local_fn(an, entry)
+                declare(an, name, res)
+                local pids = fn_params_of(an, key_fid)
+                local pi = 1
+                local pn = #pids
+                while pi <= pn do
+                    local prow = P.id_at(pids, pi)
+                    declare(an, sd_at(an.loc_name, prow), res_local(key_fid, prow))
+                    pi += 1
+                end
+                check_block(an, p, P.id_at(an.fn_body, key_fid))
+                -- (no moveck_fn / infer_fn_modes here: Rust's re-declare
+                -- path re-runs the body's CHECK only — the first visit's
+                -- modes and diagnostics are the ones that count)
+                sc_truncate_to(an, entry)
+                mv_truncate_to(an, entry_mv)
+                while #an.fr > 0 do
+                    table.remove(an.fr, #an.fr)
+                end
+                while #an.mv_fr > 0 do
+                    table.remove(an.mv_fr, #an.mv_fr)
+                end
+                local ri = 1
+                local rn = #saved_fr
+                while ri <= rn do
+                    table.insert(an.fr, P.id_at(saved_fr, ri))
+                    ri += 1
+                end
+                ri = 1
+                rn = #saved_mvfr
+                while ri <= rn do
+                    table.insert(an.mv_fr, P.id_at(saved_mvfr, ri))
+                    ri += 1
+                end
+                an.merge_top = saved_merge
+                an.cur_fn = saved_fn
+                return
+            end
+            -- first visit: push the FnInfo, bind, analyze the body
+            local fid = fn_push(an, name, P.file_of(p, init), P.lo_of(p, init), P.hi_of(p, init), P.child_c(p, init))
+            hoist_params(an, p, fid, P.child_a(p, init))
+            lfd_set(an, P.file_of(p, nm), P.lo_of(p, nm), P.hi_of(p, nm), fid)
+            local fty = TY.ty_func(an.t, fid)
+            local res
+            if an.cur_fn ~= 0 then
+                res = bind_local_res(an, p, nm, fty)
+            else
+                res = bind_global_res(an, p, nm, fty, 0)
+            end
+            set_res_node(an, p, nm, res)
+            set_ty_node(an, p, nm, fty)
+            declare(an, name, res)
+            analyze_local_fn_with_self(an, p, fid, res)
+            return
+        end
+    end
+    -- plain locals: init exprs first, then declarations
+    local e = init_head
+    while e ~= 0 do
+        check_expr(an, p, e)
+        e = P.next_of(p, e)
+    end
+    local nt = names_head
+    local i = 0
+    while nt ~= 0 do
+        local nm = P.child_a(p, nt)
+        local annty = P.child_b(p, nt)
+        local name = P.name_text(p, nm)
+        local ty = TY.T_UNKNOWN
+        -- the i-th init expression, when present
+        local ie = init_head
+        local j = 0
+        while j < i and ie ~= 0 do
+            ie = P.next_of(p, ie)
+            j += 1
+        end
+        if ie ~= 0 then
+            ty = expr_ty(an, p, ie)
+            if ty == 0 then
+                ty = TY.T_UNKNOWN
+            end
+            -- `local x: T = e` — unify with the annotation
+            if annty ~= 0 then
+                local at = resolve_type_ann(an, p, annty)
+                local u = TY.ty_unify(an.t, at, ty)
+                if u ~= 0 then
+                    ty = u
+                else
+                    push_diag(an, "IR0305", "`" .. name .. "` is declared as " .. TY.ty_show(an.t, at) .. " but the value is " .. TY.ty_show(an.t, ty), P.file_of(p, nm), P.lo_of(p, nm), P.hi_of(p, nm), "declared type", P.file_of(p, ie), P.lo_of(p, ie), P.hi_of(p, ie), "this value", 0, 0, 0, "", "change the annotation or the value", "", "")
+                    ty = at
+                end
+            end
+        elseif annty ~= 0 then
+            -- declared without init: the annotation is the type
+            ty = resolve_type_ann(an, p, annty)
+        end
+        local res = bind_name(an, p, nm, ty, 1)
+        set_res_node(an, p, nm, res)
+        declare(an, name, res)
+        i += 1
+        nt = P.next_of(p, nt)
+    end
+end
+
+-- Assignments: values first, then targets. A Var target re-binding
+-- invalidates any flow narrowing on the old value (clear_narrow —
+-- the new value may be nil again), updates an Unknown local's type
+-- from the FIRST value (type flow), and a record-typed binding
+-- cannot be reassigned a record of a different shape (IR0306,
+-- SPEC §4).
+function check_assign(an, p, stmt: int)
+    local values_head = P.child_b(p, stmt)
+    local v = values_head
+    while v ~= 0 do
+        check_expr(an, p, v)
+        v = P.next_of(p, v)
+    end
+    local t = P.child_a(p, stmt)
+    local ti = 0
+    while t ~= 0 do
+        check_expr(an, p, t)
+        if P.kind_of(p, t) == A.VAR then
+            local nm = P.child_a(p, t)
+            local name = P.name_text(p, nm)
+            local res = lookup(an, name)
+            if res ~= nil then
+                -- assignment replaces the value: any flow narrowing
+                -- ("x is not nil here") on the old value is gone
+                clear_narrow(an, res)
+                -- the declared type + decl span for the shape check
+                local declared = TY.T_UNKNOWN
+                local dlo = P.lo_of(p, nm)
+                local dhi = P.hi_of(p, nm)
+                local dfile = P.file_of(p, nm)
+                if res.k == RK_LOCAL then
+                    declared = P.id_at(an.loc_ty, res.b)
+                    dlo = P.id_at(an.loc_lo, res.b)
+                    dhi = P.id_at(an.loc_hi, res.b)
+                    dfile = P.id_at(an.loc_file, res.b)
+                elseif res.k == RK_GLOBAL then
+                    declared = P.id_at(an.glob_ty, res.a)
+                    dlo = P.id_at(an.glob_lo, res.a)
+                    dhi = P.id_at(an.glob_hi, res.a)
+                    dfile = P.id_at(an.glob_file, res.a)
+                end
+                -- the ti-th value, when present
+                local vt = 0
+                local vs = values_head
+                local j = 0
+                while j <= ti and vs ~= 0 do
+                    if j == ti then
+                        vt = vs
+                    end
+                    vs = P.next_of(p, vs)
+                    j += 1
+                end
+                if TY.ty_kind_of(an.t, declared) == TY.K_RECORD and vt ~= 0 then
+                    local vty = expr_ty(an, p, vt)
+                    if vty == 0 then
+                        vty = TY.T_UNKNOWN
+                    end
+                    if TY.ty_kind_of(an.t, vty) == TY.K_RECORD then
+                        if TY.ty_unify(an.t, declared, vty) == 0 then
+                            push_diag(an, "IR0306", "`" .. name .. "` is declared as " .. TY.ty_show(an.t, declared) .. ", but this value is " .. TY.ty_show(an.t, vty), P.file_of(p, vt), P.lo_of(p, vt), P.hi_of(p, vt), "a " .. TY.ty_show(an.t, vty), dfile, dlo, dhi, "`" .. name .. "` is declared here", P.file_of(p, nm), P.lo_of(p, nm), P.hi_of(p, nm), "reassigned here", "reassign with the same fields, or bind a fresh `local` for the other shape", "", "")
+                        end
+                    end
+                end
+                -- type flow: an Unknown local takes the first value's type
+                if res.k == RK_LOCAL then
+                    local first = values_head
+                    if first ~= 0 then
+                        local ft = expr_ty(an, p, first)
+                        if ft == 0 then
+                            ft = TY.T_UNKNOWN
+                        end
+                        if TY.ty_eq(an.t, P.id_at(an.loc_ty, res.b), TY.T_UNKNOWN) then
+                            an.loc_ty[res.b] = ft
+                        end
+                    end
+                end
+                -- ...and an Unknown GLOBAL takes the first value's type
+                -- too (Stage 5c): a function-valued global used to stay
+                -- Unknown forever, so calling it lowered to the
+                -- unresolved-callee sentinel — the MIR tier panicked
+                -- IR0304, the native tier failed to LINK, and only the
+                -- tree tier worked (analysis.rs's matching fix)
+                if res.k == RK_GLOBAL then
+                    local first = values_head
+                    if first ~= 0 then
+                        local ft = expr_ty(an, p, first)
+                        if ft == 0 then
+                            ft = TY.T_UNKNOWN
+                        end
+                        if TY.ty_eq(an.t, P.id_at(an.glob_ty, res.a), TY.T_UNKNOWN) then
+                            an.glob_ty[res.a] = ft
+                        end
+                    end
+                end
+            end
+        end
+        ti += 1
+        t = P.next_of(p, t)
+    end
+end
+
+-- ---------------------------------------------------------------------------
+-- check_expr: type one expression, in the Rust analyzer's exact visit
+-- order. Returns the type id (and records the TY row; early-return
+-- paths record their own).
+-- ---------------------------------------------------------------------------
+
+function check_expr(an, p, e: int): int
+    local k = P.kind_of(p, e)
+
+    -- `math.pi` / `math.e`: namespace constants (float). Checked
+    -- FIRST so they do not fall into record-field typing — no res
+    -- row, no diagnostic for `math` at all.
+    if k == A.FIELD then
+        local base = P.child_a(p, e)
+        if P.kind_of(p, base) == A.VAR then
+            local bn = P.child_a(p, base)
+            local bname = P.name_text(p, bn)
+            if lookup(an, bname) == nil and bname == "math" then
+                local fld = P.child_b(p, e)
+                local fname = P.name_text(p, fld)
+                if fname == "pi" or fname == "e" then
+                    set_ty_node(an, p, e, TY.T_FLOAT)
+                    return TY.T_FLOAT
+                end
+            end
+        end
+    end
+
+    local ty = TY.T_UNKNOWN
+    if k == A.NIL then
+        ty = TY.T_NIL
+    elseif k == A.BOOL then
+        ty = TY.T_BOOL
+    elseif k == A.INT then
+        ty = TY.T_INT
+    elseif k == A.FLOAT then
+        ty = TY.T_FLOAT
+    elseif k == A.STR then
+        ty = TY.T_STR
+    elseif k == A.VAR then
+        ty = check_var(an, p, e)
+    elseif k == A.FIELD then
+        ty = check_field(an, p, e)
+    elseif k == A.INDEX then
+        ty = check_index(an, p, e)
+    elseif k == A.CALL then
+        ty = check_call(an, p, e)
+    elseif k == A.METHOD_CALL then
+        ty = check_method_call(an, p, e)
+    elseif k == A.BIN then
+        ty = check_bin(an, p, e)
+    elseif k == A.UN then
+        ty = check_un(an, p, e)
+    elseif k == A.TABLE then
+        ty = check_table(an, p, e)
+    elseif k == A.FUNCTION then
+        push_diag(an, "IR0001", "function expressions (closures) are not implemented in Phase 1", P.file_of(p, e), P.lo_of(p, e), P.hi_of(p, e), "this function value", 0, 0, 0, "", 0, 0, 0, "", "Phase 2 adds closures; for now use a top-level `function name() ... end`", "", "")
+        ty = TY.T_UNKNOWN
+    elseif k == A.IS then
+        check_expr(an, p, P.child_a(p, e))
+        local tyn = P.child_b(p, e)
+        local tyname = P.name_text(p, tyn)
+        if not enum_known(an, tyname) then
+            push_diag(an, "IR0101", "`" .. tyname .. "` is not a known type", P.file_of(p, tyn), P.lo_of(p, tyn), P.hi_of(p, tyn), "", 0, 0, 0, "", 0, 0, 0, "", "declare it with `type {} = ...`", "", "")
+        end
+        ty = TY.T_BOOL
+    end
+    set_ty_node(an, p, e, ty)
+    return ty
+end
+
+-- A Var use: resolve, record, type from the binding's slot — with
+-- the 4c flow-narrowing frames consulted first (the innermost frame
+-- holding the slot wins) — and diagnose when undefined.
+function check_var(an, p, e: int): int
+    local nm = P.child_a(p, e)
+    local name = P.name_text(p, nm)
+    local res = lookup(an, name)
+    if res ~= nil then
+        if res.k == RK_LOCAL then
+            set_res_node(an, p, nm, res)
+            local nt = narrow_lookup(an, res)
+            if nt ~= 0 then
+                return nt
+            end
+            return P.id_at(an.loc_ty, res.b)
+        end
+        if res.k == RK_GLOBAL then
+            set_res_node(an, p, nm, res)
+            local nt = narrow_lookup(an, res)
+            if nt ~= 0 then
+                return nt
+            end
+            return P.id_at(an.glob_ty, res.a)
+        end
+        if res.k == RK_NSFN then
+            if res.s == "" then
+                -- encoded top-level function fid
+                set_res_node(an, p, nm, res)
+                return TY.ty_func(an.t, res.a)
+            end
+            set_res_node(an, p, nm, res)
+            local fid = find_ns_func(an, ns_of(res.s), method_of(res.s))
+            if fid ~= 0 then
+                return P.id_at(an.fn_ret, fid)
+            end
+            return TY.T_UNKNOWN
+        end
+        if res.k == RK_BUILTIN then
+            set_res_node(an, p, nm, res)
+            return TY.T_UNKNOWN
+        end
+    end
+    local b = builtin_from_name(name)
+    if b ~= 0 then
+        set_res_node(an, p, nm, res_builtin(b))
+        return TY.T_UNKNOWN
+    end
+    local cands = all_names(an)
+    local sugg = closest(name, cands)
+    if sugg ~= "" then
+        push_diag(an, "IR0101", "`" .. name .. "` is not defined", P.file_of(p, nm), P.lo_of(p, nm), P.hi_of(p, nm), "not defined before this line", 0, 0, 0, "", 0, 0, 0, "", "did you mean `" .. sugg .. "`?", "", "")
+    else
+        push_diag(an, "IR0101", "`" .. name .. "` is not defined", P.file_of(p, nm), P.lo_of(p, nm), P.hi_of(p, nm), "not defined before this line", 0, 0, 0, "", 0, 0, 0, "", "define it first with `local`", "", "")
+    end
+    set_res_node(an, p, nm, res_error())
+    return TY.T_UNKNOWN
+end
+
+-- "ns.method" split helpers (the NsFunc payload string).
+function ns_of(nsmethod: string): string
+    local i = 1
+    local n = #nsmethod
+    while i <= n do
+        if string.sub(nsmethod, i, i) == "." then
+            return string.sub(nsmethod, 1, i - 1)
+        end
+        i += 1
+    end
+    return nsmethod
+end
+
+function method_of(nsmethod: string): string
+    local i = 1
+    local n = #nsmethod
+    while i <= n do
+        if string.sub(nsmethod, i, i) == "." then
+            return string.sub(nsmethod, i + 1)
+        end
+        i += 1
+    end
+    return ""
+end
+
+-- A field access: record field types, unknown-field diagnostics with
+-- the sorted field list, and field-on-non-record.
+function check_field(an, p, e: int): int
+    local base = P.child_a(p, e)
+    check_expr(an, p, base)
+    local fld = P.child_b(p, e)
+    local fname = P.name_text(p, fld)
+    local bt = expr_ty(an, p, base)
+    if bt == 0 then
+        bt = TY.T_UNKNOWN
+    end
+    local bk = TY.ty_kind_of(an.t, bt)
+    if bk == TY.K_RECORD then
+        local fty = TY.ty_record_get(an.t, bt, fname)
+        if fty ~= 0 then
+            return fty
+        end
+        -- unknown field + suggestion (names are the sorted chain)
+        local names: string[] = { }
+        local row = TY.ty_rec_head(an.t, bt)
+        while row ~= 0 do
+            table.insert(names, TY.ty_rf_name(an.t, row))
+            row = TY.ty_rf_next(an.t, row)
+        end
+        local sugg = closest(fname, names)
+        local hl = ""
+        if sugg ~= "" then
+            hl = "did you mean `" .. sugg .. "`?"
+        end
+        push_diag(an, "IR0410", "this record has no field `" .. fname .. "`", P.file_of(p, fld), P.lo_of(p, fld), P.hi_of(p, fld), "no field `" .. fname .. "`", P.file_of(p, base), P.lo_of(p, base), P.hi_of(p, base), "this value is a " .. TY.ty_show(an.t, bt), 0, 0, 0, "", hl, "", "fields: " .. quoted_list(names))
+        return TY.T_UNKNOWN
+    end
+    if bk == TY.K_UNKNOWN then
+        return TY.T_UNKNOWN
+    end
+    push_diag(an, "IR0410", "a " .. TY.ty_show(an.t, bt) .. " has no fields", P.file_of(p, fld), P.lo_of(p, fld), P.hi_of(p, fld), "field access on this value", P.file_of(p, base), P.lo_of(p, base), P.hi_of(p, base), "this value is a " .. TY.ty_show(an.t, bt), 0, 0, 0, "", "", "", "")
+    return TY.T_UNKNOWN
+end
+
+-- An index read: arrays are T?, strings string?, arrays by a non-int
+-- index (IR0303), records by position (IR0410), non-indexables
+-- (IR0604).
+function check_index(an, p, e: int): int
+    local base = P.child_a(p, e)
+    local index = P.child_b(p, e)
+    check_expr(an, p, base)
+    check_expr(an, p, index)
+    local bt = expr_ty(an, p, base)
+    if bt == 0 then
+        bt = TY.T_UNKNOWN
+    end
+    local it = expr_ty(an, p, index)
+    if it == 0 then
+        it = TY.T_INT
+    end
+    local bk = TY.ty_kind_of(an.t, bt)
+    if bk == TY.K_ARRAY then
+        if TY.ty_eq(an.t, it, TY.T_INT) then
+            return TY.ty_opt(an.t, TY.ty_payload(an.t, bt))
+        end
+        push_diag(an, "IR0303", "an array is indexed by an int, not a " .. TY.ty_show(an.t, it), P.file_of(p, index), P.lo_of(p, index), P.hi_of(p, index), "this index", P.file_of(p, base), P.lo_of(p, base), P.hi_of(p, base), "the array", 0, 0, 0, "", "", "", "")
+        return TY.T_UNKNOWN
+    end
+    if bk == TY.K_STR then
+        if TY.ty_eq(an.t, it, TY.T_INT) then
+            return TY.ty_opt(an.t, TY.T_STR)
+        end
+        -- (Str, non-Int) falls through to the generic IR0604 below,
+        -- like Rust's match arm order
+    end
+    if bk == TY.K_RECORD then
+        push_diag(an, "IR0410", "records are indexed by field name, not position", P.file_of(p, index), P.lo_of(p, index), P.hi_of(p, index), "", 0, 0, 0, "", 0, 0, 0, "", "use `.field` for records; `[i]` is for arrays", "", "")
+        return TY.T_UNKNOWN
+    end
+    if bk == TY.K_UNKNOWN then
+        return TY.T_UNKNOWN
+    end
+    push_diag(an, "IR0604", "a " .. TY.ty_show(an.t, bt) .. " cannot be indexed", P.file_of(p, e), P.lo_of(p, e), P.hi_of(p, e), "", 0, 0, 0, "", 0, 0, 0, "", "", "", "")
+    return TY.T_UNKNOWN
+end
+
+-- A binary operation: the binop_result_ty rules, then the
+-- specialized diagnostics (IR0301 int/float mix, IR0604 concat,
+-- IR0302 comparison mismatch, IR0604 generic).
+function check_bin(an, p, e: int): int
+    local op = P.ival_of(p, e)
+    local lhs = P.child_a(p, e)
+    local rhs = P.child_b(p, e)
+    check_expr(an, p, lhs)
+    check_expr(an, p, rhs)
+    local lt = expr_ty(an, p, lhs)
+    if lt == 0 then
+        lt = TY.T_UNKNOWN
+    end
+    local rt = expr_ty(an, p, rhs)
+    if rt == 0 then
+        rt = TY.T_UNKNOWN
+    end
+    local r = TY.binop_result_ty(an.t, op, lt, rt)
+    if r ~= 0 then
+        return r
+    end
+    local optext = A.binop_text(op)
+    local arith = op == A.BIN_ADD or op == A.BIN_SUB or op == A.BIN_MUL
+    local int_float = TY.ty_eq(an.t, lt, TY.T_INT) and TY.ty_eq(an.t, rt, TY.T_FLOAT)
+    local float_int = TY.ty_eq(an.t, lt, TY.T_FLOAT) and TY.ty_eq(an.t, rt, TY.T_INT)
+    local cmp = op == A.BIN_LT or op == A.BIN_GT or op == A.BIN_LE or op == A.BIN_GE
+    if arith and (int_float or float_int) then
+        push_diag(an, "IR0301", "`int` and `float` cannot be combined directly", P.file_of(p, e), P.lo_of(p, e), P.hi_of(p, e), "this is a " .. TY.ty_show(an.t, lt), P.file_of(p, rhs), P.lo_of(p, rhs), P.hi_of(p, rhs), "this is a " .. TY.ty_show(an.t, rt), 0, 0, 0, "", "make both the same kind: `1.0 + 1.5` (float)", "", "")
+    elseif op == A.BIN_CONCAT and (not TY.ty_eq(an.t, lt, TY.T_STR) or not TY.ty_eq(an.t, rt, TY.T_STR)) then
+        push_diag(an, "IR0604", "`..` joins strings, but one side is not a string", P.file_of(p, e), P.lo_of(p, e), P.hi_of(p, e), "this is a " .. TY.ty_show(an.t, lt), P.file_of(p, rhs), P.lo_of(p, rhs), P.hi_of(p, rhs), "this is a " .. TY.ty_show(an.t, rt), 0, 0, 0, "", "convert first: `tostring(x) .. \" ...\"`", "", "")
+    elseif cmp and not TY.ty_eq(an.t, lt, rt) then
+        push_diag(an, "IR0302", "cannot compare " .. TY.ty_show(an.t, lt) .. " with " .. TY.ty_show(an.t, rt) .. " using `" .. optext .. "`", P.file_of(p, e), P.lo_of(p, e), P.hi_of(p, e), "", 0, 0, 0, "", 0, 0, 0, "", "compare like with like, or convert first", "", "")
+    else
+        push_diag(an, "IR0604", "`" .. optext .. "` cannot be applied to " .. TY.ty_show(an.t, lt) .. " and " .. TY.ty_show(an.t, rt), P.file_of(p, e), P.lo_of(p, e), P.hi_of(p, e), "", 0, 0, 0, "", 0, 0, 0, "", "", "", "")
+    end
+    return TY.T_UNKNOWN
+end
+
+-- A unary operation: the unop_result_ty rules, then IR0604.
+function check_un(an, p, e: int): int
+    local op = P.ival_of(p, e)
+    local operand = P.child_a(p, e)
+    check_expr(an, p, operand)
+    local ot = expr_ty(an, p, operand)
+    if ot == 0 then
+        ot = TY.T_UNKNOWN
+    end
+    local r = TY.unop_result_ty(an.t, op, ot)
+    if r ~= 0 then
+        return r
+    end
+    local optext = "-"
+    if op == A.UN_LEN then
+        optext = "#"
+    elseif op == A.UN_NOT then
+        optext = "not"
+    end
+    push_diag(an, "IR0604", "`" .. optext .. "` cannot be applied to a " .. TY.ty_show(an.t, ot), P.file_of(p, e), P.lo_of(p, e), P.hi_of(p, e), "", 0, 0, 0, "", 0, 0, 0, "", "", "", "")
+    return TY.T_UNKNOWN
+end
+
+-- A table constructor: named fields build a RECORD (name-sorted,
+-- BTreeMap overwrite on duplicates); positional fields build an
+-- ARRAY by unifying element types (IR0604 on a mismatch, with the
+-- first prior element that does not unify as the secondary);
+-- indexed fields contribute nothing (dynamic keys).
+function check_table(an, p, e: int): int
+    local rec = TY.ty_record(an.t)
+    local is_record = false
+    local arr_elem = 0
+    local f = P.child_a(p, e)
+    while f ~= 0 do
+        local fk = P.kind_of(p, f)
+        if fk == A.TABLE_NAMED then
+            local nm = P.child_a(p, f)
+            local value = P.child_b(p, f)
+            check_expr(an, p, value)
+            local vt = expr_ty(an, p, value)
+            if vt == 0 then
+                vt = TY.T_UNKNOWN
+            end
+            TY.ty_record_field(an.t, rec, P.name_text(p, nm), vt)
+            is_record = true
+        elseif fk == A.TABLE_INDEXED then
+            check_expr(an, p, P.child_a(p, f))
+            check_expr(an, p, P.child_b(p, f))
+        elseif fk == A.TABLE_POS then
+            local value = P.child_a(p, f)
+            check_expr(an, p, value)
+            local vt = expr_ty(an, p, value)
+            if vt == 0 then
+                vt = TY.T_UNKNOWN
+            end
+            if arr_elem == 0 then
+                arr_elem = vt
+            else
+                local u = TY.ty_unify(an.t, arr_elem, vt)
+                if u ~= 0 then
+                    arr_elem = u
+                else
+                    -- the first Pos field whose type differs from this
+                    -- one's and does not unify with the accumulator
+                    local sec = value
+                    local f2 = P.child_a(p, e)
+                    while f2 ~= 0 do
+                        if P.kind_of(p, f2) == A.TABLE_POS then
+                            local v2 = P.child_a(p, f2)
+                            local r2 = expr_ty(an, p, v2)
+                            local differs = r2 == 0
+                            if r2 ~= 0 then
+                                differs = not TY.ty_eq(an.t, r2, vt)
+                            end
+                            if differs then
+                                local o2 = r2
+                                if o2 == 0 then
+                                    o2 = TY.T_UNKNOWN
+                                end
+                                if TY.ty_unify(an.t, arr_elem, o2) == 0 then
+                                    sec = v2
+                                    break
+                                end
+                            end
+                        end
+                        f2 = P.next_of(p, f2)
+                    end
+                    push_diag(an, "IR0604", "array elements must all have the same type", P.file_of(p, value), P.lo_of(p, value), P.hi_of(p, value), "this is a " .. TY.ty_show(an.t, vt), P.file_of(p, sec), P.lo_of(p, sec), P.hi_of(p, sec), "this is a " .. TY.ty_show(an.t, arr_elem), 0, 0, 0, "", "arrays hold one kind of value; use a record for different kinds", "", "")
+                end
+            end
+        end
+        f = P.next_of(p, f)
+    end
+    if is_record then
+        return rec
+    end
+    if arr_elem == 0 then
+        return TY.ty_array(an.t, TY.T_UNKNOWN)
+    end
+    return TY.ty_array(an.t, arr_elem)
+end
+
+-- ---------------------------------------------------------------------------
+-- Calls
+-- ---------------------------------------------------------------------------
+
+-- A call: the arguments are checked FIRST, then the callee resolves.
+function check_call(an, p, e: int): int
+    local func = P.child_a(p, e)
+    local arg = P.child_b(p, e)
+    while arg ~= 0 do
+        check_expr(an, p, arg)
+        arg = P.next_of(p, arg)
+    end
+    local k = P.kind_of(p, func)
+    if k == A.VAR then
+        local nm = P.child_a(p, func)
+        local name = P.name_text(p, nm)
+        local res = lookup(an, name)
+        if res ~= nil then
+            if res.k == RK_NSFN then
+                if res.s == "" then
+                    set_res_node(an, p, nm, res)
+                    return check_user_call(an, p, res.a, e)
+                end
+                set_res_node(an, p, nm, res)
+                local fid = find_ns_func(an, ns_of(res.s), method_of(res.s))
+                return check_user_call(an, p, fid, e)
+            end
+            if res.k == RK_BUILTIN then
+                set_res_node(an, p, nm, res)
+                return check_builtin_call(an, p, res.a, e, nm)
+            end
+            if res.k == RK_LOCAL then
+                set_res_node(an, p, nm, res)
+                local t = P.id_at(an.loc_ty, res.b)
+                if TY.ty_kind_of(an.t, t) == TY.K_FUNC then
+                    return check_user_call(an, p, TY.ty_payload(an.t, t), e)
+                end
+                push_diag(an, "IR0304", "`" .. name .. "` is a " .. TY.ty_show(an.t, t) .. ", not a function", P.file_of(p, e), P.lo_of(p, e), P.hi_of(p, e), "called like a function here", P.file_of(p, nm), P.lo_of(p, nm), P.hi_of(p, nm), "declared here", 0, 0, 0, "", "", "", "")
+                return TY.T_UNKNOWN
+            end
+            if res.k == RK_GLOBAL then
+                set_res_node(an, p, nm, res)
+                local t = P.id_at(an.glob_ty, res.a)
+                if TY.ty_kind_of(an.t, t) == TY.K_FUNC then
+                    return check_user_call(an, p, TY.ty_payload(an.t, t), e)
+                end
+                if TY.ty_eq(an.t, t, TY.T_UNKNOWN) then
+                    return TY.T_UNKNOWN
+                end
+                push_diag(an, "IR0304", "`" .. name .. "` is a " .. TY.ty_show(an.t, t) .. ", not a function", P.file_of(p, e), P.lo_of(p, e), P.hi_of(p, e), "", 0, 0, 0, "", 0, 0, 0, "", "", "", "")
+                return TY.T_UNKNOWN
+            end
+        end
+        local b = builtin_from_name(name)
+        if b ~= 0 then
+            set_res_node(an, p, nm, res_builtin(b))
+            return check_builtin_call(an, p, b, e, nm)
+        end
+        -- undefined callee: the Var path (IR0101 + error row + the
+        -- callee's own TY row — Rust re-enters check_expr on the Var)
+        check_expr(an, p, func)
+        return TY.T_UNKNOWN
+    end
+    if k == A.FIELD then
+        local base = P.child_a(p, func)
+        local fld = P.child_b(p, func)
+        -- string.upper(s) / math.sqrt(x) / table.insert(xs, v):
+        -- std namespaces resolve BEFORE the base is type-checked
+        if P.kind_of(p, base) == A.VAR then
+            local bn = P.child_a(p, base)
+            local bname = P.name_text(p, bn)
+            if lookup(an, bname) == nil then
+                local sid = S.std_id(bname, P.name_text(p, fld))
+                if sid ~= 0 then
+                    set_res_node(an, p, func, res_std(sid))
+                    -- the arguments were all checked above; validation
+                    -- only READS their types (check_std_call)
+                    std_check_args(an, p, sid, e, 0, P.child_b(p, e))
+                    return std_ret_ty(an, sid)
+                end
+            end
+        end
+        -- Account.new(...) — user namespace
+        check_expr(an, p, base)
+        if P.kind_of(p, base) == A.VAR then
+            local bn = P.child_a(p, base)
+            local bname = P.name_text(p, bn)
+            local fid = find_ns_func(an, bname, P.name_text(p, fld))
+            if fid ~= 0 then
+                set_res_node(an, p, func, res_ns(bname .. "." .. P.name_text(p, fld)))
+                return check_user_call(an, p, fid, e)
+            end
+        end
+        -- fall through to the generic Field path: the WHOLE callee
+        -- expression is checked (visiting the base a second time —
+        -- the Rust analyzer does the same, double IR0101 and all)
+        check_expr(an, p, func)
+        local t = expr_ty(an, p, func)
+        if t ~= 0 and TY.ty_kind_of(an.t, t) == TY.K_FUNC then
+            return check_user_call(an, p, TY.ty_payload(an.t, t), e)
+        end
+        push_diag(an, "IR0304", "this value cannot be called", P.file_of(p, e), P.lo_of(p, e), P.hi_of(p, e), "", 0, 0, 0, "", 0, 0, 0, "", "", "", "")
+        return TY.T_UNKNOWN
+    end
+    -- any other callee shape: check it
+    check_expr(an, p, func)
+    local t = expr_ty(an, p, func)
+    if t ~= 0 and TY.ty_kind_of(an.t, t) == TY.K_FUNC then
+        return check_user_call(an, p, TY.ty_payload(an.t, t), e)
+    end
+    push_diag(an, "IR0304", "this expression cannot be called", P.file_of(p, e), P.lo_of(p, e), P.hi_of(p, e), "", 0, 0, 0, "", 0, 0, 0, "", "", "", "")
+    return TY.T_UNKNOWN
+end
+
+-- A method call `recv:name(...)`: the receiver's INFERRED type picks
+-- the std function first (`s:upper()`, `xs:insert(v)`, `x:abs()`;
+-- `append` spells `insert` on arrays), a user namespace method of the
+-- same name wins (declared explicitly), and the receiver's record
+-- shape must match the namespace's `new` return.
+function check_method_call(an, p, e: int): int
+    local recv = P.child_a(p, e)
+    local mnode = P.child_b(p, e)
+    local mname = P.name_text(p, mnode)
+    check_expr(an, p, recv)
+    local arg = P.child_c(p, e)
+    while arg ~= 0 do
+        check_expr(an, p, arg)
+        arg = P.next_of(p, arg)
+    end
+    local rt = expr_ty(an, p, recv)
+    if rt == 0 then
+        rt = TY.T_UNKNOWN
+    end
+    if not any_ns_has_method(an, mname) then
+        local sid = std_method_for(an, rt, mname)
+        if sid ~= 0 then
+            set_res_node(an, p, e, res_std(sid))
+            -- the receiver is argument 1 of the same total shape
+            -- (check_std_call_recv)
+            std_check_args(an, p, sid, e, recv, P.child_c(p, e))
+            local ty = std_ret_ty(an, sid)
+            set_ty_node(an, p, e, ty)
+            return ty
+        end
+    end
+    local ns = ns_first_with_method(an, mname)
+    if ns ~= "" then
+        -- receiver shape vs the namespace constructor's return
+        local ctor = find_ns_func(an, ns, "new")
+        if ctor ~= 0 then
+            local want = P.id_at(an.fn_ret, ctor)
+            if TY.ty_kind_of(an.t, want) == TY.K_RECORD and TY.ty_kind_of(an.t, rt) == TY.K_RECORD then
+                if not rec_keys_equal(an, want, rt) then
+                    push_diag(an, "IR0303", "`" .. mname .. "` expects a " .. TY.ty_show(an.t, want) .. " receiver", P.file_of(p, recv), P.lo_of(p, recv), P.hi_of(p, recv), "this is a " .. TY.ty_show(an.t, rt), 0, 0, 0, "", 0, 0, 0, "", "", "", "")
+                end
+            end
+        end
+        local fid = find_ns_func(an, ns, mname)
+        -- the receiver is argument 0 of the method (Rust chains
+        -- recv + args into one iterator for check_arg_modes)
+        check_arg_modes(an, p, fid, recv, P.child_c(p, e), e)
+        local ret = P.id_at(an.fn_ret, fid)
+        set_res_node(an, p, e, res_ns(ns .. "." .. mname))
+        return ret
+    end
+    -- no namespace method, no std sugar: IR0440
+    local methods = all_ns_methods(an)
+    local sugg = closest(mname, methods)
+    local hl = ""
+    if sugg ~= "" then
+        hl = "did you mean `" .. sugg .. "`?"
+    end
+    local nt = ""
+    local h2 = ""
+    if #methods > 0 then
+        local list = quoted_list(methods)
+        nt = "defined methods: " .. list
+        if sugg == "" then
+            h2 = "use one of the defined methods: " .. list
+        end
+    end
+    push_diag(an, "IR0440", "no method `" .. mname .. "` is defined", P.file_of(p, mnode), P.lo_of(p, mnode), P.hi_of(p, mnode), "no method with this name", 0, 0, 0, "", 0, 0, 0, "", hl, h2, nt)
+    return TY.T_UNKNOWN
+end
+
+-- arity_err: "`name` takes N argument(s), but M was/were given". No
+-- label, no secondary.
+function arity_err(an, name: string, want: int, got: int, file: int, lo: int, hi: int)
+    local s = "s"
+    if want == 1 then
+        s = ""
+    end
+    local w = "were"
+    if got == 1 then
+        w = "was"
+    end
+    push_diag(an, "IR0303", "`" .. name .. "` takes " .. tostring(want) .. " argument" .. s .. ", but " .. tostring(got) .. " " .. w .. " given", file, lo, hi, "", 0, 0, 0, "", 0, 0, 0, "", "", "", "")
+end
+
+-- arity_err's English: "1 argument" / "2 arguments", "1 was" / "2
+-- were" (and/or are bool-only in .ir — no ternary idiom).
+function plural_s(n: int): string
+    if n == 1 then
+        return ""
+    end
+    return "s"
+end
+
+function was_were(n: int): string
+    if n == 1 then
+        return "was"
+    end
+    return "were"
+end
+
+-- A user call: arity, per-argument unification (IR0303 with the
+-- parameter's declaration and first-use spans), then the callee's
+-- return type. (Consume-mode call-site move checks are 4f's.)
+function check_user_call(an, p, fid: int, call: int): int
+    if fid == 0 then
+        -- Rust's usize::MAX guard (an unresolvable NsFunc)
+        return TY.T_UNKNOWN
+    end
+    local fname = sd_at(an.fn_name, fid)
+    local want = P.id_at(an.fn_nparams, fid)
+    -- count the argument chain
+    local got = 0
+    local arg = P.child_b(p, call)
+    while arg ~= 0 do
+        got += 1
+        arg = P.next_of(p, arg)
+    end
+    if want ~= got then
+        push_diag(an, "IR0303", "`" .. fname .. "` takes " .. tostring(want) .. " argument" .. plural_s(want) .. ", but " .. tostring(got) .. " " .. was_were(got) .. " given", P.file_of(p, call), P.lo_of(p, call), P.hi_of(p, call), "", P.id_at(an.fn_file, fid), P.id_at(an.fn_lo, fid), P.id_at(an.fn_hi, fid), "`" .. fname .. "` is defined here", 0, 0, 0, "", "", "", "")
+    end
+    local params = fn_params_of(an, fid)
+    local i = 1
+    local pn = #params
+    arg = P.child_b(p, call)
+    while arg ~= 0 do
+        if i <= pn then
+            local prow = P.id_at(params, i)
+            local want_ty = P.id_at(an.loc_ty, prow)
+            local got_ty = expr_ty(an, p, arg)
+            if got_ty == 0 then
+                got_ty = TY.T_UNKNOWN
+            end
+            if not TY.ty_eq(an.t, want_ty, TY.T_UNKNOWN) and not TY.ty_eq(an.t, got_ty, TY.T_UNKNOWN) then
+                if TY.ty_unify(an.t, want_ty, got_ty) == 0 then
+                    local pname = sd_at(an.loc_name, prow)
+                    local use = find_param_use_span(an, p, fid, prow)
+                    local h2 = ""
+                    if TY.ty_eq(an.t, want_ty, TY.T_STR) and not TY.ty_eq(an.t, got_ty, TY.T_STR) then
+                        h2 = "convert it: `tostring(x)`"
+                    end
+                    push_diag(an, "IR0303", "`" .. fname .. "` uses parameter " .. pname .. " as a " .. TY.ty_show(an.t, want_ty) .. ", but this argument is a " .. TY.ty_show(an.t, got_ty), P.file_of(p, arg), P.lo_of(p, arg), P.hi_of(p, arg), "a " .. TY.ty_show(an.t, got_ty), P.id_at(an.loc_file, prow), P.id_at(an.loc_lo, prow), P.id_at(an.loc_hi, prow), "the parameter", use.file, use.lo, use.hi, "used as a " .. TY.ty_show(an.t, want_ty) .. " here", "convert the value or fix the call", h2, "")
+                end
+            end
+        end
+        i += 1
+        arg = P.next_of(p, arg)
+    end
+    -- move checking at the call site for consume-mode params (4f:
+    -- Rust's check_arg_modes — the marks live and die with the
+    -- current scope frame; moveck re-derives them in its own walk)
+    check_arg_modes(an, p, fid, 0, P.child_b(p, call), call)
+    return P.id_at(an.fn_ret, fid)
+end
+
+-- A builtin call. Arity errors for the fixed-arity tostring /
+-- tonumber / copy, the IR0383 copy-of-copy check (with its
+-- suggestion) and the IR0304 ipairs-misuse shape are all part of
+-- the surface now (4d made the last two byte-compared). The TYPING
+-- is complete: print is nil, tostring string, tonumber int?/float?/
+-- float? refined by its argument, copy its argument's type, type_of
+-- string, ipairs unknown.
+function check_builtin_call(an, p, b: int, call: int, name_node: int): int
+    if b == B_PRINT then
+        return TY.T_NIL
+    end
+    if b == B_TOSTRING then
+        local got = 0
+        local arg = P.child_b(p, call)
+        while arg ~= 0 do
+            got += 1
+            arg = P.next_of(p, arg)
+        end
+        if got ~= 1 then
+            arity_err(an, "tostring", 1, got, P.file_of(p, call), P.lo_of(p, call), P.hi_of(p, call))
+        end
+        return TY.T_STR
+    end
+    if b == B_TONUMBER then
+        local got = 0
+        local first = 0
+        local arg = P.child_b(p, call)
+        while arg ~= 0 do
+            if got == 0 then
+                first = arg
+            end
+            got += 1
+            arg = P.next_of(p, arg)
+        end
+        if got ~= 1 then
+            arity_err(an, "tonumber", 1, got, P.file_of(p, call), P.lo_of(p, call), P.hi_of(p, call))
+        end
+        -- runtime is identity on numbers; strings parse to float
+        local t = TY.T_UNKNOWN
+        if first ~= 0 then
+            local ft = expr_ty(an, p, first)
+            if ft ~= 0 then
+                t = ft
+            end
+        end
+        if TY.ty_eq(an.t, t, TY.T_INT) then
+            return TY.ty_opt(an.t, TY.T_INT)
+        end
+        if TY.ty_eq(an.t, t, TY.T_FLOAT) then
+            return TY.ty_opt(an.t, TY.T_FLOAT)
+        end
+        return TY.ty_opt(an.t, TY.T_FLOAT)
+    end
+    if b == B_COPY then
+        local got = 0
+        local first = 0
+        local arg = P.child_b(p, call)
+        while arg ~= 0 do
+            if got == 0 then
+                first = arg
+            end
+            got += 1
+            arg = P.next_of(p, arg)
+        end
+        if got ~= 1 then
+            arity_err(an, "copy", 1, got, P.file_of(p, call), P.lo_of(p, call), P.hi_of(p, call))
+            return TY.T_UNKNOWN
+        end
+        local t = TY.T_UNKNOWN
+        if first ~= 0 then
+            local ft = expr_ty(an, p, first)
+            if ft ~= 0 then
+                t = ft
+            end
+        end
+        if TY.ty_is_copy(an.t, t) then
+            push_diag(an, "IR0383", "`copy` is not needed: " .. TY.ty_show(an.t, t) .. "s are always copied", P.file_of(p, first), P.lo_of(p, first), P.hi_of(p, first), "this is a " .. TY.ty_show(an.t, t), P.file_of(p, name_node), P.lo_of(p, name_node), P.hi_of(p, name_node), "`copy` here", 0, 0, 0, "", "assignment already copies it; write the value directly", "", "")
+            -- Rust's suggestion: replace the covering span of `copy` and
+            -- the argument with the argument's lo byte offset AS TEXT
+            -- (the argument's source text was surely meant — ported
+            -- verbatim; the terminal renderer prints only the message)
+            local sghi = P.hi_of(p, first)
+            if P.hi_of(p, name_node) > sghi then
+                sghi = P.hi_of(p, name_node)
+            end
+            attach_suggest(an, P.file_of(p, name_node), P.lo_of(p, name_node), sghi, tostring(P.lo_of(p, first)), diag.MAYBE_INCORRECT, "remove the `copy(...)`")
+        end
+        return t
+    end
+    if b == B_TYPEOF then
+        return TY.T_STR
+    end
+    -- B_ITER (ipairs/pairs): only meaningful in `for ... in` — a
+    -- direct call is the IR0304 misuse shape
+    push_diag(an, "IR0304", "`ipairs` can only be used in `for ... in ipairs(xs) do`", P.file_of(p, call), P.lo_of(p, call), P.hi_of(p, call), "", 0, 0, 0, "", 0, 0, 0, "", "write `for i, v in ipairs(xs) do ... end`", "", "")
+    return TY.T_UNKNOWN
+end
+
+-- The first use of a parameter's NAME in the function body (a fresh
+-- span for IR0303's "used as a T here" secondary). Rust's walk: the
+-- block's statements only (NOT the trailing return), and `is` never
+-- recurses. Falls back to the parameter's own span. Returns a
+-- { file, lo, hi } record.
+function find_param_use_span(an, p, fid: int, prow: int)
+    local name = sd_at(an.loc_name, prow)
+    local found = find_var_use_in_block(an, p, P.id_at(an.fn_body, fid), name)
+    if found ~= 0 then
+        return { file = P.file_of(p, found), lo = P.lo_of(p, found), hi = P.hi_of(p, found) }
+    end
+    return { file = P.id_at(an.loc_file, prow), lo = P.id_at(an.loc_lo, prow), hi = P.id_at(an.loc_hi, prow) }
+end
+
+function find_var_use_in_block(an, p, block: int, name: string): int
+    local stmt = P.child_a(p, block)
+    while stmt ~= 0 do
+        local r = find_var_use_in_stmt(an, p, stmt, name)
+        if r ~= 0 then
+            return r
+        end
+        stmt = P.next_of(p, stmt)
+    end
+    return 0
+end
+
+function find_var_use_in_stmt(an, p, stmt: int, name: string): int
+    local k = P.kind_of(p, stmt)
+    if k == A.LOCAL then
+        local e = P.child_b(p, stmt)
+        while e ~= 0 do
+            local r = find_var_use_in_expr(an, p, e, name)
+            if r ~= 0 then
+                return r
+            end
+            e = P.next_of(p, e)
+        end
+    elseif k == A.ASSIGN then
+        local t = P.child_a(p, stmt)
+        while t ~= 0 do
+            local r = find_var_use_in_expr(an, p, t, name)
+            if r ~= 0 then
+                return r
+            end
+            t = P.next_of(p, t)
+        end
+        local v = P.child_b(p, stmt)
+        while v ~= 0 do
+            local r = find_var_use_in_expr(an, p, v, name)
+            if r ~= 0 then
+                return r
+            end
+            v = P.next_of(p, v)
+        end
+    elseif k == A.COMPOUND then
+        local r = find_var_use_in_expr(an, p, P.child_a(p, stmt), name)
+        if r ~= 0 then
+            return r
+        end
+        return find_var_use_in_expr(an, p, P.child_b(p, stmt), name)
+    elseif k == A.EXPR_STMT then
+        return find_var_use_in_expr(an, p, P.child_a(p, stmt), name)
+    elseif k == A.IF then
+        local arm = P.child_a(p, stmt)
+        while arm ~= 0 do
+            local r = find_var_use_in_expr(an, p, P.child_a(p, arm), name)
+            if r ~= 0 then
+                return r
+            end
+            r = find_var_use_in_block(an, p, P.child_b(p, arm), name)
+            if r ~= 0 then
+                return r
+            end
+            arm = P.next_of(p, arm)
+        end
+        local els = P.child_b(p, stmt)
+        if els ~= 0 then
+            return find_var_use_in_block(an, p, els, name)
+        end
+    elseif k == A.WHILE then
+        local r = find_var_use_in_expr(an, p, P.child_a(p, stmt), name)
+        if r ~= 0 then
+            return r
+        end
+        return find_var_use_in_block(an, p, P.child_b(p, stmt), name)
+    elseif k == A.REPEAT then
+        local r = find_var_use_in_block(an, p, P.child_a(p, stmt), name)
+        if r ~= 0 then
+            return r
+        end
+        return find_var_use_in_expr(an, p, P.child_b(p, stmt), name)
+    elseif k == A.NUM_FOR then
+        local r = find_var_use_in_expr(an, p, P.child_b(p, stmt), name)
+        if r ~= 0 then
+            return r
+        end
+        r = find_var_use_in_expr(an, p, P.child_c(p, stmt), name)
+        if r ~= 0 then
+            return r
+        end
+        local step = P.child_d(p, stmt)
+        if step ~= 0 then
+            r = find_var_use_in_expr(an, p, step, name)
+            if r ~= 0 then
+                return r
+            end
+        end
+        return find_var_use_in_block(an, p, P.child_e(p, stmt), name)
+    elseif k == A.ITER_FOR then
+        local r = find_var_use_in_expr(an, p, P.child_b(p, stmt), name)
+        if r ~= 0 then
+            return r
+        end
+        return find_var_use_in_block(an, p, P.child_c(p, stmt), name)
+    elseif k == A.RETURN then
+        local rs = P.child_a(p, stmt)
+        local v = P.child_a(p, rs)
+        while v ~= 0 do
+            local r = find_var_use_in_expr(an, p, v, name)
+            if r ~= 0 then
+                return r
+            end
+            v = P.next_of(p, v)
+        end
+    end
+    return 0
+end
+
+function find_var_use_in_expr(an, p, e: int, name: string): int
+    local k = P.kind_of(p, e)
+    if k == A.VAR then
+        local nm = P.child_a(p, e)
+        if P.name_text(p, nm) == name then
+            return nm
+        end
+        return 0
+    end
+    if k == A.FIELD then
+        return find_var_use_in_expr(an, p, P.child_a(p, e), name)
+    end
+    if k == A.INDEX then
+        local r = find_var_use_in_expr(an, p, P.child_a(p, e), name)
+        if r ~= 0 then
+            return r
+        end
+        return find_var_use_in_expr(an, p, P.child_b(p, e), name)
+    end
+    if k == A.CALL then
+        local r = find_var_use_in_expr(an, p, P.child_a(p, e), name)
+        if r ~= 0 then
+            return r
+        end
+        local arg = P.child_b(p, e)
+        while arg ~= 0 do
+            r = find_var_use_in_expr(an, p, arg, name)
+            if r ~= 0 then
+                return r
+            end
+            arg = P.next_of(p, arg)
+        end
+        return 0
+    end
+    if k == A.METHOD_CALL then
+        local r = find_var_use_in_expr(an, p, P.child_a(p, e), name)
+        if r ~= 0 then
+            return r
+        end
+        local arg = P.child_c(p, e)
+        while arg ~= 0 do
+            r = find_var_use_in_expr(an, p, arg, name)
+            if r ~= 0 then
+                return r
+            end
+            arg = P.next_of(p, arg)
+        end
+        return 0
+    end
+    if k == A.BIN then
+        local r = find_var_use_in_expr(an, p, P.child_a(p, e), name)
+        if r ~= 0 then
+            return r
+        end
+        return find_var_use_in_expr(an, p, P.child_b(p, e), name)
+    end
+    if k == A.UN then
+        return find_var_use_in_expr(an, p, P.child_a(p, e), name)
+    end
+    if k == A.TABLE then
+        local f = P.child_a(p, e)
+        while f ~= 0 do
+            local fk = P.kind_of(p, f)
+            if fk == A.TABLE_NAMED then
+                local r = find_var_use_in_expr(an, p, P.child_b(p, f), name)
+                if r ~= 0 then
+                    return r
+                end
+            elseif fk == A.TABLE_INDEXED then
+                local r = find_var_use_in_expr(an, p, P.child_a(p, f), name)
+                if r ~= 0 then
+                    return r
+                end
+                r = find_var_use_in_expr(an, p, P.child_b(p, f), name)
+                if r ~= 0 then
+                    return r
+                end
+            elseif fk == A.TABLE_POS then
+                local r = find_var_use_in_expr(an, p, P.child_a(p, f), name)
+                if r ~= 0 then
+                    return r
+                end
+            end
+            f = P.next_of(p, f)
+        end
+    end
+    -- IS does not recurse in Rust's find_param_use_span walk
+    return 0
+end
+
+-- ---------------------------------------------------------------------------
+-- The analysis rounds
+-- ---------------------------------------------------------------------------
+
+-- Analyze a `local function`'s body: fresh scope from nothing, its
+-- own name (self-recursion) and its params visible, everything else
+-- not. `self_res` is the binding for the function's own name. The
+-- moveck pass, the mode inference and the RETURN type all run on
+-- this FIRST visit only (the re-declare path in check_local re-runs
+-- the body's check only, exactly like Rust).
+function analyze_local_fn_with_self(an, p, fid: int, res)
+    local saved_fn = an.cur_fn
+    local saved_merge = an.merge_top
+    local saved_fr: int[] = { }
+    local fi = 1
+    local fn_n = #an.fr
+    while fi <= fn_n do
+        table.insert(saved_fr, P.id_at(an.fr, fi))
+        fi += 1
+    end
+    local saved_mvfr: int[] = { }
+    fi = 1
+    local mv_n = #an.mv_fr
+    while fi <= mv_n do
+        table.insert(saved_mvfr, P.id_at(an.mv_fr, fi))
+        fi += 1
+    end
+    local entry = an.sc_nrows
+    local entry_mv = an.mv_nrows
+    an.cur_fn = fid
+    begin_local_fn(an, entry)
+    declare(an, sd_at(an.fn_name, fid), res)
+    local pids = fn_params_of(an, fid)
+    local pi = 1
+    local pn = #pids
+    while pi <= pn do
+        local prow = P.id_at(pids, pi)
+        declare(an, sd_at(an.loc_name, prow), res_local(fid, prow))
+        pi += 1
+    end
+    check_block(an, p, P.id_at(an.fn_body, fid))
+    moveck_fn(an, p, fid)
+    infer_fn_modes(an, p, fid)
+    -- restore the scope stack around the truncation (Rust's wholesale
+    -- `scopes = saved_scopes`: the body's rows and its moved marks
+    -- both die here)
+    sc_truncate_to(an, entry)
+    mv_truncate_to(an, entry_mv)
+    while #an.fr > 0 do
+        table.remove(an.fr, #an.fr)
+    end
+    while #an.mv_fr > 0 do
+        table.remove(an.mv_fr, #an.mv_fr)
+    end
+    local ri = 1
+    local rn = #saved_fr
+    while ri <= rn do
+        table.insert(an.fr, P.id_at(saved_fr, ri))
+        ri += 1
+    end
+    ri = 1
+    rn = #saved_mvfr
+    while ri <= rn do
+        table.insert(an.mv_fr, P.id_at(saved_mvfr, ri))
+        ri += 1
+    end
+    an.merge_top = saved_merge
+    local ret = collect_ret_ty(an, p, P.id_at(an.fn_body, fid))
+    if ret ~= 0 then
+        an.fn_ret[fid] = ret
+    end
+    an.cur_fn = saved_fn
+end
+
+-- One hoisted function: the merged top scope (virtual, see
+-- begin_function), params declared into its tail, body checked once,
+-- then the moveck pass, the mode inference and the return type
+-- collected — Rust's analyze_fn_body order.
+function analyze_fn_body(an, p, fid: int)
+    an.cur_fn = fid
+    begin_function(an)
+    local pids = fn_params_of(an, fid)
+    local pi = 1
+    local pn = #pids
+    while pi <= pn do
+        local prow = P.id_at(pids, pi)
+        declare(an, sd_at(an.loc_name, prow), res_local(fid, prow))
+        pi += 1
+    end
+    check_block(an, p, P.id_at(an.fn_body, fid))
+    moveck_fn(an, p, fid)
+    infer_fn_modes(an, p, fid)
+    local ret = collect_ret_ty(an, p, P.id_at(an.fn_body, fid))
+    if ret ~= 0 then
+        an.fn_ret[fid] = ret
+    end
+    sc_truncate_to(an, an.top_rows)
+    an.cur_fn = 0
+end
+
+-- Unify the inferred types of every block-trailing `return` value
+-- and every if/loop arm's block-trailing return (Rust's walk:
+-- mid-block Stmt::Return does NOT contribute). Returns the unified
+-- type id, or 0 when the body has no typed return at all.
+function collect_ret_ty(an, p, body: int): int
+    an.ret_acc = 0
+    collect_ret_block(an, p, body)
+    return an.ret_acc
+end
+
+-- The accumulator lives on the analyzer (no closures in .ir): ret_acc
+-- holds Option<Ty> (0 = None) between the helper calls.
+function collect_ret_block(an, p, block: int)
+    local stmt = P.child_a(p, block)
+    while stmt ~= 0 do
+        collect_ret_stmt(an, p, stmt)
+        stmt = P.next_of(p, stmt)
+    end
+    local ret = P.child_b(p, block)
+    if ret ~= 0 then
+        local v = P.child_a(p, ret)
+        while v ~= 0 do
+            local t = expr_ty(an, p, v)
+            if t ~= 0 then
+                if an.ret_acc == 0 then
+                    an.ret_acc = t
+                else
+                    local u = TY.ty_unify(an.t, an.ret_acc, t)
+                    if u ~= 0 then
+                        an.ret_acc = u
+                    end
+                    -- a failed unify KEEPS the previous accumulator
+                end
+            end
+            v = P.next_of(p, v)
+        end
+    end
+end
+
+function collect_ret_stmt(an, p, stmt: int)
+    local k = P.kind_of(p, stmt)
+    if k == A.IF then
+        local arm = P.child_a(p, stmt)
+        while arm ~= 0 do
+            collect_ret_block(an, p, P.child_b(p, arm))
+            arm = P.next_of(p, arm)
+        end
+        local els = P.child_b(p, stmt)
+        if els ~= 0 then
+            collect_ret_block(an, p, els)
+        end
+    elseif k == A.WHILE then
+        collect_ret_block(an, p, P.child_b(p, stmt))
+    elseif k == A.REPEAT then
+        collect_ret_block(an, p, P.child_a(p, stmt))
+    elseif k == A.NUM_FOR then
+        collect_ret_block(an, p, P.child_e(p, stmt))
+    elseif k == A.ITER_FOR then
+        collect_ret_block(an, p, P.child_c(p, stmt))
+    end
+end
+
+-- Record call-site argument types onto callee parameter locals so
+-- the next round sees concrete types (propagate_arg_types): walk
+-- EVERY body (functions in id order, then the main chunk), each with
+-- the pristine top scope + its own params, and for every resolvable
+-- call fill Unknown params from the argument type-table rows. Reads
+-- only; no res/ty rows, no diagnostics.
+function propagate_arg_types(an, p, main_block: int)
+    local fid = 1
+    local nf = fn_count(an)
+    while fid <= nf do
+        an.cur_fn = fid
+        begin_function(an)
+        local pids = fn_params_of(an, fid)
+        local pi = 1
+        local pn = #pids
+        while pi <= pn do
+            local prow = P.id_at(pids, pi)
+            declare(an, sd_at(an.loc_name, prow), res_local(fid, prow))
+            pi += 1
+        end
+        walk_calls_block(an, p, P.id_at(an.fn_body, fid))
+        fid += 1
+    end
+    an.cur_fn = 0
+    begin_main(an)
+    walk_calls_block(an, p, main_block)
+    an.cur_fn = 0
+end
+
+function walk_calls_block(an, p, block: int)
+    local stmt = P.child_a(p, block)
+    while stmt ~= 0 do
+        walk_calls_stmt(an, p, stmt)
+        stmt = P.next_of(p, stmt)
+    end
+end
+
+function walk_calls_stmt(an, p, stmt: int)
+    local k = P.kind_of(p, stmt)
+    if k == A.LOCAL then
+        local e = P.child_b(p, stmt)
+        while e ~= 0 do
+            walk_calls_expr(an, p, e)
+            e = P.next_of(p, e)
+        end
+    elseif k == A.ASSIGN then
+        local t = P.child_a(p, stmt)
+        while t ~= 0 do
+            walk_calls_expr(an, p, t)
+            t = P.next_of(p, t)
+        end
+        local v = P.child_b(p, stmt)
+        while v ~= 0 do
+            walk_calls_expr(an, p, v)
+            v = P.next_of(p, v)
+        end
+    elseif k == A.COMPOUND then
+        walk_calls_expr(an, p, P.child_a(p, stmt))
+        walk_calls_expr(an, p, P.child_b(p, stmt))
+    elseif k == A.EXPR_STMT then
+        walk_calls_expr(an, p, P.child_a(p, stmt))
+    elseif k == A.IF then
+        local arm = P.child_a(p, stmt)
+        while arm ~= 0 do
+            walk_calls_expr(an, p, P.child_a(p, arm))
+            walk_calls_block(an, p, P.child_b(p, arm))
+            arm = P.next_of(p, arm)
+        end
+        local els = P.child_b(p, stmt)
+        if els ~= 0 then
+            walk_calls_block(an, p, els)
+        end
+    elseif k == A.WHILE then
+        walk_calls_expr(an, p, P.child_a(p, stmt))
+        walk_calls_block(an, p, P.child_b(p, stmt))
+    elseif k == A.REPEAT then
+        walk_calls_block(an, p, P.child_a(p, stmt))
+        walk_calls_expr(an, p, P.child_b(p, stmt))
+    elseif k == A.NUM_FOR then
+        walk_calls_expr(an, p, P.child_b(p, stmt))
+        walk_calls_expr(an, p, P.child_c(p, stmt))
+        local step = P.child_d(p, stmt)
+        if step ~= 0 then
+            walk_calls_expr(an, p, step)
+        end
+        walk_calls_block(an, p, P.child_e(p, stmt))
+    elseif k == A.ITER_FOR then
+        walk_calls_expr(an, p, P.child_b(p, stmt))
+        walk_calls_block(an, p, P.child_c(p, stmt))
+    elseif k == A.RETURN then
+        local rs = P.child_a(p, stmt)
+        local v = P.child_a(p, rs)
+        while v ~= 0 do
+            walk_calls_expr(an, p, v)
+            v = P.next_of(p, v)
+        end
+    end
+end
+
+function walk_calls_expr(an, p, e: int)
+    local k = P.kind_of(p, e)
+    if k == A.CALL then
+        local func = P.child_a(p, e)
+        local fid = 0
+        local k2 = P.kind_of(p, func)
+        if k2 == A.VAR then
+            local nm = P.child_a(p, func)
+            local res = lookup(an, P.name_text(p, nm))
+            if res ~= nil then
+                if res.k == RK_NSFN then
+                    if res.s == "" then
+                        fid = res.a
+                    else
+                        fid = find_ns_func(an, ns_of(res.s), method_of(res.s))
+                    end
+                end
+            end
+        elseif k2 == A.FIELD then
+            local base = P.child_a(p, func)
+            if P.kind_of(p, base) == A.VAR then
+                local bn = P.child_a(p, base)
+                local bname = P.name_text(p, bn)
+                fid = find_ns_func(an, bname, P.name_text(p, P.child_b(p, func)))
+            end
+        end
+        if fid ~= 0 then
+            -- the subtree's calls first, then the param fills
+            local arg = P.child_b(p, e)
+            while arg ~= 0 do
+                walk_calls_expr(an, p, arg)
+                arg = P.next_of(p, arg)
+            end
+            local params = fn_params_of(an, fid)
+            local i = 1
+            local pn = #params
+            arg = P.child_b(p, e)
+            while arg ~= 0 do
+                if i <= pn then
+                    local prow = P.id_at(params, i)
+                    local at = expr_ty(an, p, arg)
+                    if at ~= 0 then
+                        if TY.ty_eq(an.t, P.id_at(an.loc_ty, prow), TY.T_UNKNOWN) then
+                            an.loc_ty[prow] = at
+                        end
+                    end
+                end
+                i += 1
+                arg = P.next_of(p, arg)
+            end
+        else
+            walk_calls_expr(an, p, func)
+            local arg = P.child_b(p, e)
+            while arg ~= 0 do
+                walk_calls_expr(an, p, arg)
+                arg = P.next_of(p, arg)
+            end
+        end
+    elseif k == A.METHOD_CALL then
+        local recv = P.child_a(p, e)
+        local mnode = P.child_b(p, e)
+        local mname = P.name_text(p, mnode)
+        walk_calls_expr(an, p, recv)
+        local arg = P.child_c(p, e)
+        while arg ~= 0 do
+            walk_calls_expr(an, p, arg)
+            arg = P.next_of(p, arg)
+        end
+        -- EVERY namespace defining the method gets its self/arg
+        -- types filled (Rust loops over all namespaces, no break)
+        local ns = 1
+        local nn = #an.ns_name
+        while ns <= nn do
+            local s = P.id_at(an.ns_m_start, ns)
+            local en = P.id_at(an.ns_m_end, ns)
+            local j = s
+            while j < en do
+                if sd_at(an.nsm_name, j) == mname then
+                    local fid = P.id_at(an.nsm_fid, j)
+                    local params = fn_params_of(an, fid)
+                    local pn = #params
+                    if pn >= 1 then
+                        local prow = P.id_at(params, 1)
+                        local at = expr_ty(an, p, recv)
+                        if at ~= 0 then
+                            if TY.ty_eq(an.t, P.id_at(an.loc_ty, prow), TY.T_UNKNOWN) then
+                                an.loc_ty[prow] = at
+                            end
+                        end
+                    end
+                    local i = 1
+                    arg = P.child_c(p, e)
+                    while arg ~= 0 do
+                        if i + 1 <= pn then
+                            local prow = P.id_at(params, i + 1)
+                            local at = expr_ty(an, p, arg)
+                            if at ~= 0 then
+                                if TY.ty_eq(an.t, P.id_at(an.loc_ty, prow), TY.T_UNKNOWN) then
+                                    an.loc_ty[prow] = at
+                                end
+                            end
+                        end
+                        i += 1
+                        arg = P.next_of(p, arg)
+                    end
+                end
+                j += 1
+            end
+            ns += 1
+        end
+    elseif k == A.FIELD then
+        walk_calls_expr(an, p, P.child_a(p, e))
+    elseif k == A.INDEX then
+        walk_calls_expr(an, p, P.child_a(p, e))
+        walk_calls_expr(an, p, P.child_b(p, e))
+    elseif k == A.BIN then
+        walk_calls_expr(an, p, P.child_a(p, e))
+        walk_calls_expr(an, p, P.child_b(p, e))
+    elseif k == A.UN then
+        walk_calls_expr(an, p, P.child_a(p, e))
+    elseif k == A.TABLE then
+        local f = P.child_a(p, e)
+        while f ~= 0 do
+            local fk = P.kind_of(p, f)
+            if fk == A.TABLE_NAMED then
+                walk_calls_expr(an, p, P.child_b(p, f))
+            elseif fk == A.TABLE_INDEXED then
+                walk_calls_expr(an, p, P.child_a(p, f))
+                walk_calls_expr(an, p, P.child_b(p, f))
+            elseif fk == A.TABLE_POS then
+                walk_calls_expr(an, p, P.child_a(p, f))
+            end
+            f = P.next_of(p, f)
+        end
+    end
+end
+
+-- ---------------------------------------------------------------------------
+-- Slice 4f: parameter-mode inference and the move checks
+-- (analyze.rs's "mode inference" + "move checking" sections)
+-- ---------------------------------------------------------------------------
+
+-- Mode ids (Rust's Mode enum, declaration order) and Mode::name().
+MODE_READ = 1
+MODE_MUTATE = 2
+MODE_CONSUME = 3
+
+function mode_name(m: int): string
+    if m == MODE_MUTATE then
+        return "mutate"
+    end
+    if m == MODE_CONSUME then
+        return "consume"
+    end
+    return "read"
+end
+
+-- Rust's compute_modes: one scan of the body per parameter (modes are
+-- recomputed ON DEMAND at every consume-relevant call site — check_
+-- arg_modes and moveck_expr_reads both call this; the scan never
+-- recurses into callees, so recursive functions terminate). Returns a
+-- fresh array of mode ids in param order.
+function compute_modes(an, p, fid: int): int[]
+    local out: int[] = { }
+    local pids = fn_params_of(an, fid)
+    local i = 1
+    local n = #pids
+    while i <= n do
+        local prow = P.id_at(pids, i)
+        an.scan_mode = MODE_READ
+        scan_block(an, p, P.id_at(an.fn_body, fid), sd_at(an.loc_name, prow))
+        table.insert(out, an.scan_mode)
+        i += 1
+    end
+    return out
+end
+
+-- Rust's infer_fn_modes: cx.funcs[fid].param_modes = compute_modes.
+-- The param count never changes, so the first call appends the fn's
+-- rows and every later round overwrites them in place (Vec::Mode
+-- assignment).
+function infer_fn_modes(an, p, fid: int)
+    local modes = compute_modes(an, p, fid)
+    local n = #modes
+    local start = P.id_at(an.fnm_start, fid)
+    if start == 0 then
+        start = #an.fnm_mode + 1
+        an.fnm_start[fid] = start
+        local i = 1
+        while i <= n do
+            table.insert(an.fnm_mode, P.id_at(modes, i))
+            i += 1
+        end
+    else
+        local i = 1
+        while i <= n do
+            an.fnm_mode[start + i - 1] = P.id_at(modes, i)
+            i += 1
+        end
+    end
+end
+
+-- Rust's check_arg_modes: consume-mode parameters move their Var
+-- arguments at the call site (marked with the CALL's own span — the
+-- .ir spelling of mark_arg_moved). Plain calls pass recv0 = 0 and the
+-- argument chain head; method calls pass the receiver as argument 0
+-- with the explicit args chained after it (Rust's
+-- once(recv).chain(args)).
+function check_arg_modes(an, p, fid: int, recv0: int, arg_head: int, call: int)
+    if fid == 0 then
+        return
+    end
+    local modes = compute_modes(an, p, fid)
+    local n = #modes
+    if n == 0 then
+        return
+    end
+    local cfile = P.file_of(p, call)
+    local clo = P.lo_of(p, call)
+    local chi = P.hi_of(p, call)
+    local i = 1
+    local arg = recv0
+    if arg == 0 then
+        arg = arg_head
+    end
+    while i <= n and arg ~= 0 do
+        if P.id_at(modes, i) == MODE_CONSUME then
+            if P.kind_of(p, arg) == A.VAR then
+                local nm = P.child_a(p, arg)
+                mark_moved(an, P.name_text(p, nm), cfile, clo, chi)
+            end
+        end
+        i += 1
+        if arg == recv0 then
+            arg = arg_head
+        else
+            arg = P.next_of(p, arg)
+        end
+    end
+end
+
+-- The mode scans (Rust's scan_block / scan_stmt / scan_expr /
+-- scan_escape / scan_expr_assign). The Mode slot is an.scan_mode.
+
+function scan_block(an, p, block: int, name: string)
+    local stmt = P.child_a(p, block)
+    while stmt ~= 0 do
+        scan_stmt(an, p, stmt, name)
+        stmt = P.next_of(p, stmt)
+    end
+    local ret = P.child_b(p, block)
+    if ret ~= 0 then
+        local v = P.child_a(p, ret)
+        while v ~= 0 do
+            scan_escape(an, p, v, name)
+            v = P.next_of(p, v)
+        end
+    end
+end
+
+function scan_stmt(an, p, stmt: int, name: string)
+    local k = P.kind_of(p, stmt)
+    if k == A.LOCAL then
+        local e = P.child_b(p, stmt)
+        while e ~= 0 do
+            scan_expr(an, p, e, name)
+            e = P.next_of(p, e)
+        end
+    elseif k == A.ASSIGN then
+        -- `p.field = v` mutates p; `p = v` does not (rebinding)
+        local t = P.child_a(p, stmt)
+        while t ~= 0 do
+            local tk = P.kind_of(p, t)
+            if tk == A.FIELD or tk == A.INDEX then
+                scan_expr_assign(an, p, P.child_a(p, t), name)
+            else
+                scan_expr(an, p, t, name)
+            end
+            t = P.next_of(p, t)
+        end
+        local v = P.child_b(p, stmt)
+        while v ~= 0 do
+            scan_expr(an, p, v, name)
+            v = P.next_of(p, v)
+        end
+    elseif k == A.COMPOUND then
+        scan_expr(an, p, P.child_a(p, stmt), name)
+        scan_expr(an, p, P.child_b(p, stmt), name)
+    elseif k == A.EXPR_STMT then
+        scan_expr(an, p, P.child_a(p, stmt), name)
+    elseif k == A.IF then
+        local arm = P.child_a(p, stmt)
+        while arm ~= 0 do
+            scan_expr(an, p, P.child_a(p, arm), name)
+            scan_block(an, p, P.child_b(p, arm), name)
+            arm = P.next_of(p, arm)
+        end
+        local els = P.child_b(p, stmt)
+        if els ~= 0 then
+            scan_block(an, p, els, name)
+        end
+    elseif k == A.WHILE then
+        scan_expr(an, p, P.child_a(p, stmt), name)
+        scan_block(an, p, P.child_b(p, stmt), name)
+    elseif k == A.REPEAT then
+        scan_block(an, p, P.child_a(p, stmt), name)
+        scan_expr(an, p, P.child_b(p, stmt), name)
+    elseif k == A.NUM_FOR then
+        scan_expr(an, p, P.child_b(p, stmt), name)
+        scan_expr(an, p, P.child_c(p, stmt), name)
+        if P.child_d(p, stmt) ~= 0 then
+            scan_expr(an, p, P.child_d(p, stmt), name)
+        end
+        scan_block(an, p, P.child_e(p, stmt), name)
+    elseif k == A.ITER_FOR then
+        scan_expr(an, p, P.child_b(p, stmt), name)
+        scan_block(an, p, P.child_c(p, stmt), name)
+    elseif k == A.RETURN then
+        local rs = P.child_a(p, stmt)
+        if rs ~= 0 then
+            local v = P.child_a(p, rs)
+            while v ~= 0 do
+                scan_escape(an, p, v, name)
+                v = P.next_of(p, v)
+            end
+        end
+    elseif k == A.DROP then
+        local nm = P.child_a(p, stmt)
+        if P.name_text(p, nm) == name then
+            an.scan_mode = MODE_CONSUME
+        end
+    end
+    -- FUNC_DECL / TYPE_DECL / BREAK / CONTINUE: nothing
+end
+
+function scan_expr(an, p, e: int, name: string)
+    local k = P.kind_of(p, e)
+    if k == A.FIELD then
+        scan_expr(an, p, P.child_a(p, e), name)
+    elseif k == A.INDEX then
+        scan_expr(an, p, P.child_a(p, e), name)
+        scan_expr(an, p, P.child_b(p, e), name)
+    elseif k == A.CALL then
+        -- passing to another function: Phase 1 treats unknown callees
+        -- as reads (builtins) — user functions are handled via their
+        -- own modes at THEIR call sites. Conservative: read.
+        scan_expr(an, p, P.child_a(p, e), name)
+        local a = P.child_b(p, e)
+        while a ~= 0 do
+            scan_expr(an, p, a, name)
+            a = P.next_of(p, a)
+        end
+    elseif k == A.METHOD_CALL then
+        scan_expr(an, p, P.child_a(p, e), name)
+        local a = P.child_c(p, e)
+        while a ~= 0 do
+            scan_expr(an, p, a, name)
+            a = P.next_of(p, a)
+        end
+    elseif k == A.BIN then
+        scan_expr(an, p, P.child_a(p, e), name)
+        scan_expr(an, p, P.child_b(p, e), name)
+    elseif k == A.UN then
+        scan_expr(an, p, P.child_a(p, e), name)
+    elseif k == A.TABLE then
+        -- a value stored into a table escapes its owner
+        local f = P.child_a(p, e)
+        while f ~= 0 do
+            local fk = P.kind_of(p, f)
+            if fk == A.TABLE_NAMED then
+                scan_escape(an, p, P.child_b(p, f), name)
+            elseif fk == A.TABLE_INDEXED then
+                scan_expr(an, p, P.child_a(p, f), name)
+                scan_escape(an, p, P.child_b(p, f), name)
+            elseif fk == A.TABLE_POS then
+                scan_escape(an, p, P.child_a(p, f), name)
+            end
+            f = P.next_of(p, f)
+        end
+    elseif k == A.IS then
+        scan_expr(an, p, P.child_a(p, e), name)
+    end
+    -- VAR (matching or not), literals, FUNCTION (closures are
+    -- rejected elsewhere): nothing
+end
+
+-- `v` stored somewhere (table field, return value): the parameter
+-- escapes, so its mode is Consume.
+function scan_escape(an, p, e: int, name: string)
+    if P.kind_of(p, e) == A.VAR then
+        local nm = P.child_a(p, e)
+        if P.name_text(p, nm) == name then
+            an.scan_mode = MODE_CONSUME
+            return
+        end
+    end
+    scan_expr(an, p, e, name)
+end
+
+-- `p.field = v`: the base is mutated (Read -> Mutate only; a
+-- Consume stays Consume).
+function scan_expr_assign(an, p, e: int, name: string)
+    if P.kind_of(p, e) == A.VAR then
+        local nm = P.child_a(p, e)
+        if P.name_text(p, nm) == name and an.scan_mode == MODE_READ then
+            an.scan_mode = MODE_MUTATE
+        end
+    else
+        scan_expr(an, p, e, name)
+    end
+end
+
+-- Rust's callee_of: resolve the callee of a call expression to a fn
+-- row THROUGH THE RESOLUTION TABLE (filled by check_expr — moveck runs
+-- after the checks). 0 = not a resolvable user function.
+function moveck_callee_of(an, p, func: int): int
+    local res = rt_get_node(an, p, func)
+    if res == nil then
+        return 0
+    end
+    if res.k == RK_NSFN then
+        if res.s == "" then
+            return res.a
+        end
+        return find_ns_func(an, ns_of(res.s), method_of(res.s))
+    end
+    if res.k == RK_LOCAL then
+        local t = P.id_at(an.loc_ty, res.b)
+        if TY.ty_kind_of(an.t, t) == TY.K_FUNC then
+            return TY.ty_payload(an.t, t)
+        end
+        return 0
+    end
+    if res.k == RK_GLOBAL then
+        local t = P.id_at(an.glob_ty, res.a)
+        if TY.ty_kind_of(an.t, t) == TY.K_FUNC then
+            return TY.ty_payload(an.t, t)
+        end
+        return 0
+    end
+    return 0
+end
+
+-- Is the resolved binding's type an owning (non-copy) type? Rust's
+-- `t.map(|t| t.is_owning()).unwrap_or(false)` — the non-Local/Global
+-- shapes resolve to Unknown, which is copy, so the single ty_is_copy
+-- test covers both arms.
+function res_is_owning(an, res): bool
+    return not TY.ty_is_copy(an.t, res_ty(an, res))
+end
+
+-- Rust's moveck_fn / moveck_block: track moved-out locals statement
+-- by statement over the SAME scope stack the checks left behind (no
+-- frames are pushed here — marks land in the base frame and persist
+-- across sibling branches: the conservative no-merge, Phase 3 does
+-- dataflow on MIR). The block's TRAILING return is not visited (only
+-- Stmt::Return is — the Rust quirk).
+function moveck_fn(an, p, fid: int)
+    moveck_block(an, p, P.id_at(an.fn_body, fid))
+end
+
+function moveck_block(an, p, block: int)
+    local stmt = P.child_a(p, block)
+    while stmt ~= 0 do
+        moveck_stmt(an, p, stmt)
+        stmt = P.next_of(p, stmt)
+    end
+end
+
+function moveck_stmt(an, p, stmt: int)
+    local k = P.kind_of(p, stmt)
+    if k == A.LOCAL then
+        local e = P.child_b(p, stmt)
+        while e ~= 0 do
+            moveck_expr_reads(an, p, e)
+            e = P.next_of(p, e)
+        end
+        -- owning-type init moves the source var (the Var's own span)
+        e = P.child_b(p, stmt)
+        while e ~= 0 do
+            if P.kind_of(p, e) == A.VAR then
+                local nm = P.child_a(p, e)
+                local res = lookup(an, P.name_text(p, nm))
+                if res ~= nil then
+                    if res_is_owning(an, res) then
+                        mark_moved(an, P.name_text(p, nm), P.file_of(p, nm), P.lo_of(p, nm), P.hi_of(p, nm))
+                    end
+                end
+            end
+            e = P.next_of(p, e)
+        end
+        -- the declared names revive (`local x = x` unmarks the source)
+        local nt = P.child_a(p, stmt)
+        while nt ~= 0 do
+            local nm = P.child_a(p, nt)
+            unmark_moved(an, P.name_text(p, nm))
+            nt = P.next_of(p, nt)
+        end
+    elseif k == A.ASSIGN then
+        local v = P.child_b(p, stmt)
+        while v ~= 0 do
+            moveck_expr_reads(an, p, v)
+            v = P.next_of(p, v)
+        end
+        v = P.child_b(p, stmt)
+        while v ~= 0 do
+            if P.kind_of(p, v) == A.VAR then
+                local nm = P.child_a(p, v)
+                local res = lookup(an, P.name_text(p, nm))
+                if res ~= nil then
+                    if res_is_owning(an, res) then
+                        mark_moved(an, P.name_text(p, nm), P.file_of(p, nm), P.lo_of(p, nm), P.hi_of(p, nm))
+                    end
+                end
+            end
+            v = P.next_of(p, v)
+        end
+        -- a Var target revives; every target's nested reads count
+        -- (a[i] = v reads a — AFTER the unmark)
+        local t = P.child_a(p, stmt)
+        while t ~= 0 do
+            if P.kind_of(p, t) == A.VAR then
+                local nm = P.child_a(p, t)
+                unmark_moved(an, P.name_text(p, nm))
+            end
+            moveck_expr_reads(an, p, t)
+            t = P.next_of(p, t)
+        end
+    elseif k == A.COMPOUND then
+        moveck_expr_reads(an, p, P.child_b(p, stmt))
+        moveck_expr_reads(an, p, P.child_a(p, stmt))
+    elseif k == A.EXPR_STMT then
+        moveck_expr_reads(an, p, P.child_a(p, stmt))
+    elseif k == A.IF then
+        local arm = P.child_a(p, stmt)
+        while arm ~= 0 do
+            moveck_expr_reads(an, p, P.child_a(p, arm))
+            -- conservatively: branch bodies share the same moved-state
+            -- (no merge; Phase 3 does dataflow on MIR)
+            moveck_block(an, p, P.child_b(p, arm))
+            arm = P.next_of(p, arm)
+        end
+        local els = P.child_b(p, stmt)
+        if els ~= 0 then
+            moveck_block(an, p, els)
+        end
+    elseif k == A.WHILE then
+        moveck_expr_reads(an, p, P.child_a(p, stmt))
+        moveck_block(an, p, P.child_b(p, stmt))
+    elseif k == A.REPEAT then
+        moveck_block(an, p, P.child_a(p, stmt))
+        moveck_expr_reads(an, p, P.child_b(p, stmt))
+    elseif k == A.NUM_FOR then
+        moveck_expr_reads(an, p, P.child_b(p, stmt))
+        moveck_expr_reads(an, p, P.child_c(p, stmt))
+        if P.child_d(p, stmt) ~= 0 then
+            moveck_expr_reads(an, p, P.child_d(p, stmt))
+        end
+        moveck_block(an, p, P.child_e(p, stmt))
+    elseif k == A.ITER_FOR then
+        moveck_expr_reads(an, p, P.child_b(p, stmt))
+        moveck_block(an, p, P.child_c(p, stmt))
+    elseif k == A.RETURN then
+        local rs = P.child_a(p, stmt)
+        if rs ~= 0 then
+            local v = P.child_a(p, rs)
+            while v ~= 0 do
+                moveck_expr_reads(an, p, v)
+                v = P.next_of(p, v)
+            end
+        end
+    elseif k == A.DROP then
+        local nm = P.child_a(p, stmt)
+        local name = P.name_text(p, nm)
+        local prev = is_moved(an, name)
+        if prev ~= nil then
+            push_diag(an, "IR0384", "`" .. name .. "` was already moved, so it cannot be dropped here", P.file_of(p, stmt), P.lo_of(p, stmt), P.hi_of(p, stmt), "dropped again here", prev.file, prev.lo, prev.hi, "moved here", 0, 0, 0, "", "", "", "")
+        else
+            local res = lookup(an, name)
+            if res ~= nil then
+                mark_moved(an, name, P.file_of(p, stmt), P.lo_of(p, stmt), P.hi_of(p, stmt))
+            end
+        end
+    end
+    -- FUNC_DECL / TYPE_DECL / BREAK / CONTINUE: nothing
+end
+
+-- Rust's moveck_expr_reads: report uses of moved names (IR0382) and
+-- re-derive the consume-mode call-site moves in this walk.
+function moveck_expr_reads(an, p, e: int)
+    local k = P.kind_of(p, e)
+    if k == A.VAR then
+        local nm = P.child_a(p, e)
+        local name = P.name_text(p, nm)
+        local mv = is_moved(an, name)
+        if mv ~= nil then
+            -- the lookup guard: a name whose binding left scope (an
+            -- inner block's local, moved by a drop inside it) reports
+            -- only the IR0101 the checks already emitted — no cascade
+            local res = lookup(an, name)
+            if res ~= nil then
+                push_diag(an, "IR0382", "`" .. name .. "` was moved and can no longer be used", P.file_of(p, nm), P.lo_of(p, nm), P.hi_of(p, nm), "`" .. name .. "` is used here after the move", mv.file, mv.lo, mv.hi, "moved here (tables are not copied automatically)", 0, 0, 0, "", "if you need both, copy it: `local b = copy(" .. name .. ")`", "", "")
+            end
+        end
+    elseif k == A.FIELD then
+        moveck_expr_reads(an, p, P.child_a(p, e))
+    elseif k == A.INDEX then
+        moveck_expr_reads(an, p, P.child_a(p, e))
+        moveck_expr_reads(an, p, P.child_b(p, e))
+    elseif k == A.CALL then
+        moveck_expr_reads(an, p, P.child_a(p, e))
+        -- consume-mode parameters move their Var arguments (owning
+        -- types only) — BEFORE the arguments are read-checked, so
+        -- f(x, x) reports BOTH uses with the second arg's move span
+        local a = P.child_b(p, e)
+        local fid = moveck_callee_of(an, p, P.child_a(p, e))
+        if fid ~= 0 then
+            local modes = compute_modes(an, p, fid)
+            local n = #modes
+            local i = 1
+            while a ~= 0 do
+                if i <= n then
+                    if P.id_at(modes, i) == MODE_CONSUME then
+                        if P.kind_of(p, a) == A.VAR then
+                            local nm = P.child_a(p, a)
+                            local res = lookup(an, P.name_text(p, nm))
+                            if res ~= nil then
+                                if res_is_owning(an, res) then
+                                    mark_moved(an, P.name_text(p, nm), P.file_of(p, nm), P.lo_of(p, nm), P.hi_of(p, nm))
+                                end
+                            end
+                        end
+                    end
+                end
+                i += 1
+                a = P.next_of(p, a)
+            end
+            a = P.child_b(p, e)
+        end
+        while a ~= 0 do
+            moveck_expr_reads(an, p, a)
+            a = P.next_of(p, a)
+        end
+    elseif k == A.METHOD_CALL then
+        moveck_expr_reads(an, p, P.child_a(p, e))
+        local a = P.child_c(p, e)
+        while a ~= 0 do
+            moveck_expr_reads(an, p, a)
+            a = P.next_of(p, a)
+        end
+    elseif k == A.BIN then
+        moveck_expr_reads(an, p, P.child_a(p, e))
+        moveck_expr_reads(an, p, P.child_b(p, e))
+    elseif k == A.UN then
+        moveck_expr_reads(an, p, P.child_a(p, e))
+    elseif k == A.TABLE then
+        local f = P.child_a(p, e)
+        while f ~= 0 do
+            local fk = P.kind_of(p, f)
+            if fk == A.TABLE_NAMED or fk == A.TABLE_POS then
+                local v = P.child_b(p, f)
+                if fk == A.TABLE_POS then
+                    v = P.child_a(p, f)
+                end
+                moveck_expr_reads(an, p, v)
+            elseif fk == A.TABLE_INDEXED then
+                moveck_expr_reads(an, p, P.child_a(p, f))
+                moveck_expr_reads(an, p, P.child_b(p, f))
+            end
+            f = P.next_of(p, f)
+        end
+    elseif k == A.IS then
+        moveck_expr_reads(an, p, P.child_a(p, e))
+    end
+    -- literals and FUNCTION: nothing
+end
+
+-- The whole analysis, with Rust's exact round structure:
+--   hoist → round 1 (functions) → propagate → C0 (main) → propagate
+--   → DISCARD diagnostics, truncate body locals to params and globals
+--   to the hoisted set → final rounds (functions, then main, then
+--   moveck_block on the main chunk).
+-- (The final-round top-scope retain in Rust — dropping Global rows
+-- with index >= hoisted_globals — is a no-op: the snapshot is taken
+-- before any round, so it holds only hoisted rows.)
+function analyze(an, p)
+    hoist_toplevel(an, p, P.child_a(p, p.chunk))
+    hoist_finalize(an)
+    local n_hoisted = fn_count(an)
+
+    local fid = 1
+    while fid <= n_hoisted do
+        analyze_fn_body(an, p, fid)
+        fid += 1
+    end
+    propagate_arg_types(an, p, P.child_a(p, p.chunk))
+
+    -- pass C0: type-check main once so call-site arg types exist
+    an.cur_fn = 0
+    begin_main(an)
+    check_block(an, p, P.child_a(p, p.chunk))
+    propagate_arg_types(an, p, P.child_a(p, p.chunk))
+
+    -- discard round-1/C0 diagnostics (they used Unknown types and
+    -- would only duplicate the final rounds)
+    clear_diags(an)
+    -- body locals were appended once per round; keep only the params
+    -- (their per-fn indices are the front) so the final round's
+    -- indices are the only ones; globals get the same treatment
+    -- relative to the hoisted table
+    local nf = fn_count(an)
+    fid = 1
+    while fid <= nf do
+        fn_clear_body_locals(an, fid)
+        fid += 1
+    end
+    glob_truncate_to(an, an.hoisted_globals)
+
+    -- the final rounds: functions with concrete param types, then main
+    fid = 1
+    while fid <= n_hoisted do
+        analyze_fn_body(an, p, fid)
+        fid += 1
+    end
+    an.cur_fn = 0
+    begin_main(an)
+    check_block(an, p, P.child_a(p, p.chunk))
+    moveck_block(an, p, P.child_a(p, p.chunk))
+    sc_truncate_to(an, an.top_rows)
+end
+
+-- ---------------------------------------------------------------------------
+-- The stable dumps
+-- ---------------------------------------------------------------------------
+
+function line_count(an): int
+    return #an.lines
+end
+
+function line_at(an, i: int): string
+    local v = an.lines[i]
+    if v ~= nil then
+        return v
+    end
+    return ""
+end
+
+function tline_count(an): int
+    return #an.tlines
+end
+
+function tline_at(an, i: int): string
+    local v = an.tlines[i]
+    if v ~= nil then
+        return v
+    end
+    return ""
+end
+
+-- The shape string of a res payload. Ids print 0-based (Rust's
+-- FuncId / LocalIdx / global index); local indices are per-function.
+function res_shape(an, k: int, a: int, b: int, s: string): string
+    if k == RK_GLOBAL then
+        return "global " .. tostring(a - 1)
+    end
+    if k == RK_LOCAL then
+        return "local " .. tostring(a - 1) .. " " .. tostring(P.id_at(an.loc_idx, b))
+    end
+    if k == RK_BUILTIN then
+        return "builtin " .. builtin_name(a)
+    end
+    if k == RK_NSFN then
+        if s == "" then
+            return "fn " .. tostring(a - 1)
+        end
+        return "ns " .. s
+    end
+    if k == RK_STD then
+        return "std " .. S.std_full(a)
+    end
+    return "error"
+end
+
+-- Is row x's key (file, lo, hi) strictly before row y's? (Shared by
+-- the resolution and type row sorts.)
+function res_key_less(an, x: int, y: int): bool
+    local fx = P.id_at(an.rt_file, x)
+    local fy = P.id_at(an.rt_file, y)
+    if fx ~= fy then
+        return fx < fy
+    end
+    local lx = P.id_at(an.rt_lo, x)
+    local ly = P.id_at(an.rt_lo, y)
+    if lx ~= ly then
+        return lx < ly
+    end
+    return P.id_at(an.rt_hi, x) < P.id_at(an.rt_hi, y)
+end
+
+function ty_key_less(an, x: int, y: int): bool
+    local fx = P.id_at(an.tt_file, x)
+    local fy = P.id_at(an.tt_file, y)
+    if fx ~= fy then
+        return fx < fy
+    end
+    local lx = P.id_at(an.tt_lo, x)
+    local ly = P.id_at(an.tt_lo, y)
+    if lx ~= ly then
+        return lx < ly
+    end
+    return P.id_at(an.tt_hi, x) < P.id_at(an.tt_hi, y)
+end
+
+-- Bottom-up merge sort of the resolution rows by (file, lo, hi).
+-- Returns the row ids in key order.
+function res_sorted(an): int[]
+    local n = rt_count(an)
+    local idx: int[] = { }
+    local i = 1
+    while i <= n do
+        table.insert(idx, i)
+        i += 1
+    end
+    local aux: int[] = { }
+    local width = 1
+    while width < n do
+        local lo = 1
+        while lo <= n do
+            local mid = lo + width
+            local hi = lo + width * 2 - 1
+            if mid > n + 1 then
+                mid = n + 1
+            end
+            if hi > n then
+                hi = n
+            end
+            local a = lo
+            local b = mid
+            local w = lo
+            while a < mid or b <= hi do
+                if a >= mid then
+                    aux[w] = P.id_at(idx, b)
+                    b += 1
+                elseif b > hi then
+                    aux[w] = P.id_at(idx, a)
+                    a += 1
+                elseif res_key_less(an, P.id_at(idx, b), P.id_at(idx, a)) then
+                    aux[w] = P.id_at(idx, b)
+                    b += 1
+                else
+                    aux[w] = P.id_at(idx, a)
+                    a += 1
+                end
+                w += 1
+            end
+            local j = lo
+            while j <= hi do
+                idx[j] = P.id_at(aux, j)
+                j += 1
+            end
+            lo += width * 2
+        end
+        width *= 2
+    end
+    return idx
+end
+
+-- The same merge sort over the type rows.
+function ty_sorted(an): int[]
+    local n = tt_count(an)
+    local idx: int[] = { }
+    local i = 1
+    while i <= n do
+        table.insert(idx, i)
+        i += 1
+    end
+    local aux: int[] = { }
+    local width = 1
+    while width < n do
+        local lo = 1
+        while lo <= n do
+            local mid = lo + width
+            local hi = lo + width * 2 - 1
+            if mid > n + 1 then
+                mid = n + 1
+            end
+            if hi > n then
+                hi = n
+            end
+            local a = lo
+            local b = mid
+            local w = lo
+            while a < mid or b <= hi do
+                if a >= mid then
+                    aux[w] = P.id_at(idx, b)
+                    b += 1
+                elseif b > hi then
+                    aux[w] = P.id_at(idx, a)
+                    a += 1
+                elseif ty_key_less(an, P.id_at(idx, b), P.id_at(idx, a)) then
+                    aux[w] = P.id_at(idx, b)
+                    b += 1
+                else
+                    aux[w] = P.id_at(idx, a)
+                    a += 1
+                end
+                w += 1
+            end
+            local j = lo
+            while j <= hi do
+                idx[j] = P.id_at(aux, j)
+                j += 1
+            end
+            lo += width * 2
+        end
+        width *= 2
+    end
+    return idx
+end
+
+-- Append the resolution section (rows sorted by key) to `out`-style
+-- lines. Shared by both dumps.
+function emit_res_rows(an, lines)
+    local n = rt_count(an)
+    table.insert(lines, "resolutions " .. tostring(n))
+    local idx = res_sorted(an)
+    local i = 1
+    while i <= n do
+        local r = P.id_at(idx, i)
+        local shape = res_shape(an, P.id_at(an.rt_k, r), P.id_at(an.rt_a, r), P.id_at(an.rt_b, r), sd_at(an.rt_s, r))
+        table.insert(lines, "RES " .. tostring(P.id_at(an.rt_file, r)) .. " " .. tostring(P.id_at(an.rt_lo, r)) .. " " .. tostring(P.id_at(an.rt_hi, r)) .. " " .. shape)
+        i += 1
+    end
+end
+
+-- Build the whole stable RESOLUTION dump into an.lines (the format is
+-- crates/ir-hir/src/dump.rs's, specified in docs/USAGE.md). Local
+-- rows truncated away between rounds (loc_dead) are not printed: the
+-- dump shows the FINAL tables, like Rust's truncated-and-refilled
+-- Vecs.
+function resolve_lines(an, p)
+    an.lines = { }
+    emit_res_rows(an, an.lines)
+    local nf = fn_count(an)
+    table.insert(an.lines, "funcs " .. tostring(nf))
+    local nloc = #an.loc_owner
+    local fid = 1
+    while fid <= nf do
+        local np = P.id_at(an.fn_nparams, fid)
+        table.insert(an.lines, "FUNC " .. tostring(fid - 1) .. " " .. tostring(P.id_at(an.fn_lo, fid)) .. " " .. tostring(P.id_at(an.fn_hi, fid)) .. " " .. sd_at(an.fn_name, fid) .. " " .. tostring(np))
+        local r = 1
+        while r <= nloc do
+            if P.id_at(an.loc_owner, r) == fid and P.id_at(an.loc_dead, r) == 0 then
+                table.insert(an.lines, "  LOC " .. tostring(P.id_at(an.loc_idx, r)) .. " " .. tostring(P.id_at(an.loc_lo, r)) .. " " .. tostring(P.id_at(an.loc_hi, r)) .. " " .. tostring(P.id_at(an.loc_param, r)) .. " " .. sd_at(an.loc_name, r))
+            end
+            r += 1
+        end
+        fid += 1
+    end
+    local ng = glob_count(an)
+    table.insert(an.lines, "globals " .. tostring(ng))
+    local g = 1
+    while g <= ng do
+        table.insert(an.lines, "GLOBAL " .. tostring(g - 1) .. " " .. tostring(P.id_at(an.glob_lo, g)) .. " " .. tostring(P.id_at(an.glob_hi, g)) .. " " .. sd_at(an.glob_name, g))
+        g += 1
+    end
+    local nns = #an.ns_name
+    table.insert(an.lines, "namespaces " .. tostring(nns))
+    local ns = 1
+    while ns <= nns do
+        local s = P.id_at(an.ns_m_start, ns)
+        local e = P.id_at(an.ns_m_end, ns)
+        table.insert(an.lines, "NS " .. sd_at(an.ns_name, ns) .. " " .. tostring(e - s))
+        local j = s
+        while j < e do
+            table.insert(an.lines, "  NSM " .. sd_at(an.nsm_name, j) .. " " .. tostring(P.id_at(an.nsm_fid, j) - 1))
+            j += 1
+        end
+        ns += 1
+    end
+    local ne = #an.enum_name
+    table.insert(an.lines, "enums " .. tostring(ne))
+    local en = 1
+    while en <= ne do
+        local s = P.id_at(an.enum_v_start, en)
+        local e = P.id_at(an.enum_v_end, en)
+        table.insert(an.lines, "ENUM " .. sd_at(an.enum_name, en) .. " " .. tostring(e - s))
+        local j = s
+        while j < e do
+            table.insert(an.lines, "  VAR " .. sd_at(an.enum_var, j))
+            j += 1
+        end
+        en += 1
+    end
+end
+
+-- Build the stable TYPES dump into an.tlines (docs/USAGE.md): the
+-- type table sorted by span key, the resolution rows verbatim, and
+-- the function/global tables with their types. The namespace/enum
+-- sections are resolve-stable's (no types attach to them).
+function types_lines(an, p)
+    an.tlines = { }
+    local n = tt_count(an)
+    table.insert(an.tlines, "types " .. tostring(n))
+    local idx = ty_sorted(an)
+    local i = 1
+    while i <= n do
+        local r = P.id_at(idx, i)
+        table.insert(an.tlines, "TY " .. tostring(P.id_at(an.tt_file, r)) .. " " .. tostring(P.id_at(an.tt_lo, r)) .. " " .. tostring(P.id_at(an.tt_hi, r)) .. " " .. TY.ty_show(an.t, P.id_at(an.tt_ty, r)))
+        i += 1
+    end
+    emit_res_rows(an, an.tlines)
+    local nf = fn_count(an)
+    table.insert(an.tlines, "funcs " .. tostring(nf))
+    local nloc = #an.loc_owner
+    local fid = 1
+    while fid <= nf do
+        local np = P.id_at(an.fn_nparams, fid)
+        table.insert(an.tlines, "FUNC " .. tostring(fid - 1) .. " " .. tostring(P.id_at(an.fn_lo, fid)) .. " " .. tostring(P.id_at(an.fn_hi, fid)) .. " " .. sd_at(an.fn_name, fid) .. " " .. tostring(np) .. " " .. TY.ty_show(an.t, P.id_at(an.fn_ret, fid)))
+        local r = 1
+        while r <= nloc do
+            if P.id_at(an.loc_owner, r) == fid and P.id_at(an.loc_dead, r) == 0 then
+                table.insert(an.tlines, "  LOC " .. tostring(P.id_at(an.loc_idx, r)) .. " " .. tostring(P.id_at(an.loc_lo, r)) .. " " .. tostring(P.id_at(an.loc_hi, r)) .. " " .. tostring(P.id_at(an.loc_param, r)) .. " " .. sd_at(an.loc_name, r) .. " " .. TY.ty_show(an.t, P.id_at(an.loc_ty, r)))
+            end
+            r += 1
+        end
+        fid += 1
+    end
+    local ng = glob_count(an)
+    table.insert(an.tlines, "globals " .. tostring(ng))
+    local g = 1
+    while g <= ng do
+        table.insert(an.tlines, "GLOBAL " .. tostring(g - 1) .. " " .. tostring(P.id_at(an.glob_lo, g)) .. " " .. tostring(P.id_at(an.glob_hi, g)) .. " " .. sd_at(an.glob_name, g) .. " " .. TY.ty_show(an.t, P.id_at(an.glob_ty, g)))
+        g += 1
+    end
+end
+
+-- The --show-modes dump (4f): `ir check --show-modes`'s print_modes,
+-- byte for byte. Rust skips a function whose param_modes are empty
+-- while its params are not (never-analyzed functions — dead code here,
+-- every function is analyzed, but ported literally); a ZERO-param
+-- function prints its header plus an EMPTY line (println's trailing
+-- \n over the empty params join).
+function modes_lines(an)
+    an.mlines = { }
+    table.insert(an.mlines, "inferred parameter modes:")
+    local nf = fn_count(an)
+    local fid = 1
+    while fid <= nf do
+        local np = P.id_at(an.fn_nparams, fid)
+        local start = P.id_at(an.fnm_start, fid)
+        if not (start == 0 and np > 0) then
+            table.insert(an.mlines, "  " .. sd_at(an.fn_name, fid) .. ":")
+            local pids = fn_params_of(an, fid)
+            local i = 1
+            while i <= np do
+                local prow = P.id_at(pids, i)
+                local m = MODE_READ
+                if start > 0 then
+                    m = P.id_at(an.fnm_mode, start + i - 1)
+                end
+                table.insert(an.mlines, "  " .. sd_at(an.loc_name, prow) .. ": " .. mode_name(m))
+                i += 1
+            end
+            if np == 0 then
+                table.insert(an.mlines, "")
+            end
+        end
+        fid += 1
+    end
+end
+
+-- Count funnel + accessor (the driver's print loop).
+function mline_count(an): int
+    return #an.mlines
+end
+
+function mline_at(an, i: int): string
+    local v = an.mlines[i]
+    if v ~= nil then
+        return v
+    end
+    return ""
+end

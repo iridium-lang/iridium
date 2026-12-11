@@ -94,15 +94,20 @@ pub fn format_slots(fmt: &str, args: &[String]) -> Result<String, String> {
 }
 
 /// Checked 1-based inclusive slice over code points (string.sub
-/// semantics: clamping like Lua's, never a panic).
-fn cps_sub(s: &[char], from: i64, to: Option<i64>) -> String {
-    let n = s.len() as i64;
+/// semantics: clamping like Lua's, never a panic). Walks the
+/// iterator — no Vec<char> of the whole string per call (the
+/// self-hosted lexer slices every token out of its source).
+fn cps_sub(s: &str, from: i64, to: Option<i64>) -> String {
+    let n = s.chars().count() as i64;
     let from = from.clamp(1, n + 1);
     let to = to.unwrap_or(n).clamp(from - 1, n);
     if from > to {
         return String::new();
     }
-    s[(from - 1) as usize..to as usize].iter().collect()
+    s.chars()
+        .skip((from - 1) as usize)
+        .take((to - from + 1) as usize)
+        .collect()
 }
 
 /// Total-order comparison for `table.sort`: ints/floats numerically,
@@ -166,6 +171,13 @@ pub fn call_std<H: StdHost>(h: &H, f: StdFn, argv: &[H::Val]) -> Result<H::Val, 
             let s = want_str(0)?;
             Ok(h.mk_int(s.chars().count() as i64))
         }
+        // Stage 0: the lexer's view of a source file — one int per
+        // Unicode code point, computed once, O(n)
+        StringCodepoints => {
+            let s = want_str(0)?;
+            let items: Vec<H::Val> = s.chars().map(|c| h.mk_int(c as u32 as i64)).collect();
+            Ok(h.mk_array(items))
+        }
         StringSub => {
             let s = want_str(0)?;
             let from = want_int(1)?;
@@ -181,8 +193,7 @@ pub fn call_std<H: StdHost>(h: &H, f: StdFn, argv: &[H::Val]) -> Result<H::Val, 
                 }
                 None => None,
             };
-            let cs: Vec<char> = s.chars().collect();
-            Ok(h.mk_str(cps_sub(&cs, from, to)))
+            Ok(h.mk_str(cps_sub(&s, from, to)))
         }
         StringUpper => {
             let s = want_str(0)?;
@@ -209,9 +220,10 @@ pub fn call_std<H: StdHost>(h: &H, f: StdFn, argv: &[H::Val]) -> Result<H::Val, 
             if pat.is_empty() {
                 return Ok(h.mk_int(1));
             }
-            // code-point index of the first match
-            let hay: Vec<char> = s.chars().collect();
+            // code-point index of the first match (only the needle
+            // is collected; the haystack walks in place)
             let needle: Vec<char> = pat.chars().collect();
+            let hay: Vec<char> = s.chars().collect();
             if needle.len() > hay.len() {
                 return Ok(h.mk_int(0));
             }
@@ -230,14 +242,13 @@ pub fn call_std<H: StdHost>(h: &H, f: StdFn, argv: &[H::Val]) -> Result<H::Val, 
         StringByte => {
             let s = want_str(0)?;
             let i = want_int(1)?;
-            let cs: Vec<char> = s.chars().collect();
-            let n = cs.len() as i64;
+            let n = s.chars().count() as i64;
             if i < 1 || i > n {
                 return Err(format!(
                     "index {i} is out of range (this string has {n} character(s))"
                 ));
             }
-            let cp = cs[(i - 1) as usize] as u32;
+            let cp = s.chars().nth((i - 1) as usize).unwrap_or('\0') as u32;
             if cp > 0x10FFFF || (0xD800..=0xDFFF).contains(&cp) {
                 return Err("not a valid code point".to_string());
             }
@@ -427,6 +438,107 @@ pub fn call_std<H: StdHost>(h: &H, f: StdFn, argv: &[H::Val]) -> Result<H::Val, 
         // map/filter are higher-order: hosts provide them (they need
         // to call back into Iridium functions)
         TableMap | TableFilter => Err("internal: map/filter are host-provided".to_string()),
+        // ---------- io (Stage 0 bootstrap surface) ----------
+        // Errors are values, not panics: read_file yields nil so the
+        // caller decides what to do (SPEC §13 io).
+        IoReadFile => {
+            let path = want_str(0)?;
+            match std::fs::read_to_string(&path) {
+                Ok(s) => Ok(h.mk_str(s)),
+                // any failure (missing, permission, directory,
+                // not UTF-8, ...) is nil — no panic path
+                Err(_) => Ok(h.mk_nil()),
+            }
+        }
+        IoWriteFile => {
+            let path = want_str(0)?;
+            let text = want_str(1)?;
+            // create-or-truncate, UTF-8; success is a bool so the
+            // caller can branch without a panic path
+            Ok(h.mk_bool(std::fs::write(&path, text.as_bytes()).is_ok()))
+        }
+        IoStderr => {
+            let text = want_str(0)?;
+            // raw write: NO newline is appended — the caller controls
+            // formatting (documented SPEC §13 io)
+            eprint!("{text}");
+            Ok(h.mk_nil())
+        }
+        // os.args/os.exit are host state (process arguments, exit
+        // unwinding) — each tier special-cases them before
+        // dispatching here. Reaching this arm is a wiring bug.
+        OsArgs | OsExit => Err("internal: os functions are host-provided".to_string()),
+        // ---------- os (Stage 5, process services) ----------
+        // These need no host state, so they live HERE — one
+        // implementation shared by every tier (tree, MIR, native),
+        // which is what makes them byte-identical everywhere.
+        // os.run(cmd, args): spawn cmd with the argv array (NEVER a
+        // shell string — no injection surface by construction; PATH
+        // lookup like std::process). stdio is inherited: the child
+        // writes to the parent's stdout/stderr directly. Errors are
+        // values: nil when the child could not be spawned at all
+        // (ENOENT, EACCES, ...); the exit code (int) on normal
+        // termination; 128 + signal when the child died by signal.
+        OsRun => {
+            let cmd = want_str(0)?;
+            let arr = want_arr(1)?;
+            let items = h.as_array(arr).unwrap_or_default();
+            let mut argv: Vec<String> = Vec::with_capacity(items.len());
+            for (i, v) in items.iter().enumerate() {
+                match h.as_str(v) {
+                    Some(s) => argv.push(s),
+                    None => {
+                        return Err(format!(
+                            "argument 2 must be an array of strings (element {} is not a string)",
+                            i + 1
+                        ))
+                    }
+                }
+            }
+            // flush the parent's buffered stdout so the child's
+            // inherited-stdio output lands AFTER what the parent has
+            // already printed (print flushes per line on every tier,
+            // so this is belt-and-braces, but it keeps the ordering
+            // guarantee in one place)
+            {
+                use std::io::Write;
+                let _ = std::io::stdout().flush();
+            }
+            match std::process::Command::new(&cmd).args(&argv).status() {
+                Ok(st) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::process::ExitStatusExt;
+                        if let Some(sig) = st.signal() {
+                            return Ok(h.mk_int(128 + sig as i64));
+                        }
+                    }
+                    Ok(h.mk_int(st.code().unwrap_or(0) as i64))
+                }
+                // any spawn failure (ENOENT, EACCES, not executable)
+                // is nil — the caller decides what to do
+                Err(_) => Ok(h.mk_nil()),
+            }
+        }
+        // os.getenv(name): the environment variable, nil when unset
+        // (or not valid UTF-8 — indistinguishable, like io.read_file's
+        // any-error-is-nil)
+        OsGetenv => {
+            let name = want_str(0)?;
+            match std::env::var(&name) {
+                Ok(v) => Ok(h.mk_str(v)),
+                Err(_) => Ok(h.mk_nil()),
+            }
+        }
+        // os.getpid(): the process id (unique temp names)
+        OsGetpid => Ok(h.mk_int(std::process::id() as i64)),
+        // os.remove(path): unlink the file; false on any failure
+        // (missing, permission, a directory — directories are not
+        // supported). io.write_file's errors-as-values style.
+        OsRemove => {
+            let path = want_str(0)?;
+            Ok(h.mk_bool(std::fs::remove_file(&path).is_ok()))
+        }
     }
 }
 

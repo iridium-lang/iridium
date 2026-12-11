@@ -1,0 +1,56 @@
+-- lex-driver.ir — Stage 2 differential driver for compiler/lexer.ir.
+--
+--   usage: lex-driver FILE
+--
+-- Reads FILE (from os.args), lexes it with compiler/lexer.ir, prints
+-- the stable token dump to stdout (one line per token — exactly the
+-- format `ir lex` produces; see ir-lexer's dump module and
+-- docs/USAGE.md), renders lexical diagnostics to stderr through
+-- compiler/diag.ir's renderer, and exits 1 when any diagnostic was
+-- produced, 0 otherwise. os.exit avoids the exit-time leak report on
+-- the native tier.
+--
+-- The Rust test (crates/ir-driver/tests/stage2.rs) runs `ir lex` and
+-- this driver over the same files and requires byte-identical
+-- stdout, stderr and exit codes, on the tree interpreter, the MIR
+-- interpreter and a native build.
+--
+-- Divergence from `ir lex` (never reached through the harness, which
+-- only feeds readable files): an unreadable file prints
+-- "error: cannot read <path>" without the OS error detail the Rust
+-- CLI appends, and exits 2.
+
+local lex = require("./compiler/lexer")
+local span = require("./compiler/span")
+local diag = require("./compiler/diag")
+
+local args = os.args()
+local path = args[1]
+if path == nil then
+    io.stderr("usage: lex-driver FILE\n")
+    os.exit(2)
+end
+local src = io.read_file(path)
+if src == nil then
+    io.stderr("error: cannot read " .. path .. "\n")
+    os.exit(2)
+end
+
+-- one SourceMap, one file: diagnostics render with the path exactly
+-- as given (like the CLI's sm.load)
+local sm = span.smap_new()
+local id = span.smap_load(sm, path, src)
+local res = lex.tokenize(id, src)
+
+local i = 1
+while i <= #res.kinds do
+    print(lex.stable_line(res, i))
+    i += 1
+end
+
+local diags = lex.make_diags(res)
+if #diags > 0 then
+    io.stderr(diag.render_all(diags, sm))
+    os.exit(1)
+end
+os.exit(0)

@@ -1,0 +1,13 @@
+-- require + module exports through the C tier: the emitter's site
+-- table carries the module's file id; module-file spans render
+-- WITHOUT snippets (the native tier's module-source wart — both
+-- tiers skip unknown file ids), main-file spans render normally.
+local U = require("./modutil")
+print(U.double(21))
+local r = U.make("x")
+print(r.tag, r.n)
+local total = 0
+for k, v in ipairs(U.M) do
+    total += v
+end
+print("sum", total)

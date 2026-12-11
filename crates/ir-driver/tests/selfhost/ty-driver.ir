@@ -1,0 +1,211 @@
+-- ty-driver.ir — Stage 4 (slice 4b) golden driver for compiler/ty.ir,
+-- the self-hosted type arena.
+--
+--   usage: ty-driver            (no arguments)
+--
+-- Builds a fixed battery of types and prints one line per case:
+--
+--   kind LABEL N        the constructed type's kind id (the pin table)
+--   show LABEL TEXT     ty_show
+--   eq A B 0|1          structural equality (Rust's derived PartialEq)
+--   unify A B TEXT|none  ty_unify (0 prints "none")
+--   copy LABEL 0|1      ty_is_copy
+--
+-- The Rust test (crates/ir-driver/tests/stage4.rs,
+-- ty_arena_matches_rust) computes the SAME lines from ir_hir::Ty
+-- directly — constructing the equivalent types via the Rust API — so
+-- the golden is derived from the Rust enum, not hand-written. The
+-- exhaustive match in that test pins the kind numbering to the Ty
+-- variants; adding a variant fails its compile until compiler/ty.ir's
+-- table is updated.
+--
+-- Labels (the same names the Rust side builds):
+--   int float bool str nil unknown
+--   optint (int?)          optoptint (int??)
+--   arrint (int[])         arrstr (string[])      arroptint (int?[])
+--   optarrint (int[]?)     optrec (rec?)
+--   rec1 { a: int }
+--   rec2 { a: int, b: string }
+--   rec2swapped { b: string, a: int }   (inserted in the other order)
+--   rec3 { a: int, b: int }
+--   rec4 { a: int? }
+--   rec5 { z: unknown }
+--   recnest { inner: { a: int }, n: int }
+--   func0 func1           (function ids 0 and 1)
+--   color shape           (enum type names Color / Shape)
+--   recdup { a: int } built by inserting a twice, second time float
+--                         (BTreeMap overwrite -> { a: float })
+
+local TY = require("./compiler/ty")
+
+local t = TY.new_types()
+
+local labels: string[] = { }
+local ids: int[] = { }
+
+function def(name: string, id: int)
+    table.insert(labels, name)
+    table.insert(ids, id)
+end
+
+function id_of(name: string): int
+    local i = 1
+    local n = #labels
+    while i <= n do
+        if TY.sd_at(labels, i) == name then
+            return TY.id_at(ids, i)
+        end
+        i += 1
+    end
+    return 0
+end
+
+function sd_at(xs: string[], i: int): string
+    local v = xs[i]
+    if v ~= nil then
+        return v
+    end
+    return ""
+end
+
+function id_at(xs: int[], i: int): int
+    local v = xs[i]
+    if v ~= nil then
+        return v
+    end
+    return 0
+end
+
+-- the battery -------------------------------------------------------------
+
+def("int", TY.T_INT)
+def("float", TY.T_FLOAT)
+def("bool", TY.T_BOOL)
+def("str", TY.T_STR)
+def("nil", TY.T_NIL)
+def("unknown", TY.T_UNKNOWN)
+
+local optint = TY.ty_opt(t, TY.T_INT)
+def("optint", optint)
+def("optoptint", TY.ty_opt(t, optint))
+
+local arrint = TY.ty_array(t, TY.T_INT)
+def("arrint", arrint)
+def("arrstr", TY.ty_array(t, TY.T_STR))
+def("arroptint", TY.ty_array(t, optint))
+def("optarrint", TY.ty_opt(t, arrint))
+
+local rec1 = TY.ty_record(t)
+TY.ty_record_field(t, rec1, "a", TY.T_INT)
+def("rec1", rec1)
+
+local rec2 = TY.ty_record(t)
+TY.ty_record_field(t, rec2, "a", TY.T_INT)
+TY.ty_record_field(t, rec2, "b", TY.T_STR)
+def("rec2", rec2)
+
+-- same map as rec2, inserted in reverse order: equal, and show must
+-- still print a-then-b (name-sorted chains)
+local rec2swapped = TY.ty_record(t)
+TY.ty_record_field(t, rec2swapped, "b", TY.T_STR)
+TY.ty_record_field(t, rec2swapped, "a", TY.T_INT)
+def("rec2swapped", rec2swapped)
+
+local rec3 = TY.ty_record(t)
+TY.ty_record_field(t, rec3, "a", TY.T_INT)
+TY.ty_record_field(t, rec3, "b", TY.T_INT)
+def("rec3", rec3)
+
+local rec4 = TY.ty_record(t)
+TY.ty_record_field(t, rec4, "a", optint)
+def("rec4", rec4)
+
+local rec5 = TY.ty_record(t)
+TY.ty_record_field(t, rec5, "z", TY.T_UNKNOWN)
+def("rec5", rec5)
+
+local recnest = TY.ty_record(t)
+TY.ty_record_field(t, recnest, "inner", rec1)
+TY.ty_record_field(t, recnest, "n", TY.T_INT)
+def("recnest", recnest)
+
+local optrec = TY.ty_opt(t, rec2)
+def("optrec", optrec)
+
+def("func0", TY.ty_func(t, 0))
+def("func1", TY.ty_func(t, 1))
+
+def("color", TY.ty_enum(t, "Color"))
+def("shape", TY.ty_enum(t, "Shape"))
+
+-- duplicate field insert: the second insert OVERWRITES (BTreeMap)
+local recdup = TY.ty_record(t)
+TY.ty_record_field(t, recdup, "a", TY.T_INT)
+TY.ty_record_field(t, recdup, "a", TY.T_FLOAT)
+def("recdup", recdup)
+
+-- the output ---------------------------------------------------------------
+
+local i = 1
+local n = #labels
+while i <= n do
+    local name = sd_at(labels, i)
+    print("kind " .. name .. " " .. tostring(TY.ty_kind_of(t, id_at(ids, i))))
+    print("show " .. name .. " " .. TY.ty_show(t, id_at(ids, i)))
+    print("copy " .. name .. " " .. tostring(TY.ty_is_copy(t, id_at(ids, i))))
+    i += 1
+end
+
+local eq_pairs: string[] = {
+    "int int", "int float", "float float",
+    "str str", "nil nil", "unknown unknown", "unknown int",
+    "optint optint", "optint int", "optint optoptint",
+    "arrint arrint", "arrint arrstr", "arroptint arroptint",
+    "rec1 rec1", "rec1 rec2", "rec2 rec2swapped", "rec2 rec3",
+    "rec2 rec4", "recnest recnest", "recnest rec2",
+    "func0 func0", "func0 func1",
+    "color color", "color shape", "color str",
+    "recdup rec1", "recdup recdup",
+}
+i = 1
+n = #eq_pairs
+while i <= n do
+    local both = sd_at(eq_pairs, i)
+    local sp = string.find(both, " ")
+    local an = string.sub(both, 1, sp - 1)
+    local bn = string.sub(both, sp + 1)
+    print("eq " .. an .. " " .. bn .. " " .. tostring(TY.ty_eq(t, id_of(an), id_of(bn))))
+    i += 1
+end
+
+local unify_pairs: string[] = {
+    "int int", "int float", "unknown int", "int unknown", "unknown unknown",
+    "nil optint", "optint nil", "nil int",
+    "optint optint", "int optint", "optint float", "optint optoptint",
+    "optrec rec2", "rec2 optrec", "optrec rec1",
+    "rec1 rec1", "rec1 rec2", "rec2 rec2swapped", "rec2 rec3", "rec2 rec4",
+    "rec4 optint",
+    "rec5 rec1", "rec1 rec5",
+    "arrint arrint", "arrint arrstr", "arroptint arrint",
+    "func0 func0", "func0 func1", "func0 int",
+    "color color", "color shape", "color int",
+    "recdup recdup",
+    "str str", "str int",
+}
+i = 1
+n = #unify_pairs
+while i <= n do
+    local both = sd_at(unify_pairs, i)
+    local sp = string.find(both, " ")
+    local an = string.sub(both, 1, sp - 1)
+    local bn = string.sub(both, sp + 1)
+    local u = TY.ty_unify(t, id_of(an), id_of(bn))
+    local text = "none"
+    if u ~= 0 then
+        text = TY.ty_show(t, u)
+    end
+    print("unify " .. an .. " " .. bn .. " " .. text)
+    i += 1
+end
+
+os.exit(0)

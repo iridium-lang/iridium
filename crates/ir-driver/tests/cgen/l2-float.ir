@@ -1,0 +1,15 @@
+print(0.1 + 0.2)
+print(1.0 / 3.0)
+print(1.5 * 2.0)
+print(7.0 - 0.25)
+print(2.0 ^ 0.5)
+print(1.0 / 0.0)
+print(-1.0 / 0.0)
+print(0.1 + 0.2 == 0.3)
+print(3.5e-8 * 2.0)
+print(1e300 * 1e300)
+local x = 2.25
+local y = 0.75
+print(x + y, x - y, x * y, x / y, x ^ y)
+print(0.0 == -0.0)
+print(7.0 // 2.0, 7.0 % 2.0)

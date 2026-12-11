@@ -1,0 +1,42 @@
+-- Nested and/or chains: the MIR lowering used to eagerly lower the
+-- operands of `and`/`or` and then lower them AGAIN inside the
+-- short-circuit lowering, and re-sealed a stale block afterwards —
+-- nested chains scrambled the CFG (statements lost, joins keeping
+-- their self-loop placeholder) and the MIR/native tiers answered
+-- wrong where the tree tier was right. Fixed in Stage 2 prep; this
+-- case pins every nesting shape on all three tiers.
+
+function ident_start(cp: int): bool
+    return cp == 95 or (cp >= 65 and cp <= 90) or (cp >= 97 and cp <= 122)
+end
+
+function both_digits(a: int, b: int): bool
+    return (a >= 48 and a <= 57) and (b >= 48 and b <= 57)
+end
+
+function mixed(a: int, b: int): bool
+    return (a == 1 or b == 2) and (a ~= 3 or b ~= 4)
+end
+
+-- or of ands, ands of ors, three deep
+local ok = 0
+if ident_start(108) then
+    ok += 1
+end
+if not ident_start(64) then
+    ok += 1
+end
+if both_digits(50, 57) and not both_digits(50, 97) then
+    ok += 1
+end
+if mixed(1, 9) and mixed(5, 2) and not mixed(3, 4) then
+    ok += 1
+end
+local i = 0
+while i < 3 and ident_start(105 + i) do
+    i += 1
+end
+if i == 3 then
+    ok += 1
+end
+print(tostring(ok))

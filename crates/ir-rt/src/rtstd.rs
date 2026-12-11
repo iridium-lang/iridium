@@ -203,6 +203,65 @@ pub extern "C" fn irrt_std(
         unsafe { *out = v };
         return;
     }
+    // os.args (Stage 0): the program arguments of the running
+    // executable — argv[1..]; argv[0] (the program name) is excluded,
+    // matching `ir run f.ir -- a b` on the interpreter tiers.
+    if matches!(f, StdFn::OsArgs) {
+        let items: Vec<Val> = std::env::args()
+            .skip(1)
+            .map(|a| RtHost.mk_str(a))
+            .collect();
+        // array_from_vec takes ownership of the fresh (refs=1) string
+        // Vals — no extra clones, so nothing leaks
+        let arr = crate::array_from_vec(items);
+        unsafe {
+            *out = Val {
+                tag: crate::TAG_ARRAY,
+                pad: [0; 7],
+                payload: arr as u64,
+            };
+        }
+        return;
+    }
+    // os.exit (Stage 0): never returns. Flush stdout (print output),
+    // then terminate immediately. Leak tracking does NOT run — an
+    // explicit exit is not a leak (documented SPEC §13 os).
+    if matches!(f, StdFn::OsExit) {
+        let code = match args.first() {
+            Some(v) if v.tag == crate::TAG_INT => v.as_int() as i32,
+            _ => {
+                crate::rt_std_panic(
+                    &f.full_name(),
+                    "the exit code must be an int",
+                    site,
+                );
+            }
+        };
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        std::process::exit(code);
+    }
+    // The indexed string ops take a native fast path through the
+    // string's code-point index (ir-rt's IrCpIndex): the generic
+    // path goes through StdHost::as_str, which CLONES the whole
+    // string, and stdexec's slice/byte re-decode it on top — a
+    // per-call cost proportional to the WHOLE string. The
+    // self-hosted lexer slices every token out of its source, so
+    // that was quadratic. Semantics below mirror stdexec exactly
+    // (the three-tier differential pins them byte for byte):
+    // clamping, the arg-3 empty-string convention, and the error
+    // text all match call_std's arms.
+    if let Some(v) = string_fast_path(f, &args) {
+        match v {
+            Ok(v) => unsafe {
+                *out = v;
+            },
+            Err(msg) => {
+                crate::rt_std_panic(&f.full_name(), &msg, site);
+            }
+        }
+        return;
+    }
     match stdexec::call_std(&RtHost, f, &args) {
         Ok(v) => unsafe {
             *out = v;
@@ -210,6 +269,97 @@ pub extern "C" fn irrt_std(
         Err(msg) => {
             crate::rt_std_panic(&f.full_name(), &msg, site);
         }
+    }
+}
+
+/// Native fast paths for the indexed string ops (see irrt_std).
+/// `None` = not one of the four, or an argument shape the fast
+/// path does not recognize — the caller falls through to the
+/// generic path, which owns every error message, so the two paths
+/// can never disagree on diagnostics.
+fn string_fast_path(f: StdFn, args: &[Val]) -> Option<Result<Val, String>> {
+    use crate::{array_from_vec, ensure_cpidx, str_new, Val, TAG_INT, TAG_STR};
+    use ir_hir::stdfn::StdFn::*;
+    let str_arg = |i: usize| -> Option<*mut crate::IrStr> {
+        let v = args.get(i)?;
+        if v.tag == TAG_STR {
+            Some(v.str_ptr())
+        } else {
+            None
+        }
+    };
+    let int_arg = |i: usize| -> Option<i64> {
+        let v = args.get(i)?;
+        if v.tag == TAG_INT {
+            Some(v.as_int())
+        } else {
+            None
+        }
+    };
+    match f {
+        StringLen => {
+            let p = str_arg(0)?;
+            let idx = unsafe { &*ensure_cpidx(p) };
+            Some(Ok(Val::int(idx.n as i64)))
+        }
+        StringCodepoints => {
+            let p = str_arg(0)?;
+            let text = crate::str_ref(p);
+            let items: Vec<Val> =
+                text.chars().map(|c| Val::int(c as u32 as i64)).collect();
+            let arr = array_from_vec(items);
+            Some(Ok(Val {
+                tag: crate::TAG_ARRAY,
+                pad: [0; 7],
+                payload: arr as u64,
+            }))
+        }
+        StringSub => {
+            let p = str_arg(0)?;
+            let from = int_arg(1)?;
+            // arg 3: absent or the empty string means "to the end";
+            // any other non-int shape falls back to the generic path
+            // (its error)
+            let to: Option<i64> = match args.get(2) {
+                None => None,
+                Some(v) if v.tag == TAG_INT => Some(v.as_int()),
+                Some(v) => {
+                    if v.tag == TAG_STR && crate::str_ref(v.str_ptr()).is_empty() {
+                        None
+                    } else {
+                        return None;
+                    }
+                }
+            };
+            let idx = unsafe { &*ensure_cpidx(p) };
+            let n = idx.n as i64;
+            let from = from.clamp(1, n + 1);
+            let to = to.unwrap_or(n).clamp(from - 1, n);
+            if from > to {
+                return Some(Ok(Val::from_str_ptr(str_new(""))));
+            }
+            let lo = idx.offs[(from - 1) as usize] as usize;
+            let hi = idx.offs[to as usize] as usize;
+            let text = crate::str_ref(p);
+            Some(Ok(Val::from_str_ptr(str_new(&text[lo..hi]))))
+        }
+        StringByte => {
+            let p = str_arg(0)?;
+            let i = int_arg(1)?;
+            let idx = unsafe { &*ensure_cpidx(p) };
+            let n = idx.n as i64;
+            if i < 1 || i > n {
+                return Some(Err(format!(
+                    "index {i} is out of range (this string has {n} character(s))"
+                )));
+            }
+            let lo = idx.offs[(i - 1) as usize] as usize;
+            let hi = idx.offs[i as usize] as usize;
+            let text = crate::str_ref(p);
+            let cp = text[lo..hi].chars().next().unwrap_or('\0') as u32;
+            Some(Ok(Val::int(cp as i64)))
+        }
+        _ => None,
     }
 }
 

@@ -1,0 +1,53 @@
+-- stage1-token.ir — Stage 1 golden driver for compiler/token.ir.
+--
+-- Prints one row per token kind (1..EOF): kind name, kind number,
+-- source text and describe() phrase, joined by U+001F (unit
+-- separator, so the fields cannot collide with content), then the
+-- kind count. The Rust test (crates/ir-driver/tests/stage1.rs) has
+-- an exhaustive match over ir-lexer's Tok enum pinning every kind's
+-- number, name, text and describe, and compares the whole output
+-- byte for byte on all three tiers.
+
+local T = require("./compiler/token")
+
+local k = 1
+while k <= T.EOF do
+    print(
+        T.kind_name(k) ..
+        "\u{1f}" .. tostring(k) ..
+        "\u{1f}" .. T.text(k) ..
+        "\u{1f}" .. T.describe(k, "x")
+    )
+    k += 1
+end
+print("count=" .. tostring(T.EOF))
+-- pin every kind CONSTANT to the name tables: if a constant's value
+-- drifts from the arrays above, this line changes
+print(
+    "pins=" ..
+    T.kind_name(T.INT) .. T.kind_name(T.FLOAT) .. T.kind_name(T.STR) ..
+    T.kind_name(T.TRUE) .. T.kind_name(T.FALSE) .. T.kind_name(T.NIL) ..
+    T.kind_name(T.IDENT) ..
+    T.kind_name(T.AND) .. T.kind_name(T.BREAK) .. T.kind_name(T.DO) ..
+    T.kind_name(T.ELSE) .. T.kind_name(T.ELSEIF) .. T.kind_name(T.END) ..
+    T.kind_name(T.FOR) .. T.kind_name(T.FUNCTION) .. T.kind_name(T.IF) ..
+    T.kind_name(T.IN) .. T.kind_name(T.LOCAL) .. T.kind_name(T.NOT) ..
+    T.kind_name(T.OR) .. T.kind_name(T.REPEAT) .. T.kind_name(T.RETURN) ..
+    T.kind_name(T.THEN) .. T.kind_name(T.UNTIL) .. T.kind_name(T.WHILE) ..
+    T.kind_name(T.PLUS) .. T.kind_name(T.MINUS) .. T.kind_name(T.STAR) ..
+    T.kind_name(T.SLASH) .. T.kind_name(T.PERCENT) .. T.kind_name(T.CARET) ..
+    T.kind_name(T.DOUBLE_SLASH) .. T.kind_name(T.EQ_EQ) .. T.kind_name(T.NOT_EQ) ..
+    T.kind_name(T.LT) .. T.kind_name(T.GT) .. T.kind_name(T.LE) ..
+    T.kind_name(T.GE) .. T.kind_name(T.ASSIGN) ..
+    T.kind_name(T.PLUS_EQ) .. T.kind_name(T.MINUS_EQ) .. T.kind_name(T.STAR_EQ) ..
+    T.kind_name(T.SLASH_EQ) .. T.kind_name(T.PERCENT_EQ) ..
+    T.kind_name(T.CONCAT_EQ) .. T.kind_name(T.DOT_DOT) ..
+    T.kind_name(T.HASH) ..
+    T.kind_name(T.LPAREN) .. T.kind_name(T.RPAREN) ..
+    T.kind_name(T.LBRACE) .. T.kind_name(T.RBRACE) ..
+    T.kind_name(T.LBRACKET) .. T.kind_name(T.RBRACKET) ..
+    T.kind_name(T.COMMA) .. T.kind_name(T.SEMICOLON) .. T.kind_name(T.COLON) ..
+    T.kind_name(T.DOT) .. T.kind_name(T.PIPE) .. T.kind_name(T.QUESTION) ..
+    T.kind_name(T.NEWLINE) .. T.kind_name(T.EOF)
+)
+os.exit(0)

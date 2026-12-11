@@ -1,0 +1,1001 @@
+-- compiler/modules.ir — Stage 4 self-hosted port of the driver's
+-- module expansion (crates/ir-driver/src/modules.rs), slice 4a.
+--
+-- A file is a module; everything at its top level is exported unless
+-- declared `local`. `require("./util")` is rewritten BEFORE analysis:
+--
+--   1. resolve the path against the requiring file's directory,
+--      lexically normalize it (no filesystem access for the ".."
+--      walk — `..` past the root is dropped, like Rust's components),
+--      and append `.ir` when the file name has no extension;
+--   2. load + lex + parse it into its OWN parser record (memoized by
+--      canonical path: the first require inlines, later requires reuse
+--      the same renamed globals — one module instance, diamond-safe);
+--      a load stack detects cycles (IR0102);
+--   3. recursively expand the module's own requires (its replacement
+--      tables are built in ITS arena);
+--   4. collect the exports (top-level assignment targets and plain
+--      `function name()` declarations, first occurrence wins, sorted),
+--      rename every reference under a fresh `mod<n>_` prefix, and
+--      graft the module's whole arena into the using chunk's arena
+--      (child ids remapped by the base offset, file ids carried in
+--      nfiles);
+--   5. replace the require CALL node IN PLACE with a table literal of
+--      the exports: field names reuse the module's declaration spans,
+--      and the synthesized value Variables get one-byte spans one
+--      past the module source's END — one per export, indexed, so
+--      they cannot collide with any real node (resolutions are keyed
+--      by (file, lo, hi)).
+--
+-- The inlined module statements are prepended to the ROOT chunk in
+-- dependency order (a module's own requires inline before it), like
+-- Rust's reversed insert(0) loop.
+--
+-- Divergence, documented: a module that fails to LOAD renders the
+-- OS error text; io.read_file returns only nil, so this port hardcodes
+-- the ENOENT spelling ("No such file or directory (os error 2)") —
+-- the only load failure the corpus exercises. Other io errors
+-- (permissions, ...) would render that same text instead of the OS's
+-- message for that errno.
+--
+-- Phase 1 discipline as everywhere: typed funnels for array reads, no
+-- top-level record field extraction, all state through the loader
+-- record.
+
+local P = require("./parser")
+local A = require("./ast")
+local diag = require("./diag")
+local span = require("./span")
+
+function id_at(ids: int[], i: int): int
+    local v = ids[i]
+    if v ~= nil then
+        return v
+    end
+    return 0
+end
+
+function sd_at(xs: string[], i: int): string
+    local v = xs[i]
+    if v ~= nil then
+        return v
+    end
+    return ""
+end
+
+-- ---------------------------------------------------------------------------
+-- Path plumbing (std::path's shapes, POSIX)
+-- ---------------------------------------------------------------------------
+
+-- Path::parent: everything before the last segment; "" when there is
+-- none, "/" for a root-level file.
+function path_parent(p: string): string
+    local i = #p
+    while i >= 1 do
+        local c = string.sub(p, i, i)
+        if c == "/" then
+            if i == 1 then
+                return "/"
+            end
+            return string.sub(p, 1, i - 1)
+        end
+        i -= 1
+    end
+    return ""
+end
+
+-- PathBuf::join for a relative right-hand side: absolute replaces,
+-- an empty base passes through, a trailing separator is not doubled.
+function path_join(base: string, rel: string): string
+    if rel == "" then
+        return base
+    end
+    local first = string.sub(rel, 1, 1)
+    if first == "/" then
+        return rel
+    end
+    if base == "" then
+        return rel
+    end
+    local last = string.sub(base, #base, #base)
+    if last == "/" then
+        return base .. rel
+    end
+    return base .. "/" .. rel
+end
+
+-- Does the file name (last segment) carry an extension? Rust's
+-- extension(): a leading dot is a stem, not an extension; empty, "."
+-- and ".." have no file name at all (set_extension is then a no-op).
+function has_extension(p: string): bool
+    local seg = p
+    local i = #p
+    while i >= 1 do
+        local c = string.sub(p, i, i)
+        if c == "/" then
+            seg = string.sub(p, i + 1)
+            break
+        end
+        i -= 1
+    end
+    if seg == "" or seg == "." or seg == ".." then
+        return true
+    end
+    local j = 2
+    while j <= #seg do
+        local c = string.sub(seg, j, j)
+        if c == "." then
+            return true
+        end
+        j += 1
+    end
+    -- a LEADING dot is a stem: ".hidden" has no extension
+    return false
+end
+
+-- Lexical normalization (Rust's components walk): empty segments and
+-- "." are skipped, ".." pops (a pop past the root is dropped), a
+-- leading "/" is preserved.
+function normalize(p: string): string
+    local stack: string[] = { }
+    local absolute = false
+    if #p >= 1 and string.sub(p, 1, 1) == "/" then
+        absolute = true
+    end
+    local i = 1
+    local n = #p
+    while i <= n do
+        -- collect one segment
+        local j = i
+        while j <= n and string.sub(p, j, j) ~= "/" do
+            j += 1
+        end
+        local seg = string.sub(p, i, j - 1)
+        if seg == ".." then
+            if #stack > 0 then
+                table.remove(stack, #stack)
+            end
+        elseif seg ~= "" and seg ~= "." then
+            table.insert(stack, seg)
+        end
+        i = j + 1
+    end
+    local out = ""
+    if absolute then
+        out = "/"
+    end
+    local k = 1
+    local m = #stack
+    while k <= m do
+        if k > 1 then
+            out = out .. "/"
+        end
+        out = out .. sd_at(stack, k)
+        k += 1
+    end
+    return out
+end
+
+-- ---------------------------------------------------------------------------
+-- The loader record
+-- ---------------------------------------------------------------------------
+
+function new_loader(p, sm, root: string)
+    return {
+        p = p,
+        sm = sm,
+        root = root,
+        -- canonical paths currently being expanded (cycle detection)
+        stack = { },
+        -- the next module id (the mod<n>_ prefix)
+        next_id = 0,
+        -- grafted module statement chains to prepend to the root
+        -- chunk: (head, tail) per module, in inlining order
+        inl_head = { },
+        inl_tail = { },
+        -- memoized modules: canonical path -> the export-table data
+        -- (rebuilt identically at every later require site). Flat
+        -- parallel arrays with per-row ranges — arrays of arrays do
+        -- not survive the record-field boundary.
+        memo_canonical = { },
+        memo_file = { },
+        memo_past_end = { },
+        memo_prefix = { },
+        memo_e_start = { },
+        memo_e_end = { },
+        memo_e_name = { },
+        memo_e_lo = { },
+        memo_e_hi = { },
+    }
+end
+
+-- ---------------------------------------------------------------------------
+-- Grafting: append another record's rows into ours, remapping ids
+-- ---------------------------------------------------------------------------
+
+-- Copy every row of src_p into dst_p with a base offset; child and
+-- sibling links are remapped. Returns the offset (old id -> new id is
+-- old + offset).
+function graft(dst_p, src_p): int
+    local base = #dst_p.nkinds
+    local n = #src_p.nkinds
+    local i = 1
+    while i <= n do
+        table.insert(dst_p.nkinds, id_at(src_p.nkinds, i))
+        table.insert(dst_p.nlos, id_at(src_p.nlos, i))
+        table.insert(dst_p.nhis, id_at(src_p.nhis, i))
+        table.insert(dst_p.nfiles, id_at(src_p.nfiles, i))
+        local a = id_at(src_p.na, i)
+        if a ~= 0 then
+            a += base
+        end
+        table.insert(dst_p.na, a)
+        local b = id_at(src_p.nb, i)
+        if b ~= 0 then
+            b += base
+        end
+        table.insert(dst_p.nb, b)
+        local c = id_at(src_p.nc, i)
+        if c ~= 0 then
+            c += base
+        end
+        table.insert(dst_p.nc, c)
+        local d = id_at(src_p.nd, i)
+        if d ~= 0 then
+            d += base
+        end
+        table.insert(dst_p.nd, d)
+        local e = id_at(src_p.ne, i)
+        if e ~= 0 then
+            e += base
+        end
+        table.insert(dst_p.ne, e)
+        local nx = id_at(src_p.nnext, i)
+        if nx ~= 0 then
+            nx += base
+        end
+        table.insert(dst_p.nnext, nx)
+        table.insert(dst_p.nival, id_at(src_p.nival, i))
+        table.insert(dst_p.nfval, P.fval_of(src_p, i))
+        table.insert(dst_p.nsval, sd_at(src_p.nsval, i))
+        i += 1
+    end
+    return base
+end
+
+-- ---------------------------------------------------------------------------
+-- The rename pass (references to exported names get the prefix)
+-- ---------------------------------------------------------------------------
+
+-- The first rename whose old name matches, or "" (Rust's find).
+function rename_of(olds: string[], news: string[], name: string): string
+    local i = 1
+    local n = #olds
+    while i <= n do
+        if sd_at(olds, i) == name then
+            return sd_at(news, i)
+        end
+        i += 1
+    end
+    return ""
+end
+
+function rename_expr(p, e: int, olds: string[], news: string[])
+    local k = P.kind_of(p, e)
+    if k == A.VAR then
+        local nm = P.child_a(p, e)
+        local new = rename_of(olds, news, P.name_text(p, nm))
+        if new ~= "" then
+            P.set_sval(p, nm, new)
+        end
+    elseif k == A.FIELD then
+        rename_expr(p, P.child_a(p, e), olds, news)
+    elseif k == A.INDEX then
+        rename_expr(p, P.child_a(p, e), olds, news)
+        rename_expr(p, P.child_b(p, e), olds, news)
+    elseif k == A.CALL then
+        rename_expr(p, P.child_a(p, e), olds, news)
+        local a = P.child_b(p, e)
+        while a ~= 0 do
+            rename_expr(p, a, olds, news)
+            a = P.next_of(p, a)
+        end
+    elseif k == A.METHOD_CALL then
+        rename_expr(p, P.child_a(p, e), olds, news)
+        local a = P.child_c(p, e)
+        while a ~= 0 do
+            rename_expr(p, a, olds, news)
+            a = P.next_of(p, a)
+        end
+    elseif k == A.BIN then
+        rename_expr(p, P.child_a(p, e), olds, news)
+        rename_expr(p, P.child_b(p, e), olds, news)
+    elseif k == A.UN then
+        rename_expr(p, P.child_a(p, e), olds, news)
+    elseif k == A.TABLE then
+        local f = P.child_a(p, e)
+        while f ~= 0 do
+            local fk = P.kind_of(p, f)
+            if fk == A.TABLE_NAMED then
+                rename_expr(p, P.child_b(p, f), olds, news)
+            elseif fk == A.TABLE_INDEXED then
+                rename_expr(p, P.child_a(p, f), olds, news)
+                rename_expr(p, P.child_b(p, f), olds, news)
+            elseif fk == A.TABLE_POS then
+                rename_expr(p, P.child_a(p, f), olds, news)
+            end
+            f = P.next_of(p, f)
+        end
+    elseif k == A.FUNCTION then
+        rename_block(p, P.child_c(p, e), olds, news)
+    elseif k == A.IS then
+        rename_expr(p, P.child_a(p, e), olds, news)
+    end
+end
+
+function rename_block(p, block: int, olds: string[], news: string[])
+    local s = P.child_a(p, block)
+    while s ~= 0 do
+        rename_stmt(p, s, olds, news)
+        s = P.next_of(p, s)
+    end
+    local ret = P.child_b(p, block)
+    if ret ~= 0 then
+        local v = P.child_a(p, ret)
+        while v ~= 0 do
+            rename_expr(p, v, olds, news)
+            v = P.next_of(p, v)
+        end
+    end
+end
+
+function rename_stmt(p, s: int, olds: string[], news: string[])
+    local k = P.kind_of(p, s)
+    if k == A.LOCAL then
+        -- declared names shadow renames, but the simplification Rust
+        -- documents holds: rename the inits, never the declared names
+        local e = P.child_b(p, s)
+        while e ~= 0 do
+            rename_expr(p, e, olds, news)
+            e = P.next_of(p, e)
+        end
+    elseif k == A.ASSIGN then
+        local t = P.child_a(p, s)
+        while t ~= 0 do
+            rename_expr(p, t, olds, news)
+            t = P.next_of(p, t)
+        end
+        local v = P.child_b(p, s)
+        while v ~= 0 do
+            rename_expr(p, v, olds, news)
+            v = P.next_of(p, v)
+        end
+    elseif k == A.COMPOUND then
+        rename_expr(p, P.child_a(p, s), olds, news)
+        rename_expr(p, P.child_b(p, s), olds, news)
+    elseif k == A.EXPR_STMT then
+        rename_expr(p, P.child_a(p, s), olds, news)
+    elseif k == A.IF then
+        local arm = P.child_a(p, s)
+        while arm ~= 0 do
+            rename_expr(p, P.child_a(p, arm), olds, news)
+            rename_block(p, P.child_b(p, arm), olds, news)
+            arm = P.next_of(p, arm)
+        end
+        local els = P.child_b(p, s)
+        if els ~= 0 then
+            rename_block(p, els, olds, news)
+        end
+    elseif k == A.WHILE then
+        rename_expr(p, P.child_a(p, s), olds, news)
+        rename_block(p, P.child_b(p, s), olds, news)
+    elseif k == A.REPEAT then
+        rename_block(p, P.child_a(p, s), olds, news)
+        rename_expr(p, P.child_b(p, s), olds, news)
+    elseif k == A.NUM_FOR then
+        rename_expr(p, P.child_b(p, s), olds, news)
+        rename_expr(p, P.child_c(p, s), olds, news)
+        local st = P.child_d(p, s)
+        if st ~= 0 then
+            rename_expr(p, st, olds, news)
+        end
+        rename_block(p, P.child_e(p, s), olds, news)
+    elseif k == A.ITER_FOR then
+        rename_expr(p, P.child_b(p, s), olds, news)
+        rename_block(p, P.child_c(p, s), olds, news)
+    elseif k == A.FUNC_DECL then
+        rename_block(p, P.child_c(p, P.child_b(p, s)), olds, news)
+    elseif k == A.RETURN then
+        local rs = P.child_a(p, s)
+        local v = P.child_a(p, rs)
+        while v ~= 0 do
+            rename_expr(p, v, olds, news)
+            v = P.next_of(p, v)
+        end
+    end
+    -- BREAK / CONTINUE / TYPE_DECL / DROP: nothing
+end
+
+-- ---------------------------------------------------------------------------
+-- The expansion walk
+-- ---------------------------------------------------------------------------
+
+-- The walk returns nil on success or the first module error (Rust's
+-- `?` propagation: the chunk stays partially expanded and the error
+-- aborts the whole expansion).
+function expand_block(l, mp, block: int)
+    local s = P.child_a(mp, block)
+    while s ~= 0 do
+        local d = expand_stmt(l, mp, s)
+        if d ~= nil then
+            return d
+        end
+        s = P.next_of(mp, s)
+    end
+    local ret = P.child_b(mp, block)
+    if ret ~= 0 then
+        local v = P.child_a(mp, ret)
+        while v ~= 0 do
+            local d = expand_expr(l, mp, v)
+            if d ~= nil then
+                return d
+            end
+            v = P.next_of(mp, v)
+        end
+    end
+    return nil
+end
+
+function expand_stmt(l, mp, s: int)
+    local k = P.kind_of(mp, s)
+    if k == A.LOCAL then
+        -- only the init expressions; the declared names are not exprs
+        local chain = P.child_b(mp, s)
+        while chain ~= 0 do
+            local d = expand_expr(l, mp, chain)
+            if d ~= nil then
+                return d
+            end
+            chain = P.next_of(mp, chain)
+        end
+    elseif k == A.ASSIGN then
+        local chain = P.child_a(mp, s)
+        while chain ~= 0 do
+            local d = expand_expr(l, mp, chain)
+            if d ~= nil then
+                return d
+            end
+            chain = P.next_of(mp, chain)
+        end
+        chain = P.child_b(mp, s)
+        while chain ~= 0 do
+            local d = expand_expr(l, mp, chain)
+            if d ~= nil then
+                return d
+            end
+            chain = P.next_of(mp, chain)
+        end
+    elseif k == A.COMPOUND or k == A.EXPR_STMT then
+        local d = expand_expr(l, mp, P.child_a(mp, s))
+        if d ~= nil then
+            return d
+        end
+        if k == A.COMPOUND then
+            d = expand_expr(l, mp, P.child_b(mp, s))
+            if d ~= nil then
+                return d
+            end
+        end
+    elseif k == A.IF then
+        local arm = P.child_a(mp, s)
+        while arm ~= 0 do
+            local d = expand_expr(l, mp, P.child_a(mp, arm))
+            if d ~= nil then
+                return d
+            end
+            d = expand_block(l, mp, P.child_b(mp, arm))
+            if d ~= nil then
+                return d
+            end
+            arm = P.next_of(mp, arm)
+        end
+        local els = P.child_b(mp, s)
+        if els ~= 0 then
+            local d = expand_block(l, mp, els)
+            if d ~= nil then
+                return d
+            end
+        end
+    elseif k == A.WHILE then
+        local d = expand_expr(l, mp, P.child_a(mp, s))
+        if d ~= nil then
+            return d
+        end
+        d = expand_block(l, mp, P.child_b(mp, s))
+        if d ~= nil then
+            return d
+        end
+    elseif k == A.REPEAT then
+        local d = expand_block(l, mp, P.child_a(mp, s))
+        if d ~= nil then
+            return d
+        end
+        d = expand_expr(l, mp, P.child_b(mp, s))
+        if d ~= nil then
+            return d
+        end
+    elseif k == A.NUM_FOR then
+        local d = expand_expr(l, mp, P.child_b(mp, s))
+        if d ~= nil then
+            return d
+        end
+        d = expand_expr(l, mp, P.child_c(mp, s))
+        if d ~= nil then
+            return d
+        end
+        local st = P.child_d(mp, s)
+        if st ~= 0 then
+            d = expand_expr(l, mp, st)
+            if d ~= nil then
+                return d
+            end
+        end
+        d = expand_block(l, mp, P.child_e(mp, s))
+        if d ~= nil then
+            return d
+        end
+    elseif k == A.ITER_FOR then
+        local d = expand_expr(l, mp, P.child_b(mp, s))
+        if d ~= nil then
+            return d
+        end
+        d = expand_block(l, mp, P.child_c(mp, s))
+        if d ~= nil then
+            return d
+        end
+    elseif k == A.FUNC_DECL then
+        local d = expand_block(l, mp, P.child_c(mp, P.child_b(mp, s)))
+        if d ~= nil then
+            return d
+        end
+    elseif k == A.RETURN then
+        local rs = P.child_a(mp, s)
+        local v = P.child_a(mp, rs)
+        while v ~= 0 do
+            local d = expand_expr(l, mp, v)
+            if d ~= nil then
+                return d
+            end
+            v = P.next_of(mp, v)
+        end
+    end
+    return nil
+end
+
+function expand_expr(l, mp, e: int)
+    local k = P.kind_of(mp, e)
+    if k == A.CALL then
+        local func = P.child_a(mp, e)
+        if P.kind_of(mp, func) == A.VAR then
+            local nm = P.child_a(mp, func)
+            if P.name_text(mp, nm) == "require" then
+                local arg = P.child_b(mp, e)
+                if arg ~= 0 and P.next_of(mp, arg) == 0 and P.kind_of(mp, arg) == A.STR then
+                    return require_site(l, mp, e, func, P.sval_of(mp, arg))
+                end
+            end
+        end
+        local d = expand_expr(l, mp, func)
+        if d ~= nil then
+            return d
+        end
+        local a = P.child_b(mp, e)
+        while a ~= 0 do
+            d = expand_expr(l, mp, a)
+            if d ~= nil then
+                return d
+            end
+            a = P.next_of(mp, a)
+        end
+    elseif k == A.FIELD or k == A.UN or k == A.IS then
+        return expand_expr(l, mp, P.child_a(mp, e))
+    elseif k == A.INDEX or k == A.BIN then
+        local d = expand_expr(l, mp, P.child_a(mp, e))
+        if d ~= nil then
+            return d
+        end
+        return expand_expr(l, mp, P.child_b(mp, e))
+    elseif k == A.METHOD_CALL then
+        local d = expand_expr(l, mp, P.child_a(mp, e))
+        if d ~= nil then
+            return d
+        end
+        local a = P.child_c(mp, e)
+        while a ~= 0 do
+            d = expand_expr(l, mp, a)
+            if d ~= nil then
+                return d
+            end
+            a = P.next_of(mp, a)
+        end
+    elseif k == A.TABLE then
+        local f = P.child_a(mp, e)
+        while f ~= 0 do
+            local fk = P.kind_of(mp, f)
+            local d = nil
+            if fk == A.TABLE_NAMED then
+                d = expand_expr(l, mp, P.child_b(mp, f))
+            elseif fk == A.TABLE_INDEXED then
+                d = expand_expr(l, mp, P.child_a(mp, f))
+                if d == nil then
+                    d = expand_expr(l, mp, P.child_b(mp, f))
+                end
+            elseif fk == A.TABLE_POS then
+                d = expand_expr(l, mp, P.child_a(mp, f))
+            end
+            if d ~= nil then
+                return d
+            end
+            f = P.next_of(mp, f)
+        end
+    elseif k == A.FUNCTION then
+        return expand_block(l, mp, P.child_c(mp, e))
+    end
+    return nil
+end
+
+-- ---------------------------------------------------------------------------
+-- One require site
+-- ---------------------------------------------------------------------------
+
+-- Is the canonical path on the load stack?
+function on_stack(l, canonical: string): bool
+    local i = 1
+    local n = #l.stack
+    while i <= n do
+        if sd_at(l.stack, i) == canonical then
+            return true
+        end
+        i += 1
+    end
+    return false
+end
+
+-- The memo row for a canonical path, or 0.
+function memo_row(l, canonical: string): int
+    local i = 1
+    local n = #l.memo_canonical
+    while i <= n do
+        if sd_at(l.memo_canonical, i) == canonical then
+            return i
+        end
+        i += 1
+    end
+    return 0
+end
+
+-- Build the export-table fields in the record mp (the record the
+-- require site lives in) and rewrite the CALL node in place into the
+-- TABLE. Field names carry the module's declaration spans; the value
+-- Variables carry synthesized one-byte spans past the module source's
+-- end (past_end + 1 + i .. past_end + 2 + i), collision-free by
+-- construction.
+function build_export_table(l, mp, call: int, mfile: int, past_end: int, prefix: string, enames: string[], elos: int[], ehis: int[], estart: int, eend: int)
+    local head = 0
+    local prev = 0
+    local i = estart
+    local n = estart
+    local idx = 0
+    while i < eend do
+        n = i
+        idx += 1
+        local x = sd_at(enames, i)
+        local dlo = id_at(elos, i)
+        local dhi = id_at(ehis, i)
+        local sp_lo = past_end + idx
+        local sp_hi = past_end + 1 + idx
+        -- Named { name: NAME(x, decl span), value: Var(NAME(prefixed, synthesized span)) }
+        local vname = P.new_node(mp, A.NAME, sp_lo, sp_hi)
+        P.set_sval(mp, vname, prefix .. x)
+        P.set_file(mp, vname, mfile)
+        local var = P.new_node(mp, A.VAR, sp_lo, sp_hi)
+        P.set_a(mp, var, vname)
+        P.set_file(mp, var, mfile)
+        local fname = P.new_node(mp, A.NAME, dlo, dhi)
+        P.set_sval(mp, fname, x)
+        P.set_file(mp, fname, mfile)
+        local field = P.new_node(mp, A.TABLE_NAMED, dlo, dhi)
+        P.set_a(mp, field, fname)
+        P.set_b(mp, field, var)
+        P.set_file(mp, field, mfile)
+        if prev == 0 then
+            head = field
+        else
+            P.set_next(mp, prev, field)
+        end
+        prev = field
+        i += 1
+    end
+    -- rewrite the CALL node in place: same span, same sibling link
+    P.set_kind(mp, call, A.TABLE)
+    P.set_a(mp, call, head)
+    P.set_b(mp, call, 0)
+    P.set_c(mp, call, 0)
+    P.set_d(mp, call, 0)
+    P.set_e(mp, call, 0)
+    P.set_ival(mp, call, 0)
+    P.set_fval(mp, call, 0.0)
+    P.set_sval(mp, call, "")
+end
+
+-- The first error diagnostic of a parsed module (lex before parse),
+-- as a diag record; nil when the module parsed clean.
+function module_first_error(mp)
+    local n = #mp.lex_dcodes
+    if n > 0 then
+        local d = diag.error(sd_at(mp.lex_dcodes, 1), sd_at(mp.lex_dmsgs, 1), mp.file, id_at(mp.lex_dlos, 1), id_at(mp.lex_dhis, 1))
+        diag.label(d, sd_at(mp.lex_dlabels, 1))
+        local h = sd_at(mp.lex_dhelps, 1)
+        if h ~= "" then
+            diag.help(d, h)
+        end
+        return d
+    end
+    n = #mp.dcodes
+    if n > 0 then
+        local d = diag.error(sd_at(mp.dcodes, 1), sd_at(mp.dmsgs, 1), mp.file, id_at(mp.dlos, 1), id_at(mp.dhis, 1))
+        diag.label(d, sd_at(mp.dlabels, 1))
+        local h = sd_at(mp.dhelps, 1)
+        if h ~= "" then
+            diag.help(d, h)
+        end
+        return d
+    end
+    return nil
+end
+
+-- Handle one require site: replace the call with the module's export
+-- table (loading and inlining the module on first require). Returns
+-- nil on success or a diag record for the IR0102 family.
+function require_site(l, mp, call: int, func_node: int, path_str: string)
+    local p = l.p
+    -- the requiring file's directory: the stack top for modules, the
+    -- root for the main chunk
+    local base = l.root
+    local ns = #l.stack
+    if ns > 0 then
+        base = path_parent(sd_at(l.stack, ns))
+    end
+    local joined = path_join(base, path_str)
+    if not has_extension(joined) then
+        joined = joined .. ".ir"
+    end
+    local canonical = normalize(joined)
+
+    if on_stack(l, canonical) then
+        local d = diag.error("IR0102", "circular require: `" .. path_str .. "` is already being loaded", mp.file, P.lo_of(mp, call), P.hi_of(mp, call))
+        diag.help(d, "break the cycle by moving the shared code into a third module")
+        return d
+    end
+
+    local row = memo_row(l, canonical)
+    if row ~= 0 then
+        build_export_table(l, mp, call, id_at(l.memo_file, row), id_at(l.memo_past_end, row), sd_at(l.memo_prefix, row), l.memo_e_name, l.memo_e_lo, l.memo_e_hi, id_at(l.memo_e_start, row), id_at(l.memo_e_end, row))
+        return nil
+    end
+
+    local src = io.read_file(canonical)
+    if src == nil then
+        -- io.read_file reports only nil; the OS detail is hardcoded to
+        -- the ENOENT spelling (the documented divergence above)
+        local d = diag.error("IR0102", "cannot load module `" .. path_str .. "`: No such file or directory (os error 2)", mp.file, P.lo_of(mp, call), P.hi_of(mp, call))
+        return d
+    end
+
+    local mfile = span.smap_load(l.sm, canonical, src)
+    local mp2 = P.parse(mfile, src)
+    local merr = module_first_error(mp2)
+    if merr ~= nil then
+        return merr
+    end
+
+    local id = l.next_id
+    l.next_id += 1
+    local prefix = "mod" .. tostring(id) .. "_"
+
+    -- expand the module's own requires (replacement tables land in
+    -- ITS arena); its statements graft into the ROOT record. An error
+    -- inside aborts THIS module's inlining too (Rust's r? after the
+    -- stack pop): nothing is grafted, renamed or memoized.
+    table.insert(l.stack, canonical)
+    local d = expand_block(l, mp2, P.child_a(mp2, mp2.chunk))
+    table.remove(l.stack, #l.stack)
+    if d ~= nil then
+        return d
+    end
+
+    -- exports: top-level assign targets and plain function
+    -- declarations, first occurrence wins, then sorted
+    local exp_names: string[] = { }
+    local exp_los: int[] = { }
+    local exp_his: int[] = { }
+    local s = P.child_a(mp2, P.child_a(mp2, mp2.chunk))
+    while s ~= 0 do
+        local k = P.kind_of(mp2, s)
+        if k == A.ASSIGN then
+            local t = P.child_a(mp2, s)
+            while t ~= 0 do
+                if P.kind_of(mp2, t) == A.VAR then
+                    local nm = P.child_a(mp2, t)
+                    collect_export(mp2, nm, exp_names, exp_los, exp_his)
+                end
+                t = P.next_of(mp2, t)
+            end
+        elseif k == A.FUNC_DECL then
+            local target = P.child_a(mp2, s)
+            if P.child_b(mp2, target) == 0 and P.child_c(mp2, target) == 0 then
+                collect_export(mp2, P.child_a(mp2, target), exp_names, exp_los, exp_his)
+            end
+        end
+        s = P.next_of(mp2, s)
+    end
+    if #exp_names == 0 then
+        local d = diag.error("IR0102", "module `" .. path_str .. "` has no exports (top-level `local` items are private; assign without `local` to export)", mp.file, P.lo_of(mp, call), P.hi_of(mp, call))
+        diag.help(d, "e.g. `version = \"1.0\"` or `function greet() ... end`")
+        return d
+    end
+    sort_exports(exp_names, exp_los, exp_his)
+
+    -- rename: pass 1 rewrites the top-level declaring names and
+    -- collects the pairs; pass 2 renames every reference
+    local olds: string[] = { }
+    local news: string[] = { }
+    s = P.child_a(mp2, P.child_a(mp2, mp2.chunk))
+    while s ~= 0 do
+        local k = P.kind_of(mp2, s)
+        if k == A.ASSIGN then
+            local t = P.child_a(mp2, s)
+            while t ~= 0 do
+                if P.kind_of(mp2, t) == A.VAR then
+                    local nm = P.child_a(mp2, t)
+                    local name = P.name_text(mp2, nm)
+                    local new = prefix .. name
+                    table.insert(olds, name)
+                    table.insert(news, new)
+                    P.set_sval(mp2, nm, new)
+                end
+                t = P.next_of(mp2, t)
+            end
+        elseif k == A.FUNC_DECL then
+            local target = P.child_a(mp2, s)
+            if P.child_b(mp2, target) == 0 and P.child_c(mp2, target) == 0 then
+                local nm = P.child_a(mp2, target)
+                local name = P.name_text(mp2, nm)
+                local new = prefix .. name
+                table.insert(olds, name)
+                table.insert(news, new)
+                P.set_sval(mp2, nm, new)
+            end
+        end
+        s = P.next_of(mp2, s)
+    end
+    s = P.child_a(mp2, P.child_a(mp2, mp2.chunk))
+    while s ~= 0 do
+        rename_stmt(mp2, s, olds, news)
+        s = P.next_of(mp2, s)
+    end
+
+    -- graft the module's arena into the ROOT record and remember the
+    -- statement chain for the prepend (dependency order)
+    local base_off = graft(p, mp2)
+    local head = P.child_a(mp2, P.child_a(mp2, mp2.chunk))
+    if head ~= 0 then
+        local tail = head
+        local nxt = P.next_of(mp2, tail)
+        while nxt ~= 0 do
+            tail = nxt
+            nxt = P.next_of(mp2, tail)
+        end
+        table.insert(l.inl_head, head + base_off)
+        table.insert(l.inl_tail, tail + base_off)
+    end
+
+    -- the export table at THIS site (in the record the site lives in)
+    local past_end = span.smap_nbytes(l.sm, mfile)
+    build_export_table(l, mp, call, mfile, past_end, prefix, exp_names, exp_los, exp_his, 1, #exp_names + 1)
+
+    -- memoize for later requires of the same file (flat rows)
+    table.insert(l.memo_canonical, canonical)
+    table.insert(l.memo_file, mfile)
+    table.insert(l.memo_past_end, past_end)
+    table.insert(l.memo_prefix, prefix)
+    table.insert(l.memo_e_start, #l.memo_e_name + 1)
+    local i = 1
+    local n = #exp_names
+    while i <= n do
+        table.insert(l.memo_e_name, sd_at(exp_names, i))
+        table.insert(l.memo_e_lo, id_at(exp_los, i))
+        table.insert(l.memo_e_hi, id_at(exp_his, i))
+        i += 1
+    end
+    table.insert(l.memo_e_end, #l.memo_e_name + 1)
+    return nil
+end
+
+-- Record an export name/span if not already recorded.
+function collect_export(mp2, nm: int, names: string[], los: int[], his: int[])
+    local name = P.name_text(mp2, nm)
+    local i = 1
+    local n = #names
+    while i <= n do
+        if sd_at(names, i) == name then
+            return
+        end
+        i += 1
+    end
+    table.insert(names, name)
+    table.insert(los, P.lo_of(mp2, nm))
+    table.insert(his, P.hi_of(mp2, nm))
+end
+
+-- Sort the exports by name (Rust's exports.sort()), keeping spans
+-- aligned. Insertion sort; the lists are tiny.
+function sort_exports(names: string[], los: int[], his: int[])
+    local i = 2
+    local n = #names
+    while i <= n do
+        local nm = sd_at(names, i)
+        local lo = id_at(los, i)
+        local hi = id_at(his, i)
+        local j = i - 1
+        while j >= 1 and sd_at(names, j) > nm do
+            names[j + 1] = sd_at(names, j)
+            los[j + 1] = id_at(los, j)
+            his[j + 1] = id_at(his, j)
+            j -= 1
+        end
+        names[j + 1] = nm
+        los[j + 1] = lo
+        his[j + 1] = hi
+        i += 1
+    end
+end
+
+-- ---------------------------------------------------------------------------
+-- The entry point
+-- ---------------------------------------------------------------------------
+
+-- Expand every require in the chunk (crates/ir-driver's
+-- expand_requires). Returns nil on success or the first module error
+-- as a diag record (the chunk stays PARTIALLY expanded, exactly like
+-- the Rust driver's early return — remaining require calls flow into
+-- the analyzer as undefined names).
+function expand(l)
+    local p = l.p
+    local d = expand_block(l, p, P.child_a(p, p.chunk))
+    if d ~= nil then
+        return d
+    end
+    -- prepend the inlined chains in REVERSE (Rust's reversed
+    -- insert(0) loop): the first-inlined module's statements end up
+    -- outermost, dependencies run before their users
+    local block = P.child_a(p, p.chunk)
+    local head = P.child_a(p, block)
+    local i = #l.inl_head
+    while i >= 1 do
+        local h = id_at(l.inl_head, i)
+        local t = id_at(l.inl_tail, i)
+        P.set_next(p, t, head)
+        head = h
+        i -= 1
+    end
+    P.set_a(p, block, head)
+    return nil
+end
+
+-- Build a loader for one expansion run. sm is the driver's SourceMap
+-- (module files load into it, so module spans render with their
+-- canonical paths); root is the main file's directory.
+function new_expander(p, sm, root: string)
+    return new_loader(p, sm, root)
+end

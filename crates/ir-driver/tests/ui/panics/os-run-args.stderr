@@ -1,0 +1,6 @@
+error[IR0604]: os.run: argument 2 must be an array of strings (element 1 is not a string)
+  --> crates/ir-driver/tests/ui/panics/os-run-args.ir:5:11
+   |
+ 5 | local r = os.run("/bin/echo", xs)
+   |           ^^^^^^^^^^^^^^^^^^^^^^
+error: could not compile due to 1 previous error

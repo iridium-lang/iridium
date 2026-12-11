@@ -1,0 +1,32 @@
+function add(a: int, b: int): int
+    return a + b
+end
+function greet(name: string): string
+    return "hi " .. name
+end
+function no_return(x: int)
+    print("got", x)
+end
+function early(n: int): int
+    if n < 0 then
+        return 0 - n
+    end
+    print("positive")
+    return n
+end
+function shadow(x: int): int
+    local x2 = x * 2
+    return x2
+end
+print(add(2, 3), add(-1, 1))
+print(greet("iridium"))
+no_return(42)
+print(early(-5), early(7))
+print(shadow(21))
+function apply(f, v: int): int
+    return f(v)
+end
+function double(x: int): int
+    return x * 2
+end
+print(apply(double, 5))

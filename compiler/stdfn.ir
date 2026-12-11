@@ -1,0 +1,374 @@
+-- compiler/stdfn.ir — Stage 4 self-hosted port of the standard
+-- library's NAME TABLE (crates/ir-hir/src/stdfn.rs).
+--
+-- Slice 4a needed exactly one thing from the stdlib: resolving a
+-- dotted callee `string.upper(...)` / `math.sqrt(...)` to a
+-- standard-library function, and printing its full name in the
+-- resolution dump (`std string.upper`). Slice 4b added the RETURN
+-- TYPE table (every dotted/sugar std call is typed). Slice 4d adds
+-- the call-validation tables: the arity triple and the parameter
+-- shapes behind StdFn::arity/min_arity/max_arity/params, plus the
+-- mutating-function set. Everything the analyzer needs to check a
+-- std call now lives here.
+--
+-- The ids are the StdFn DISCRIMINANT order (stdfn.rs's ALL table,
+-- shared with the native runtime): row i of these arrays is ALL[i-1].
+-- The pin test (crates/ir-driver/tests/stage4.rs) prints the whole
+-- table and matches it against Rust's StdFn::ALL exhaustively, so the
+-- two sides cannot drift.
+--
+-- Stage 5 (slice 5a) grows the table by four os rows (run, getenv,
+-- getpid, remove — discriminants 46-49): the process services the
+-- self-hosted driver needs. Same pin test, same discipline.
+
+STD_NS = {
+    -- 14 string
+    "string", "string", "string", "string", "string", "string",
+    "string", "string", "string", "string", "string", "string",
+    "string", "string",
+    -- 18 math
+    "math", "math", "math", "math", "math", "math",
+    "math", "math", "math", "math", "math", "math",
+    "math", "math", "math", "math", "math", "math",
+    -- 8 table
+    "table", "table", "table", "table",
+    "table", "table", "table", "table",
+    -- 3 io
+    "io", "io", "io",
+    -- 6 os (2 Stage 0 + 4 Stage 5)
+    "os", "os",
+    "os", "os", "os", "os",
+}
+
+STD_NAME = {
+    "len",
+    "sub", "upper", "lower", "rep", "find", "format", "byte", "char",
+    "starts", "ends", "trim", "split", "codepoints",
+    "abs", "floor", "ceil", "sqrt", "min", "max", "pow",
+    "wrapping_add", "wrapping_sub", "wrapping_mul",
+    "checked_add", "checked_sub", "checked_mul",
+    "sin", "cos", "tan",
+    "random", "random_seed",
+    "insert", "remove", "sort", "concat", "map", "filter",
+    "contains", "reverse",
+    "read_file", "write_file", "stderr",
+    "args", "exit",
+    "run", "getenv", "getpid", "remove",
+}
+
+-- The std namespace list (StdFn::NAMESPACES; the analysis only needs
+-- it for documentation — resolution goes through std_id).
+STD_NAMESPACES = { "string", "math", "table", "io", "os" }
+
+-- Return types (StdFn::ret_ty), one row per discriminant, in the
+-- same show-text vocabulary Ty::show prints: slice 4b needs them to
+-- TYPE every dotted/sugar std call (`math.sqrt(x)` is a float,
+-- `io.read_file` a string?, `string.split` a string[]). The
+-- parameter-shape and arity tables stay slice 4d's. The pin test in
+-- stage4.rs prints this table and matches it against Rust's
+-- StdFn::ret_ty().show() exhaustively.
+STD_RET = {
+    -- 14 string
+    "int",                          -- len
+    "string", "string", "string",   -- sub upper lower
+    "string", "int", "string",      -- rep find format
+    "int", "string",                -- byte char
+    "bool", "bool",                 -- starts ends
+    "string", "string[]",           -- trim split
+    "int[]",                        -- codepoints
+    -- 18 math
+    "float", "float", "float", "float",   -- abs floor ceil sqrt
+    "float", "float", "float",            -- min max pow
+    "int", "int", "int",                  -- wrapping_add/sub/mul
+    "int?", "int?", "int?",               -- checked_add/sub/mul
+    "float", "float", "float",            -- sin cos tan
+    "int", "nil",                         -- random random_seed
+    -- 8 table
+    "nil", "nil", "nil",            -- insert remove sort
+    "string", "unknown[]", "unknown[]",   -- concat map filter
+    "bool", "nil",                  -- contains reverse
+    -- 3 io
+    "string?", "bool", "nil",       -- read_file write_file stderr
+    -- 6 os
+    "string[]", "nil",              -- args exit
+    "int?", "string?", "int", "bool",   -- run getenv getpid remove
+}
+
+-- The arity triple, one row per discriminant (slice 4d):
+--   STD_ARITY — StdFn::arity, the DECLARED parameter count, with -1
+--     standing for Rust's usize::MAX (variadic signature);
+--   STD_MIN — StdFn::min_arity, the variadic floor (equals arity for
+--     fixed-arity functions);
+--   STD_MAX — StdFn::max_arity, the ceiling, -1 for "no ceiling".
+-- check_std_args turns these into "`f` takes N argument(s), but M
+-- was/were given": want = min when too few, want = max when too many.
+STD_ARITY = {
+    1, 3, 1, 1, 2, 2, -1, 3, -1, 2,   -- len sub upper lower rep find format byte char starts
+    2, 1, 2, 1,                       -- ends trim split codepoints
+    1, 1, 1, 1, -1, -1, 2,            -- abs floor ceil sqrt min max pow
+    2, 2, 2, 2, 2, 2,                 -- wrapping_add/sub/mul checked_add/sub/mul
+    1, 1, 1, -1, 1,                   -- sin cos tan random random_seed
+    2, 2, 1, 3, 2, 2,                 -- insert remove sort concat map filter
+    2, 1,                             -- contains reverse
+    1, 2, 1,                          -- read_file write_file stderr
+    0, 1,                             -- args exit
+    2, 1, 0, 1,                       -- run getenv getpid remove
+}
+
+STD_MIN = {
+    1, 2, 1, 1, 2, 2, 1, 1, 1, 2,     -- len sub upper lower rep find format byte char starts
+    2, 1, 2, 1,                       -- ends trim split codepoints
+    1, 1, 1, 1, 2, 2, 2,              -- abs floor ceil sqrt min max pow
+    2, 2, 2, 2, 2, 2,                 -- wrapping_add/sub/mul checked_add/sub/mul
+    1, 1, 1, 1, 1,                    -- sin cos tan random random_seed
+    2, 2, 1, 1, 2, 2,                 -- insert remove sort concat map filter
+    2, 1,                             -- contains reverse
+    1, 2, 1,                          -- read_file write_file stderr
+    0, 1,                             -- args exit
+    2, 1, 0, 1,                       -- run getenv getpid remove
+}
+
+STD_MAX = {
+    1, 3, 1, 1, 2, 2, -1, -1, -1, 2,  -- len sub upper lower rep find format byte char starts
+    2, 1, 2, 1,                       -- ends trim split codepoints
+    1, 1, 1, 1, -1, -1, 2,            -- abs floor ceil sqrt min max pow
+    2, 2, 2, 2, 2, 2,                 -- wrapping_add/sub/mul checked_add/sub/mul
+    1, 1, 1, 2, 1,                    -- sin cos tan random random_seed
+    2, 2, 1, 3, 2, 2,                 -- insert remove sort concat map filter
+    2, 1,                             -- contains reverse
+    1, 2, 1,                          -- read_file write_file stderr
+    0, 1,                             -- args exit
+    2, 1, 0, 1,                       -- run getenv getpid remove
+}
+
+-- Parameter shapes (StdFn::params), one string per discriminant, one
+-- CHARACTER per declared parameter: s=Str, i=Int, o=OptInt (the
+-- optional-argument slot), n=Num, a=Arr, y=Any. Kind ids below.
+-- Rust only type-checks parameters that EXIST (params.get(i)): extra
+-- arguments past the declared shapes are never param-checked.
+STD_PARAMS = {
+    "s",                              -- len
+    "sio", "s", "s", "si", "ss",      -- sub upper lower rep find
+    "s", "sio", "i",                  -- format byte char
+    "ss", "ss", "s", "ss", "s",       -- starts ends trim split codepoints
+    "n", "n", "n", "n",               -- abs floor ceil sqrt
+    "nn", "nn", "nn",                 -- min max pow
+    "nn", "nn", "nn",                 -- wrapping_add/sub/mul
+    "nn", "nn", "nn",                 -- checked_add/sub/mul
+    "nn", "nn", "nn",                 -- sin cos tan (arity 1, but the
+                                      -- signature declares two Num
+                                      -- shapes — Rust's table, verbatim)
+    "ii", "i",                        -- random random_seed
+    "ay", "ai", "a", "ayy",           -- insert remove sort concat
+    "ay", "ay", "ay", "a",            -- map filter contains reverse
+    "s", "ss", "s",                   -- read_file write_file stderr
+    "", "i",                          -- args exit
+    "sa", "s", "", "s",               -- run getenv getpid remove
+}
+
+-- Param kind ids (Rust's Param enum, discriminant order).
+P_STR = 1
+P_INT = 2
+P_OPTINT = 3
+P_NUM = 4
+P_ARR = 5
+P_ANY = 6
+
+-- The mutating table functions (Rust's `matches!(f, TableInsert |
+-- TableRemove | TableSort | TableReverse)` in check_std_args): they
+-- take their array by exclusive borrow, so a temporary first argument
+-- (a call expression) is rejected with "needs a variable to modify".
+STD_MUTATES = {
+    false, false, false, false, false, false, false, false, false, false, -- len..starts (10)
+    false, false, false, false,          -- ends trim split codepoints (14)
+    false, false, false, false, false, false, false,  -- math (21)
+    false, false, false, false, false, false,         -- math (27)
+    false, false, false, false, false,   -- math (32)
+    true, true, true, false,             -- insert remove sort (36)
+    false, false, false, true,           -- map filter contains reverse (40)
+    false, false, false,                 -- io (43)
+    false, false,                        -- os (45)
+    false, false, false, false,          -- os.run/getenv/getpid/remove (46-49)
+}
+
+function count(): int
+    return #STD_NAME
+end
+
+-- Resolve `ns.name` (StdFn::from_parts). Returns the id (1-based
+-- row = discriminant + 1), or 0 when no such std function exists.
+function std_id(ns: string, name: string): int
+    local i = 1
+    local n = #STD_NAME
+    while i <= n do
+        local nsrow = STD_NS[i]
+        local nmrow = STD_NAME[i]
+        if nsrow ~= nil and nmrow ~= nil then
+            if nsrow == ns and nmrow == name then
+                return i
+            end
+        end
+        i += 1
+    end
+    return 0
+end
+
+-- The full dotted name of a std function (StdFn::full_name):
+-- `string.upper`. The resolution dump prints this for `std` rows.
+function std_full(id: int): string
+    if id < 1 or id > #STD_NAME then
+        return "?"
+    end
+    local ns = STD_NS[id]
+    local nm = STD_NAME[id]
+    if ns ~= nil and nm ~= nil then
+        return ns .. "." .. nm
+    end
+    return "?"
+end
+
+-- The discriminant (Rust's 0-based id) of a 1-based row.
+function std_disc(id: int): int
+    return id - 1
+end
+
+-- The return-type shape text of a std row (STD_RET row, "" unknown id).
+function std_ret(id: int): string
+    local v = STD_RET[id]
+    if v ~= nil then
+        return v
+    end
+    return ""
+end
+
+-- The arity triple (slice 4d). std_arity/std_max return -1 for
+-- Rust's usize::MAX (variadic / no ceiling); unknown ids give -2 so
+-- callers can tell "variadic" from "no such row".
+function std_arity(id: int): int
+    local v = STD_ARITY[id]
+    if v ~= nil then
+        return v
+    end
+    return -2
+end
+
+function std_min(id: int): int
+    local v = STD_MIN[id]
+    if v ~= nil then
+        return v
+    end
+    return -2
+end
+
+function std_max(id: int): int
+    local v = STD_MAX[id]
+    if v ~= nil then
+        return v
+    end
+    return -2
+end
+
+-- The raw parameter-shape string of a std row ("" for os.args; the
+-- pin test prints this against Rust's params() encoding).
+function std_params_str(id: int): string
+    local v = STD_PARAMS[id]
+    if v ~= nil then
+        return v
+    end
+    return ""
+end
+
+-- The kind id of a std row's i-th parameter (1-based; Rust's
+-- params().get(i-1)), or 0 when the row declares no such parameter.
+function std_param(id: int, i: int): int
+    if i < 1 then
+        return 0
+    end
+    local s = STD_PARAMS[id]
+    -- two sole-condition early-exit guards (the supported narrowing
+    -- subset — an `s == nil or i > #s` chain would need intra-or
+    -- narrowing, which the analyzer does not do)
+    if s == nil then
+        return 0
+    end
+    if i > #s then
+        return 0
+    end
+    local c = string.sub(s, i, i)
+    if c == "s" then
+        return P_STR
+    end
+    if c == "i" then
+        return P_INT
+    end
+    if c == "o" then
+        return P_OPTINT
+    end
+    if c == "n" then
+        return P_NUM
+    end
+    if c == "a" then
+        return P_ARR
+    end
+    if c == "y" then
+        return P_ANY
+    end
+    return 0
+end
+
+-- Param::show — the shape name the IR0303 message prints ("expects
+-- string for argument 2").
+function param_show(pk: int): string
+    if pk == P_STR then
+        return "string"
+    end
+    if pk == P_INT then
+        return "int"
+    end
+    if pk == P_OPTINT then
+        return "int?"
+    end
+    if pk == P_NUM then
+        return "number"
+    end
+    if pk == P_ARR then
+        return "array"
+    end
+    return "any"
+end
+
+-- Is this std row one of the four mutating table functions? (The
+-- exclusive-borrow set; check_std_args's temporary-receiver test.)
+function std_mutates(id: int): bool
+    local v = STD_MUTATES[id]
+    if v ~= nil then
+        return v
+    end
+    return false
+end
+
+-- StdFn::VALUE (stdfn.rs): the namespace constants math.pi/math.e.
+-- Pinned by the stage4 table test (the .ir values must equal Rust's
+-- std::f64::consts::PI/E bit for bit).
+CONST_NAMES = { "pi", "e" }
+CONST_VALUES = { 3.141592653589793, 2.718281828459045 }
+
+-- The VALUE of a namespace constant by name, nil when absent
+-- (lower.rs's math.pi / math.e path). Literal returns keep the
+-- inferred type float? — a global-array read here would infer nil
+-- (module globals stay unknown through the fixpoint).
+function const_value(name: string)
+    if name == "pi" then
+        return 3.141592653589793
+    end
+    if name == "e" then
+        return 2.718281828459045
+    end
+    return nil
+end
+
+-- The full dotted name of a stdfn row ("string.upper") — StdFn's
+-- full_name(), what the MIR printer shows for Callee::Std.
+function full_name(row: int): string
+    return std_full(row)
+end

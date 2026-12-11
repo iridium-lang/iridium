@@ -42,9 +42,12 @@ pub type BlockId = usize;
 pub enum Place {
     /// A local slot.
     Local(LocalId),
-    /// A chunk global slot. Only produced when lowering FUNCTION
-    /// bodies (the main chunk's slots 0..N ARE the globals, so it
-    /// keeps bare `Local` places — no indirection cost there).
+    /// A chunk global slot (the runtime global store, index into the
+    /// program's globals table). Produced when lowering FUNCTION
+    /// bodies, and for the main chunk by
+    /// [`lower::main_for_execution`](crate::lower::main_for_execution)
+    /// (the execution view rewrites the chunk's global slots to
+    /// `Global` places so every tier addresses the one store).
     Global(LocalId),
     /// `base.field`
     Field { base: Box<Place>, field: String, span: Span },
@@ -87,15 +90,15 @@ impl Place {
         }
     }
 
-    /// Render as `_1.balance` for MIR dumps.
+    /// Render as `_1.balance` for MIR dumps. Chunk globals render as
+    /// `g0`, `g1`, ... — always the global-store index, never a local
+    /// slot name (the index spaces coincide by construction, but a
+    /// global rendered with the current function's slot names was
+    /// actively misleading while debugging cross-tier global bugs).
     pub fn show(&self, names: &[String]) -> String {
         match self {
             Place::Local(l) => names.get(*l).cloned().unwrap_or_else(|| format!("_{l}")),
-            Place::Global(l) => names
-                .get(*l)
-                .cloned()
-                .unwrap_or_else(|| format!("_{l}"))
-                .to_string(),
+            Place::Global(l) => format!("g{l}"),
             Place::Field { base, field, .. } => format!("{}.{}", base.show(names), field),
             Place::Index { base, index, .. } => {
                 format!("{}[{}]", base.show(names), index.show(names))
@@ -200,13 +203,6 @@ pub enum Stmt {
     Len { place: Place, operand: Operand, span: Span },
     /// Drop elaboration: release the value in `place` now.
     Drop(Place, Span),
-    /// Main-chunk prologue: `globals[idx] = <slot idx>` — publishes
-    /// the chunk's slot values into the runtime global store so
-    /// function bodies (`Place::Global`) observe writes and reads
-    /// (Phase 8; the store is the single source of truth for globals
-    /// after the prologue runs). Lowered as the FIRST statements of
-    /// the main chunk, one per global.
-    BindGlobal { idx: LocalId, span: Span },
     /// Call: `place = callee(args...)`.
     Call { place: Place, callee: Callee, args: Vec<Operand>, span: Span },
     /// Statement is only meaningful to the analyses: asserts a place
@@ -234,7 +230,6 @@ impl Stmt {
             Stmt::SetField { .. }
             | Stmt::SetIndex { .. }
             | Stmt::Drop(..)
-            | Stmt::BindGlobal { .. }
             | Stmt::Use(..) => None,
         }
     }
@@ -274,7 +269,6 @@ impl Stmt {
             Stmt::Array { items, .. } => items.iter().for_each(|o| ops(&mut out, o)),
             Stmt::Record { fields, .. } => fields.iter().for_each(|(_, o)| ops(&mut out, o)),
             Stmt::Drop(p, _) => out.push(p),
-            Stmt::BindGlobal { .. } => {}
             Stmt::Call { args, .. } => args.iter().for_each(|o| ops(&mut out, o)),
         }
         out
@@ -298,7 +292,6 @@ impl Stmt {
             | Stmt::Call { span, .. }
             | Stmt::Use(_, span) => *span,
             Stmt::Drop(_, span) => *span,
-            Stmt::BindGlobal { span, .. } => *span,
         }
     }
 
@@ -376,9 +369,6 @@ impl Stmt {
                 format!("{} = len({})", place.show(names), operand.show(names))
             }
             Stmt::Drop(p, _) => format!("drop({})", p.show(names)),
-            Stmt::BindGlobal { idx, .. } => {
-                format!("bind_global[{idx}] = {}", Place::local(*idx).show(names))
-            }
             Stmt::Call { place, callee, args, .. } => {
                 let c = match callee {
                     Callee::Func(f) => format!("fn{f}"),
@@ -577,9 +567,11 @@ mod tests {
 
     #[test]
     fn partial_move_field_then_whole() {
-        // r.owner moved out, then r passed as a whole
+        // r.tags (an owning array field) moved out, then r passed as a
+        // whole. A value-typed field (the string `owner`) would copy —
+        // see partial_move_ok_when_field_copied_or_set_back.
         let (_, d) = mir_of(
-            "local r = { owner = \"Ada\", balance = 0 }\nlocal o = r.owner\ntake(r)\n\nfunction take(x)\n    print(x.balance)\nend\n",
+            "local r = { owner = \"Ada\", tags = { \"a\" } }\nlocal t = r.tags\ntake(r)\n\nfunction take(x)\n    print(x.owner)\nend\n",
         );
         assert!(codes(&d).contains(&"IR0384"), "{d:#?}");
     }
@@ -588,19 +580,16 @@ mod tests {
     fn partial_move_ok_when_field_copied_or_set_back() {
         // writing the field back re-initializes; no error
         let (_, d) = mir_of(
-            "local r = { owner = \"Ada\", balance = 0 }\nlocal o = r.owner\nr.owner = \"Alan\"\ntake(r)\n\nfunction take(x)\n    print(x.balance)\nend\n",
+            "local r = { owner = \"Ada\", tags = { \"a\" } }\nlocal t = r.tags\nr.tags = { \"b\" }\ntake(r)\n\nfunction take(x)\n    print(x.owner)\nend\n",
         );
         assert!(!codes(&d).contains(&"IR0384"), "{d:#?}");
-        // no move of a copy-typed field: ints are copy
+        // value-typed fields (int/float/bool/string) COPY on read
+        // (SPEC §3.2): no partial move — the record stays usable as a
+        // whole. MIR's check is field-type-aware since Stage 1.5.
         let (_, d2) = mir_of(
-            "local r = { owner = \"Ada\", balance = 0 }\nlocal b = r.balance\ntake(r)\n\nfunction take(x)\n    print(x.owner)\nend\n",
+            "local r = { owner = \"Ada\", balance = 0 }\nlocal o = r.owner\nlocal b = r.balance\ntake(r)\n\nfunction take(x)\n    print(x.owner)\nend\n",
         );
-        // b is int (copy) — but our MIR approximation treats any field
-        // of an owning record as moving; the *front end* already checks
-        // field types precisely (HIR PARTIALLY_MOVED fires on owning
-        // fields only). MIR's is the coarse net; assert no false error
-        // for the set-back case only.
-        let _ = d2;
+        assert!(!codes(&d2).contains(&"IR0384"), "{d2:#?}");
     }
 
     #[test]
@@ -688,6 +677,8 @@ mod interp_tests {
         let out = interp::run_with_budget(&mir, &an, 200_000, &mut |l| lines.push(l.to_string()));
         let code = match out {
             Outcome::Ok => None,
+            // no test source calls os.exit; treat it as completion
+            Outcome::Exit(_) => None,
             Outcome::Panic(d) => {
                 lines.push(format!("PANIC {} at {:?}", d.code, d.primary.labels[0].span));
                 Some(d.code)
@@ -717,7 +708,8 @@ mod interp_tests {
         let (l, c) = mir_run(
             "local s = \"héllo\"\nprint(#s)\nprint(s[1])\nprint(\"a\" .. \"b\" .. \"c\")\nprint(tonumber(\"42\"))\n",
         );
-        assert_eq!(l, vec!["5", "h", "abc", "42"]);
+        // tonumber on strings parses to a float (SPEC §2.4)
+        assert_eq!(l, vec!["5", "h", "abc", "42.0"]);
         assert!(c.is_none());
     }
 

@@ -1,0 +1,162 @@
+-- compiler/token.ir — Stage 1 self-hosted port of the token kinds
+-- of crates/ir-lexer.
+--
+-- Token kinds are integer constants, numbered 1..EOF in exactly the
+-- declaration order of Rust's `Tok` enum. The golden test
+-- (crates/ir-driver/tests/stage1.rs) pins every kind number, its
+-- name, its source text and its describe() phrase against the Rust
+-- enum — an exhaustive match there fails to compile when a variant
+-- is added, so the two tables cannot drift silently.
+--
+-- The lexer itself (crates/ir-lexer's tokenize) is Stage 2; it will
+-- consume these constants, text() and describe(). Token records and
+-- the tokenize loop live there, not here.
+--
+-- Kinds 1..7 carry payloads (Int an int, Float a float, Str and
+-- Ident a string); their text() is the empty string, like Rust's
+-- Tok::text(). NEWLINE and EOF likewise have no source text.
+
+INT = 1
+FLOAT = 2
+STR = 3
+TRUE = 4
+FALSE = 5
+NIL = 6
+IDENT = 7
+
+-- keywords, in Tok declaration order
+AND = 8
+BREAK = 9
+DO = 10
+ELSE = 11
+ELSEIF = 12
+END = 13
+FOR = 14
+FUNCTION = 15
+IF = 16
+IN = 17
+LOCAL = 18
+NOT = 19
+OR = 20
+REPEAT = 21
+RETURN = 22
+THEN = 23
+UNTIL = 24
+WHILE = 25
+
+-- operators and punctuation
+PLUS = 26
+MINUS = 27
+STAR = 28
+SLASH = 29
+PERCENT = 30
+CARET = 31
+DOUBLE_SLASH = 32
+EQ_EQ = 33
+NOT_EQ = 34
+LT = 35
+GT = 36
+LE = 37
+GE = 38
+ASSIGN = 39
+PLUS_EQ = 40
+MINUS_EQ = 41
+STAR_EQ = 42
+SLASH_EQ = 43
+PERCENT_EQ = 44
+CONCAT_EQ = 45
+DOT_DOT = 46
+HASH = 47
+LPAREN = 48
+RPAREN = 49
+LBRACE = 50
+RBRACE = 51
+LBRACKET = 52
+RBRACKET = 53
+COMMA = 54
+SEMICOLON = 55
+COLON = 56
+DOT = 57
+PIPE = 58
+QUESTION = 59
+
+-- structure
+NEWLINE = 60
+EOF = 61
+
+-- Rust variant names, indexed by kind ("Int" .. "Eof"); used for
+-- debugging and by the golden test to align rows with the Rust enum.
+KIND_NAMES = {
+    "Int", "Float", "Str", "True", "False", "Nil", "Ident",
+    "And", "Break", "Do", "Else", "Elseif", "End", "For", "Function",
+    "If", "In", "Local", "Not", "Or", "Repeat", "Return", "Then",
+    "Until", "While",
+    "Plus", "Minus", "Star", "Slash", "Percent", "Caret",
+    "DoubleSlash", "EqEq", "NotEq", "Lt", "Gt", "Le", "Ge", "Assign",
+    "PlusEq", "MinusEq", "StarEq", "SlashEq", "PercentEq", "ConcatEq",
+    "DotDot", "Hash",
+    "LParen", "RParen", "LBrace", "RBrace", "LBracket", "RBracket",
+    "Comma", "Semicolon", "Colon", "Dot", "Pipe", "Question",
+    "Newline", "Eof",
+}
+
+-- Source text of keywords and punctuation, indexed by kind; the
+-- payload kinds (Int, Float, Str, Ident) and Newline/Eof have none,
+-- exactly like Rust's Tok::text().
+KIND_TEXTS = {
+    "", "", "", "true", "false", "nil", "",
+    "and", "break", "do", "else", "elseif", "end", "for", "function",
+    "if", "in", "local", "not", "or", "repeat", "return", "then",
+    "until", "while",
+    "+", "-", "*", "/", "%", "^",
+    "//", "==", "~=", "<", ">", "<=", ">=", "=",
+    "+=", "-=", "*=", "/=", "%=", "..=",
+    "..", "#",
+    "(", ")", "{", "}", "[", "]",
+    ",", ";", ":", ".", "|", "?",
+    "", "",
+}
+
+-- The Rust variant name of a kind ("Int", "DoubleSlash", ...).
+-- Unknown numbers return "?" (the golden test treats that as a
+-- mismatch, so holes in the numbering cannot pass).
+function kind_name(kind: int): string
+    local n = KIND_NAMES[kind]
+    if n ~= nil then
+        return n
+    end
+    return "?"
+end
+
+-- The source text of a punctuation/keyword token; "" for the
+-- payload kinds, Newline and Eof (Rust's Tok::text()).
+function text(kind: int): string
+    local t = KIND_TEXTS[kind]
+    if t ~= nil then
+        return t
+    end
+    return ""
+end
+
+-- Human name for error messages ("`then`", "`end`", "a number").
+-- `name` is the identifier's text for IDENT tokens (Rust's describe
+-- takes the payload-bearing Tok; here the payload travels beside
+-- the kind).
+function describe(kind: int, name: string): string
+    if kind == INT or kind == FLOAT then
+        return "a number"
+    end
+    if kind == STR then
+        return "a string"
+    end
+    if kind == IDENT then
+        return "`" .. name .. "`"
+    end
+    if kind == NEWLINE then
+        return "end of line"
+    end
+    if kind == EOF then
+        return "end of file"
+    end
+    return "`" .. text(kind) .. "`"
+end

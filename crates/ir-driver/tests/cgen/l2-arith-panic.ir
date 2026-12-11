@@ -1,0 +1,6 @@
+-- checked-arithmetic panics through the C runtime's renderer
+local a = 9223372036854775807
+local b = 1
+print("before")
+print(a + b)
+print("unreachable")

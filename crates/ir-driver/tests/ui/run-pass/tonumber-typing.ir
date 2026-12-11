@@ -1,0 +1,33 @@
+-- tonumber: identity on numbers, float-or-nil from strings (SPEC 2.4)
+local n = tonumber(7)
+if n ~= nil then
+    print(n + 1)
+end
+
+local f = tonumber(2.5)
+if f ~= nil then
+    print(f * 2.0)
+end
+
+-- strings parse as floats
+local a = tonumber("42")
+if a == nil then
+    print("nil")
+else
+    print(a == 42.0)
+    print(a)
+end
+print(tonumber("4.5"))
+print(tonumber("  7 ") == 7.0)
+print(tonumber("nope") == nil)
+print(tonumber(true) == nil)
+
+-- int? refinement: an int argument keeps int arithmetic
+function double_if_number(x: int): int
+    local v = tonumber(x)
+    if v ~= nil then
+        return v * 2
+    end
+    return 0
+end
+print(double_if_number(21))

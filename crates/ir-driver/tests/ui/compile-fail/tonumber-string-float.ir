@@ -1,0 +1,3 @@
+-- tonumber on strings is float?: it cannot silently become an int
+local a: int = tonumber("42")
+local b: int = tonumber("x")

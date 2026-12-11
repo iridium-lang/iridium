@@ -8,9 +8,13 @@
 //!    per SPEC (it is not IR0390); the error case is `local` with an
 //!    initializer inside a branch, then use after the loop/if.
 //! 2. **IR0384 partial move** — track per-record which fields have
-//!    been moved out (`local o = r.owner` moves the field when it is
-//!    owning). A later whole-record use (assign, pass, `..`, drop) is
-//!    IR0384; a later field write re-initializes the field.
+//!    been moved out. SPEC §3.2: value-typed fields (int, float, bool,
+//!    string) COPY on read, so only owning fields (records, arrays)
+//!    move out (`local t = r.tags` where `tags` is an array). A later
+//!    whole-record use (assign, pass, `..`, drop) is IR0384; a later
+//!    field write re-initializes the field. Projection chains
+//!    (`r.profile.name`) extract only the leaf, so the intermediate
+//!    owning field moves nothing.
 //! 3. **IR0502 iterator invalidation** — for each iterator loop, any
 //!    statement inside the loop body that *writes* (SetField/
 //!    SetIndex/Drop/Call-taking-mutate/consume on the iterated root)
@@ -79,11 +83,22 @@ fn is_user_local(f: &MirFn, l: usize) -> bool {
 
 /// Definite-init: report uses of locals not initialized on ALL paths.
 fn check_definite_init(f: &MirFn, diags: &mut Vec<Diagnostic>) {
-    // collect all "use" points: statements that read a user local
+    // collect all "use" points: statements that read a user local.
+    // Globals (Place::Global — only produced in function bodies; the
+    // main chunk's globals ARE its Local slots) are always
+    // initialized by the main chunk's top level before any call, so
+    // their reads are skipped. Their root ids share the local slot
+    // space, which previously made them look like uninitialized
+    // locals — the error then named whatever local happened to own
+    // the slot (a false IR0390 on any function reading a global
+    // whose index was not taken by a parameter).
     let mut any_use = false;
     for blk in f.blocks.iter() {
         for s in blk.stmts.iter() {
             for r in s.reads() {
+                if matches!(r, Place::Global(_)) {
+                    continue;
+                }
                 if is_user_local(f, r.root()) {
                     any_use = true;
                 }
@@ -102,6 +117,13 @@ fn check_definite_init(f: &MirFn, diags: &mut Vec<Diagnostic>) {
     // whose predecessors have not been computed yet (no OUT state) are
     // skipped until they have one, so the empty-set bot value of an
     // uncomputed predecessor never poisons the intersection.
+    //
+    // Unreachable blocks (no predecessors at all — e.g. code after a
+    // mid-block `return`, or blocks only reachable through such code)
+    // stay None and are skipped entirely: their empty state must not
+    // poison the joins of reachable code, and dead code has already
+    // been type-checked by the HIR (IR0390 is a liveness property of
+    // reachable paths, like Rust's flow analysis).
     let n = f.blocks.len();
     let mut in_states: Vec<Option<InitSet>> = vec![None; n];
     let mut out_states: Vec<Option<InitSet>> = vec![None; n];
@@ -124,11 +146,10 @@ fn check_definite_init(f: &MirFn, diags: &mut Vec<Diagnostic>) {
                 let mut computed: Vec<&InitSet> =
                     preds.iter().filter_map(|&p| out_states[p].as_ref()).collect();
                 if computed.is_empty() {
-                    if preds.is_empty() {
-                        InitSet::new() // unreachable block
-                    } else {
-                        continue; // preds not computed yet; skip this round
-                    }
+                    // no computed predecessor: either not computed yet
+                    // (skip this round) or unreachable (skip forever —
+                    // in_states stays None and the final check skips it)
+                    continue;
                 } else {
                     let mut it = computed.drain(..);
                     let first = it.next().unwrap().clone();
@@ -161,6 +182,10 @@ fn check_definite_init(f: &MirFn, diags: &mut Vec<Diagnostic>) {
         for (si, s) in blk.stmts.iter().enumerate() {
             // check reads BEFORE the write of this statement
             for r in s.reads() {
+                // globals are initialized before any call (see above)
+                if matches!(r, Place::Global(_)) {
+                    continue;
+                }
                 let root = r.root();
                 if is_user_local(f, root)
                     && !state.contains(&root)
@@ -231,18 +256,36 @@ fn check_partial_moves(f: &MirFn, diags: &mut Vec<Diagnostic>) {
         // with NLL regions in Phase 5)
         moved.clear();
         move_sites.clear();
-        for s in &blk.stmts {
+        for (si, s) in blk.stmts.iter().enumerate() {
             match s {
-                // moving a field OUT: r.owner -> temp
-                Stmt::GetField { base, field, span, .. } => {
+                // moving a field OUT: r.owner -> temp. SPEC §3.2: a
+                // value-typed field (int, float, bool, string — and
+                // optionals thereof) COPIES on read, so only owning
+                // fields (records, arrays, ...) move out.
+                Stmt::GetField { place, base, field, span, .. } => {
                     if base.root_is_local() {
                         let root = base.root();
                         if f.local_owning.get(root).copied().unwrap_or(false) {
-                            // owning record's field moved (approximation:
-                            // field type owning — we don't carry field
-                            // types in MIR Phase 3; treat as moved)
-                            moved.entry(root).or_default().insert(field.clone());
-                            move_sites.insert((root, field.clone()), *span);
+                            // value-typed leaf: the read is a copy
+                            let leaf_copies = place_field_ty(f, base, field)
+                                .map(|t| t.is_copy())
+                                .unwrap_or(false);
+                            // projection step: `r.a.b` lowers as
+                            // `t = GetField(r, "a"); GetField(t, "b")` —
+                            // the temp feeds only the immediately
+                            // following GetField (each expr_to_place
+                            // call allocates a fresh temp), so the
+                            // intermediate read extracts nothing from
+                            // r. The leaf's own copy/move-ness is
+                            // decided where the chain ends.
+                            let feeds_projection = matches!(
+                                blk.stmts.get(si + 1),
+                                Some(Stmt::GetField { base: b2, .. }) if b2 == place
+                            );
+                            if !leaf_copies && !feeds_projection {
+                                moved.entry(root).or_default().insert(field.clone());
+                                move_sites.insert((root, field.clone()), *span);
+                            }
                         }
                     }
                 }
@@ -298,6 +341,34 @@ fn check_partial_moves(f: &MirFn, diags: &mut Vec<Diagnostic>) {
                 _ => {}
             }
         }
+    }
+}
+
+/// The static type of the value a place points at, from the lowerer's
+/// per-slot type table (named bindings carry their HIR type, temps the
+/// lowered expression's type). Records resolve their field types so
+/// GetField can tell value-typed (copying) fields from owning ones.
+fn place_ty<'t>(f: &'t MirFn, p: &Place) -> Option<&'t ir_hir::Ty> {
+    match p {
+        Place::Local(l) => f.local_tys.get(*l),
+        Place::Global(_) => None,
+        Place::Field { base, field, .. } => match place_ty(f, base)? {
+            ir_hir::Ty::Record(fields) => fields.get(field),
+            _ => None,
+        },
+        Place::Index { base, .. } => match place_ty(f, base)? {
+            ir_hir::Ty::Array(elem) => Some(elem),
+            _ => None,
+        },
+    }
+}
+
+/// The type of `base.field` (None when the base is not a record we
+/// know the fields of).
+fn place_field_ty<'t>(f: &'t MirFn, base: &Place, field: &str) -> Option<&'t ir_hir::Ty> {
+    match place_ty(f, base)? {
+        ir_hir::Ty::Record(fields) => fields.get(field),
+        _ => None,
     }
 }
 
@@ -711,5 +782,42 @@ mod borrow_tests {
         let diags = super::analyze(&mir);
         let bad: Vec<_> = diags.iter().filter(|d| d.code == "IR0503").collect();
         assert!(bad.is_empty(), "false positive IR0503: {bad:?}");
+    }
+
+    // ---- IR0384: value-typed field reads are copies (SPEC §3.2) ----
+
+    /// Reading an int/float/bool/string field copies the value: the
+    /// record is NOT partially moved and may be used as a whole after.
+    /// (All three tiers already clone on getfield; before the fix the
+    /// static check alone treated every field read as a move.)
+    #[test]
+    fn value_field_read_is_a_copy_not_a_partial_move() {
+        let src = "function show(x)\n    print(x.balance)\nend\nlocal r = { owner = \"Ada\", balance = 100, active = true, ratio = 1.5 }\nlocal o = r.owner\nlocal b = r.balance\nlocal a = r.active\nlocal f = r.ratio\nshow(r)\n";
+        let (mir, _, _) = mir_of(src);
+        let diags = super::analyze(&mir);
+        let bad: Vec<_> = diags.iter().filter(|d| d.code == "IR0384").collect();
+        assert!(bad.is_empty(), "false positive IR0384: {bad:?}");
+    }
+
+    /// A nested value field (`r.profile.name`, string) copies too.
+    #[test]
+    fn nested_value_field_read_is_a_copy() {
+        let src = "function show(x)\n    print(x.id)\nend\nlocal r = { id = 1, profile = { name = \"Ada\", age = 36 } }\nlocal n = r.profile.name\nlocal a = r.profile.age\nshow(r)\n";
+        let (mir, _, _) = mir_of(src);
+        let diags = super::analyze(&mir);
+        let bad: Vec<_> = diags.iter().filter(|d| d.code == "IR0384").collect();
+        assert!(bad.is_empty(), "false positive IR0384: {bad:?}");
+    }
+
+    /// Reading an OWNING field (record, array) still moves it out:
+    /// the record is then missing that field, and a whole use is
+    /// IR0384 — unchanged.
+    #[test]
+    fn owning_field_read_still_partially_moves() {
+        let src = "function show(x)\n    print(x.owner)\nend\nlocal r = { owner = \"Ada\", tags = { \"a\", \"b\" } }\nlocal t = r.tags\nshow(r)\n";
+        let (mir, _, _) = mir_of(src);
+        let diags = super::analyze(&mir);
+        let codes: Vec<&str> = diags.iter().map(|d| d.code).collect();
+        assert!(codes.contains(&"IR0384"), "expected IR0384, got {codes:?}");
     }
 }

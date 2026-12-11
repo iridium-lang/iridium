@@ -1,0 +1,115 @@
+-- stage4-probe-bucket.ir — Stage 4 prep: the span-keyed bucket table
+-- pattern compiler/analyze.ir will use for the resolution table.
+--
+-- Rows live in flat parallel arrays keyed by (file, lo, hi); a bucket
+-- index head[lo + 1] chains rows that share a byte offset across
+-- files through a next array. set() overwrites an exact (file, lo,
+-- hi) match, else appends and links. get() walks the chain. Lazy
+-- growth: the bucket array extends on demand. Run on all three tiers
+-- by tests/stage4.rs; the expected output is pinned there.
+--
+-- Phase 1 discipline: every array read is funneled through a typed
+-- helper (id_at / sd_at — the parser.ir pattern) so nilable reads
+-- never leak into indices or comparisons.
+
+function id_at(ids: int[], i: int): int
+    local v = ids[i]
+    if v ~= nil then
+        return v
+    end
+    return 0
+end
+
+function sd_at(xs: string[], i: int): string
+    local v = xs[i]
+    if v ~= nil then
+        return v
+    end
+    return ""
+end
+
+function bt_new()
+    return {
+        head = { },
+        rfile = { },
+        rlo = { },
+        rhi = { },
+        rval = { },
+        rnext = { },
+    }
+end
+
+function bt_set(t, file: int, lo: int, hi: int, val: int)
+    while #t.head < lo + 1 do
+        table.insert(t.head, 0)
+    end
+    local row = id_at(t.head, lo + 1)
+    while row ~= 0 do
+        if id_at(t.rfile, row) == file and id_at(t.rhi, row) == hi then
+            t.rval[row] = val
+            return
+        end
+        row = id_at(t.rnext, row)
+    end
+    table.insert(t.rfile, file)
+    table.insert(t.rlo, lo)
+    table.insert(t.rhi, hi)
+    table.insert(t.rval, val)
+    table.insert(t.rnext, id_at(t.head, lo + 1))
+    t.head[lo + 1] = #t.rfile
+end
+
+function bt_get(t, file: int, lo: int, hi: int): int
+    if lo + 1 > #t.head then
+        return -1
+    end
+    local row = id_at(t.head, lo + 1)
+    while row ~= 0 do
+        if id_at(t.rfile, row) == file and id_at(t.rhi, row) == hi then
+            return id_at(t.rval, row)
+        end
+        row = id_at(t.rnext, row)
+    end
+    return -1
+end
+
+-- #t.rfile inside a helper: `#` on a record field is a partial move
+-- of that field, so it must not appear in a function that later uses
+-- the record whole (the move-checking rule the analyzer itself will
+-- live under)
+function bt_rows(t): int
+    return #t.rfile
+end
+
+-- everything through a function: the main chunk must not extract a
+-- field of a local record (that moves it)
+function probe_main(t)
+    bt_set(t, 0, 5, 8, 100)
+    bt_set(t, 1, 5, 9, 200)
+    bt_set(t, 0, 5, 8, 300)
+    bt_set(t, 0, 3, 4, 400)
+    bt_set(t, 2, 5, 8, 500)
+    bt_set(t, 0, 0, 1, 600)
+    bt_set(t, 1, 0, 1, 700)
+    -- overwrite in the middle of a chain: (0,5,8) again
+    bt_set(t, 0, 5, 8, 301)
+    print("rows=" .. tostring(bt_rows(t)))
+    print("get(0,5,8)=" .. tostring(bt_get(t, 0, 5, 8)))
+    print("get(1,5,9)=" .. tostring(bt_get(t, 1, 5, 9)))
+    print("get(0,3,4)=" .. tostring(bt_get(t, 0, 3, 4)))
+    print("get(2,5,8)=" .. tostring(bt_get(t, 2, 5, 8)))
+    print("get(0,0,1)=" .. tostring(bt_get(t, 0, 0, 1)))
+    print("get(1,0,1)=" .. tostring(bt_get(t, 1, 0, 1)))
+    print("get(9,5,8)=" .. tostring(bt_get(t, 9, 5, 8)))
+    print("get(0,5,7)=" .. tostring(bt_get(t, 0, 5, 7)))
+    -- dump rows in insertion order: file lo hi val
+    local i = 1
+    local n = bt_rows(t)
+    while i <= n do
+        print("row " .. tostring(i) .. ": " .. tostring(id_at(t.rfile, i)) .. " " .. tostring(id_at(t.rlo, i)) .. " " .. tostring(id_at(t.rhi, i)) .. " " .. tostring(id_at(t.rval, i)))
+        i += 1
+    end
+end
+
+probe_main(bt_new())
+os.exit(0)

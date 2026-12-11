@@ -1,0 +1,6 @@
+-- a requires the leaf (first inliner in this program)
+local leaf = require("./diamond-leaf")
+
+function a_value(): int
+    return leaf.double_it(leaf.value) + leaf.loads
+end

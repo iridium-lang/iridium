@@ -1,0 +1,36 @@
+function fact(n: int): int
+    if n <= 1 then
+        return 1
+    end
+    return n * fact(n - 1)
+end
+function fib(n: int): int
+    if n < 2 then
+        return n
+    end
+    return fib(n - 1) + fib(n - 2)
+end
+function even(n: int): bool
+    if n == 0 then
+        return true
+    end
+    return odd(n - 1)
+end
+function odd(n: int): bool
+    if n == 0 then
+        return false
+    end
+    return even(n - 1)
+end
+print(fact(10))
+print(fib(15))
+print(even(100), odd(100), even(7))
+local i = 0
+function count(n: int): int
+    i += 1
+    if n == 0 then
+        return 0
+    end
+    return count(n - 1)
+end
+print(count(100), i)

@@ -1,0 +1,19 @@
+-- repeat-until through pure L1 shapes (no arithmetic/comparison —
+-- those are L2): until-true, until-false with break, bool conditions
+repeat
+    print("once")
+until true
+
+local stop = false
+local first = true
+repeat
+    print("body")
+    if first then
+        stop = true
+    end
+    if stop then
+        break
+    end
+    first = false
+until false
+print("after", stop, first)

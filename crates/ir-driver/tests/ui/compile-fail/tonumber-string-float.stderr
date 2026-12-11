@@ -1,0 +1,17 @@
+error[IR0305]: `a` is declared as int but the value is float?
+  --> crates/ir-driver/tests/ui/compile-fail/tonumber-string-float.ir:2:7
+   |
+ 2 | local a: int = tonumber("42")
+   |       ^ declared type
+   |                ------------- this value
+   |
+   = help: change the annotation or the value
+error[IR0305]: `b` is declared as int but the value is float?
+  --> crates/ir-driver/tests/ui/compile-fail/tonumber-string-float.ir:3:7
+   |
+ 3 | local b: int = tonumber("x")
+   |       ^ declared type
+   |                ------------ this value
+   |
+   = help: change the annotation or the value
+error: could not compile due to 2 previous errors

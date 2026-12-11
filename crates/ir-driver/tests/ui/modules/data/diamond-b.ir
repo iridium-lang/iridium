@@ -1,0 +1,7 @@
+-- b requires the SAME leaf: must reuse a's already-inlined copy,
+-- not run the leaf a second time
+local leaf = require("./diamond-leaf")
+
+function b_value(): int
+    return leaf.value + leaf.loads
+end

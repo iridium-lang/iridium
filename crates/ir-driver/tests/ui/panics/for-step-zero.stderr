@@ -1,0 +1,6 @@
+error[IR0604]: the `for` step is 0; the loop would never end
+  --> crates/ir-driver/tests/ui/panics/for-step-zero.ir:5:16
+   |
+ 5 | for i = 1, 10, 0 do
+   |                ^
+error: could not compile due to 1 previous error

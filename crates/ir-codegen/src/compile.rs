@@ -350,12 +350,6 @@ struct FnCtx<'a, M: Module> {
     str_defs: Vec<(DataId, Vec<u8>)>,
     /// Return-value slot for the exit block.
     ret_slot: Option<StackSlot>,
-    /// True when compiling the main chunk: Assign writes to slots
-    /// 0..n_globals must mirror into the runtime global store (they
-    /// alias; function bodies see the store through Place::Global).
-    is_main: bool,
-    /// Number of chunk globals (valid when is_main).
-    n_globals: usize,
 }
 
 /// A local slot's Val address (Boxed kind only).
@@ -574,22 +568,57 @@ impl<'a, M: Module> FnCtx<'a, M> {
                 out
             }
             Operand::Move(p) => {
-                let v = self.place_ptr(b, p, key);
-                if let Place::Local(l) = p {
-                    if self.kind(*l) == SlotKind::Boxed {
-                        // poison the source slot: moved(site)
-                        let sp = p
-                            .span()
-                            .or_else(|| self.mir.local_spans.get(*l).copied())
+                match p {
+                    Place::Global(i) => {
+                        // moving out of a chunk global (function bodies
+                        // always did this; the main chunk's execution
+                        // view does too): gget yields a BORROWED value,
+                        // so the destination takes its own ref (clone),
+                        // and the store gets the moved marker — the old
+                        // ref releases inside gset. This is the MIR
+                        // interpreter's Move(Global) semantics exactly
+                        // (read + poison), which the tree tier has
+                        // always had through Res::Global.
+                        let borrowed = self.place_ptr(b, p, key);
+                        let owned = scratch_addr(self, b, key + 8);
+                        let f = self.rt_ref(b, Rt::Clone);
+                        b.ins().call(f, &[borrowed, owned]);
+                        let sp = self
+                            .mir
+                            .local_spans
+                            .get(*i)
+                            .copied()
                             .unwrap_or_else(Span::dummy);
                         let site = self.sites.intern(sp);
                         let site_v = i32imm(b, site);
-                        let dst = self.slot_addr(b, *l);
-                        let f = self.rt_ref(b, Rt::ValMoved);
-                        b.ins().call(f, &[site_v, dst]);
+                        let moved = scratch_addr(self, b, key + 9);
+                        let fm = self.rt_ref(b, Rt::ValMoved);
+                        b.ins().call(fm, &[site_v, moved]);
+                        let iv = b.ins().iconst(types::I64, *i as i64);
+                        let fs = self.rt_ref(b, Rt::GSet);
+                        b.ins().call(fs, &[iv, moved]);
+                        owned
                     }
+                    Place::Local(l) => {
+                        let v = self.place_ptr(b, p, key);
+                        if self.kind(*l) == SlotKind::Boxed {
+                            // poison the source slot: moved(site)
+                            let sp = p
+                                .span()
+                                .or_else(|| self.mir.local_spans.get(*l).copied())
+                                .unwrap_or_else(Span::dummy);
+                            let site = self.sites.intern(sp);
+                            let site_v = i32imm(b, site);
+                            let dst = self.slot_addr(b, *l);
+                            let f = self.rt_ref(b, Rt::ValMoved);
+                            b.ins().call(f, &[site_v, dst]);
+                        }
+                        v
+                    }
+                    // field/index moves poison through SetField/SetIndex
+                    // on the base place, not here
+                    Place::Field { .. } | Place::Index { .. } => self.place_ptr(b, p, key),
                 }
-                v
             }
         }
     }
@@ -716,40 +745,12 @@ fn hash_str(s: &str) -> u64 {
 fn emit_stmt<M: Module>(ctx: &mut FnCtx<'_, M>, b: &mut FunctionBuilder, s: &Stmt) {
     match s {
         Stmt::Assign { place, value, .. } => {
-            // main-chunk global slots alias the runtime store: the
-            // value must live in BOTH (the slot keeps the ref for
-            // later main-chunk reads; the store gets its own ref for
-            // function-body reads). operand_ptr yields an owned ref,
-            // so clone one for the store.
-            let mirror_global = if ctx.is_main {
-                match place {
-                    Place::Local(l) if *l < ctx.n_globals => Some(*l),
-                    _ => None,
-                }
-            } else {
-                None
-            };
+            // the main chunk compiles from its execution view (global
+            // slots as Place::Global — see lower::main_for_execution),
+            // so globals live ONLY in the runtime store here; there is
+            // no slot mirroring to keep in sync
             let v = ctx.operand_ptr(b, value, 100);
-            if let Some(g) = mirror_global {
-                let cloned = scratch_addr(ctx, b, 120);
-                let f = ctx.rt_ref(b, Rt::Clone);
-                b.ins().call(f, &[v, cloned]);
-                let iv = b.ins().iconst(types::I64, g as i64);
-                let fs = ctx.rt_ref(b, Rt::GSet);
-                b.ins().call(fs, &[iv, cloned]);
-            }
             ctx.write_place(b, place, v);
-        }
-        Stmt::BindGlobal { idx, .. } => {
-            // main prologue: publish slot idx into the store (clone:
-            // the slot keeps its own ref for later main-chunk reads)
-            let src = ctx.slot_addr(b, *idx);
-            let cloned = scratch_addr(ctx, b, 121);
-            let f = ctx.rt_ref(b, Rt::Clone);
-            b.ins().call(f, &[src, cloned]);
-            let iv = b.ins().iconst(types::I64, *idx as i64);
-            let fs = ctx.rt_ref(b, Rt::GSet);
-            b.ins().call(fs, &[iv, cloned]);
         }
         Stmt::GetField { place, base, field, span } => {
             let baddr = ctx.place_ptr(b, base, 100);
@@ -850,7 +851,10 @@ fn emit_stmt<M: Module>(ctx: &mut FnCtx<'_, M>, b: &mut FunctionBuilder, s: &Stm
                 }
                 (UnOp::Not, Some(SlotKind::Bool)) => {
                     let v = operand_bool(ctx, b, operand);
-                    let inv = b.ins().bnot(v);
+                    // logical not: `v == 0`. (A bitwise bnot of i8 1
+                    // leaves 0b11111110, which reads back as true —
+                    // `not x` printed `true` for every x.)
+                    let inv = b.ins().icmp_imm(IntCC::Equal, v, 0);
                     if let Place::Local(l) = place {
                         ctx.store_raw(b, *l, inv);
                     }
@@ -858,6 +862,9 @@ fn emit_stmt<M: Module>(ctx: &mut FnCtx<'_, M>, b: &mut FunctionBuilder, s: &Stm
                 (UnOp::Len, _) => {
                     // #v -> i64 (or boxed int). `#` borrows its operand
                     // (interpreter read), so no Clone here: place_ptr.
+                    // A CONST operand is allocated fresh by operand_ptr
+                    // and released after the read-only call.
+                    let owned = operand.place().is_none();
                     let v = match operand.place() {
                         Some(p) => ctx.place_ptr(b, p, 100),
                         None => ctx.operand_ptr(b, operand, 100),
@@ -866,6 +873,10 @@ fn emit_stmt<M: Module>(ctx: &mut FnCtx<'_, M>, b: &mut FunctionBuilder, s: &Stm
                     let f = ctx.rt_ref(b, Rt::Len);
                     let c = b.ins().call(f, &[v, site_v]);
                     let n = b.inst_results(c)[0];
+                    if owned {
+                        let rf = ctx.rt_ref(b, Rt::Release);
+                        b.ins().call(rf, &[v]);
+                    }
                     match ctx.place_unboxed_kind(place) {
                         Some(SlotKind::Int) => {
                             if let Place::Local(l) = place {
@@ -880,12 +891,32 @@ fn emit_stmt<M: Module>(ctx: &mut FnCtx<'_, M>, b: &mut FunctionBuilder, s: &Stm
                     }
                 }
                 _ => {
-                    let v = ctx.operand_ptr(b, operand, 100);
-                    let out = scratch_addr(ctx, b, 101);
-                    let site_v = i32imm(b, site);
-                    let f = ctx.rt_ref(b, Rt::Neg);
-                    b.ins().call(f, &[v, out, site_v]);
-                    ctx.write_place(b, place, out);
+                    match op {
+                        // boxed `not`: irrt_not(v, out) — Lua truthiness
+                        // (nil/false falsy, everything else truthy)
+                        UnOp::Not => {
+                            let v = ctx.operand_ptr(b, operand, 100);
+                            let out = scratch_addr(ctx, b, 101);
+                            let f = ctx.rt_ref(b, Rt::Not);
+                            b.ins().call(f, &[v, out]);
+                            // not only READS its operand: release the
+                            // owned operand_ptr value after the call
+                            let rf = ctx.rt_ref(b, Rt::Release);
+                            b.ins().call(rf, &[v]);
+                            ctx.write_place(b, place, out);
+                        }
+                        _ => {
+                            let v = ctx.operand_ptr(b, operand, 100);
+                            let out = scratch_addr(ctx, b, 101);
+                            let site_v = i32imm(b, site);
+                            let f = ctx.rt_ref(b, Rt::Neg);
+                            b.ins().call(f, &[v, out, site_v]);
+                            // same read-only-callee release as `not`
+                            let rf = ctx.rt_ref(b, Rt::Release);
+                            b.ins().call(rf, &[v]);
+                            ctx.write_place(b, place, out);
+                        }
+                    }
                 }
             }
         }
@@ -897,6 +928,16 @@ fn emit_stmt<M: Module>(ctx: &mut FnCtx<'_, M>, b: &mut FunctionBuilder, s: &Stm
             let site_v = i32imm(b, site);
             let f = ctx.rt_ref(b, Rt::Concat);
             b.ins().call(f, &[l, r, out, site_v]);
+            // concat only READS its operands (it allocates the joined
+            // string fresh): release the owned operand_ptr values after
+            // the call (string clones' leaks were invisible — str_const
+            // and concat allocate under the MAX alloc-site the leak
+            // report exempts — but the refs lived to exit all the same)
+            {
+                let rf = ctx.rt_ref(b, Rt::Release);
+                b.ins().call(rf, &[l]);
+                b.ins().call(rf, &[r]);
+            }
             ctx.write_place(b, place, out);
         }
         Stmt::Cmp { place, op, lhs, rhs, span } => {
@@ -920,6 +961,17 @@ fn emit_stmt<M: Module>(ctx: &mut FnCtx<'_, M>, b: &mut FunctionBuilder, s: &Stm
                 let site_v = i32imm(b, site);
                 b.ins().call(f, &[l, r, out, site_v]);
             }
+            // the comparison only READS its operands, but operand_ptr
+            // produced OWNED values (Copy = +1 clone, Const = fresh
+            // allocation): release them after the call or their refs
+            // live to exit — observable as IR0620 for arrays/records
+            // (the 5b leak audit found it; tree/MIR borrow instead and
+            // exit 0). Fixed in 5c: the native tier now matches.
+            {
+                let rf = ctx.rt_ref(b, Rt::Release);
+                b.ins().call(rf, &[l]);
+                b.ins().call(rf, &[r]);
+            }
             // comparison result is a bool Val; if the destination is a
             // Bool slot, unbox it
             if let Some(SlotKind::Bool) = ctx.place_unboxed_kind(place) {
@@ -938,6 +990,9 @@ fn emit_stmt<M: Module>(ctx: &mut FnCtx<'_, M>, b: &mut FunctionBuilder, s: &Stm
             // deep copy READS the base (the interpreter borrows it);
             // borrowing avoids an unbalanced clone when the base is a
             // Copy operand (ipairs snapshots: `items = copy(xs)`).
+            // A CONST base is allocated fresh by operand_ptr and
+            // released after the read-only call.
+            let owned = base.place().is_none();
             let v = match base.place() {
                 Some(p) => ctx.place_ptr(b, p, 100),
                 None => ctx.operand_ptr(b, base, 100),
@@ -946,6 +1001,10 @@ fn emit_stmt<M: Module>(ctx: &mut FnCtx<'_, M>, b: &mut FunctionBuilder, s: &Stm
             let site_v = i32imm(b, site);
             let f = ctx.rt_ref(b, Rt::DeepCopy);
             b.ins().call(f, &[v, out, site_v]);
+            if owned {
+                let rf = ctx.rt_ref(b, Rt::Release);
+                b.ins().call(rf, &[v]);
+            }
             ctx.write_place(b, place, out);
         }
         Stmt::Array { place, items, span } => {
@@ -993,6 +1052,10 @@ fn emit_stmt<M: Module>(ctx: &mut FnCtx<'_, M>, b: &mut FunctionBuilder, s: &Stm
         Stmt::Len { place, operand, span } => {
             let site = ctx.sites.intern(*span);
             // `#xs` borrows the operand (interpreter read): no Clone.
+            // A CONST operand has no place to borrow — operand_ptr
+            // allocates it fresh, and len only READS it, so the
+            // statement releases it after the call.
+            let owned = operand.place().is_none();
             let v = match operand.place() {
                 Some(p) => ctx.place_ptr(b, p, 100),
                 None => ctx.operand_ptr(b, operand, 100),
@@ -1001,6 +1064,10 @@ fn emit_stmt<M: Module>(ctx: &mut FnCtx<'_, M>, b: &mut FunctionBuilder, s: &Stm
             let f = ctx.rt_ref(b, Rt::Len);
             let c = b.ins().call(f, &[v, site_v]);
             let n = b.inst_results(c)[0];
+            if owned {
+                let rf = ctx.rt_ref(b, Rt::Release);
+                b.ins().call(rf, &[v]);
+            }
             if let Some(SlotKind::Int) = ctx.place_unboxed_kind(place) {
                 if let Place::Local(l) = place {
                     ctx.store_raw(b, *l, n);
@@ -1083,6 +1150,11 @@ fn emit_bin_boxed<M: Module>(
     rhs: &Operand,
     site: u32,
 ) {
+    // No post-call release of l/r here (unlike Cmp/Concat/Un/Len):
+    // the type checker only lets NUMBERS reach Bin, and scalar Vals
+    // carry no refs — operand_ptr's clone is a bitwise copy. If a
+    // future typing change ever admits refcounted operands, this arm
+    // needs the same read-only-callee release.
     let l = ctx.operand_ptr(b, lhs, 100);
     let r = ctx.operand_ptr(b, rhs, 101);
     let out = scratch_addr(ctx, b, 102);
@@ -1142,6 +1214,12 @@ fn operand_f64<M: Module>(ctx: &mut FnCtx<'_, M>, b: &mut FunctionBuilder, o: &O
 fn operand_bool<M: Module>(ctx: &mut FnCtx<'_, M>, b: &mut FunctionBuilder, o: &Operand) -> Value {
     match o {
         Operand::Const(Const::Bool(v)) => b.ins().iconst(types::I8, *v as i64),
+        // Lua truthiness: nil and false are falsy, everything else
+        // (including int 0) is truthy — non-bool constants have a
+        // compile-time truthiness. `not 1` used to hit the fallback
+        // below and panic the compiler.
+        Operand::Const(Const::Nil) => b.ins().iconst(types::I8, 0),
+        Operand::Const(_) => b.ins().iconst(types::I8, 1),
         Operand::Copy(p) | Operand::Move(p) => match p {
             Place::Local(l) if ctx.kind(*l) == SlotKind::Bool => ctx.load_raw(b, *l),
             other => {
@@ -1151,7 +1229,6 @@ fn operand_bool<M: Module>(ctx: &mut FnCtx<'_, M>, b: &mut FunctionBuilder, o: &
                 b.inst_results(c)[0]
             }
         },
-        _ => unreachable!("non-bool in bool path"),
     }
 }
 
@@ -1317,7 +1394,16 @@ fn emit_call<M: Module>(
 ///
 /// Panics inside the body call `ir-rt` helpers that print and
 /// `exit(101)`, so "unwind" paths never return to this function.
-fn compile_fn<M: Module>(module: &mut M, mir: &MirFn, user_fns: &[FuncId], sites: &mut Sites, idx: usize, is_main: bool, n_globals: usize) {
+fn compile_fn<M: Module>(
+    module: &mut M,
+    mir: &MirFn,
+    user_fns: &[FuncId],
+    sites: &mut Sites,
+    idx: usize,
+    is_main: bool,
+    n_globals: usize,
+    defined_data: &mut std::collections::HashSet<cranelift_module::DataId>,
+) {
     let ptr = module.isa().pointer_type();
     let conv = module.isa().default_call_conv();
 
@@ -1361,8 +1447,6 @@ fn compile_fn<M: Module>(module: &mut M, mir: &MirFn, user_fns: &[FuncId], sites
         str_ids: std::collections::HashMap::new(),
         str_defs: Vec::new(),
         ret_slot: None,
-        is_main,
-        n_globals: if is_main { n_globals } else { 0 },
     };
 
     let mut fbc = FunctionBuilderContext::new();
@@ -1510,8 +1594,9 @@ fn compile_fn<M: Module>(module: &mut M, mir: &MirFn, user_fns: &[FuncId], sites
             }
         }
 
-        // main chunk: size the runtime global store before the body's
-        // BindGlobal prologue publishes the slot values (Phase 8)
+        // main chunk: size the runtime global store up front (the
+        // chunk's execution view and every function body address it
+        // through Place::Global; irrt_gset also grows on demand)
         if is_main && n_globals > 0 {
             let f = ctx.rt_ref(&mut b, Rt::GAlloc);
             let n = b.ins().iconst(types::I64, n_globals as i64);
@@ -1608,8 +1693,15 @@ fn compile_fn<M: Module>(module: &mut M, mir: &MirFn, user_fns: &[FuncId], sites
     cctx.compile(module.isa(), &mut cp).expect("compile fn");
     module.define_function(fid, &mut cctx).expect("define fn");
 
-    // emit string/data definitions collected along the way
+    // emit string/data definitions collected along the way. The same
+    // literal can appear in several functions (per-function contexts
+    // each collect it); declare_data is idempotent and hands out the
+    // same DataId, so defining it once is enough — a second define
+    // would panic with DuplicateDefinition.
     for (id, bytes) in str_defs {
+        if !defined_data.insert(id) {
+            continue; // already defined by an earlier function
+        }
         use cranelift_module::DataDescription;
         let mut dd = DataDescription::new();
         dd.define(bytes.into_boxed_slice());
@@ -1668,9 +1760,17 @@ pub fn compile_program<M: Module>(
     //    is the chunk since lower_program appends it)
     let main_idx = mir.main;
     let n_globals = mir.n_globals;
+    // The main chunk compiles from its EXECUTION view: its global
+    // slots are rewritten to Place::Global, so the chunk and every
+    // function body address the one runtime global store (mirroring
+    // the MIR interpreter and the tree interpreter's globals table).
+    let main_exec = ir_mir::lower::main_for_execution(mir);
+    let mut defined_data: std::collections::HashSet<cranelift_module::DataId> =
+        std::collections::HashSet::new();
     for (i, f) in mir.funcs.iter().enumerate() {
         let is_main = i == main_idx;
-        compile_fn(module, f, &user_fns, &mut sites, i, is_main, n_globals);
+        let f: &MirFn = if is_main { &main_exec } else { f };
+        compile_fn(module, f, &user_fns, &mut sites, i, is_main, n_globals, &mut defined_data);
     }
 
     // 2b. the dispatch trampoline for runtime higher-order calls

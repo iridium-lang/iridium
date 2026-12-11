@@ -40,6 +40,9 @@ pub mod code {
     pub const WRONG_ARG_TYPE: &str = "IR0303";
     pub const NOT_A_FUNCTION: &str = "IR0304";
     pub const WRONG_RETURN_TYPE: &str = "IR0305";
+    /// Reassigning a record-typed local to a record of a different
+    /// shape (SPEC §4: reassignment keeps the declared type).
+    pub const WRONG_RECORD_SHAPE: &str = "IR0306";
     // moves and initialization
     pub const USE_AFTER_MOVE: &str = "IR0382";
     pub const COPY_OF_COPY_TYPE: &str = "IR0383";

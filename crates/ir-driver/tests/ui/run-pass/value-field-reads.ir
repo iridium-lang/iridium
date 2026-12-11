@@ -1,0 +1,32 @@
+-- SPEC §3.2: int, float, bool and string are value types — reading
+-- such a field COPIES it; the record is not partially moved and can
+-- be used as a whole afterwards (passed to a function, printed,
+-- re-assigned). Owning fields (records/arrays) still move.
+
+function show(x)
+    print(x.owner)
+    print(x.balance)
+    print(x.active)
+    print(x.ratio)
+end
+
+local r = { owner = "Ada", balance = 100, active = true, ratio = 1.5 }
+
+-- four value-typed field reads...
+local o = r.owner
+local b = r.balance + 1
+local a = not r.active
+local f = r.ratio * 2.0
+
+-- ...then the record used as a whole: legal, nothing was moved out
+show(r)
+local r2 = r
+print(o .. " " .. tostring(b) .. " " .. tostring(a) .. " " .. tostring(f))
+print(r2.owner)
+
+-- nested value fields copy too
+local acct = { id = 7, profile = { name = "Grace", age = 45 } }
+local who = acct.profile.name
+local age = acct.profile.age + 1
+local r3 = acct
+print(who .. " " .. tostring(age) .. " " .. tostring(r3.id))

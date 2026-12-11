@@ -1,0 +1,35 @@
+-- iter-for (for k, v in ipairs(xs)): the index/value pair, nested
+-- arrays, break, an empty array, holes narrowing through ~= nil
+local xs = { "a", "b", "c" }
+for k, v in ipairs(xs) do
+    print(k, v)
+end
+
+local grid = { {1, 2}, {3, 4} }
+for k, row in ipairs(grid) do
+    print(k, #row, row[1], row[2])
+end
+
+local n = 0
+for k, v in ipairs(xs) do
+    n += 1
+    if k == 2 then
+        break
+    end
+end
+print("n", n)
+
+for k, v in ipairs({}) do
+    print("never")
+end
+print("empty-ok")
+
+-- ipairs stops at the first hole: this loop prints once
+local holed = { 10 }
+local second = holed[2]
+if second == nil then
+    print("hole-at-2")
+end
+for k, v in ipairs(holed) do
+    print("h", k, v)
+end

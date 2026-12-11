@@ -1,0 +1,12 @@
+print(1 < 2, 2 <= 2, 3 > 2, 3 >= 4, 1 == 1, 1 ~= 2)
+print(1.5 < 2.5, 2.5 <= 2.5, 1.0 > 2.0, 3.0 >= 3.0)
+print(1 == 1.0, 1.0 == 1, 2 ~= 2.0)
+print("abc" == "abc", "abc" ~= "abd")
+print("abc" == "ab" .. "c")
+print(true == true, false ~= true)
+print(nil == nil, nil == false)
+local a = 10
+local b = 20
+print(a < b, b < a, a <= 10, b >= 21, a == 10, b ~= 20)
+local s = "abc"
+print(s < "abd", s <= "abc", "b" > s)

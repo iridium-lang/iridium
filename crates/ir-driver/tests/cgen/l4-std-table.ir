@@ -1,0 +1,20 @@
+local xs = { 3, 1, 2 }
+table.sort(xs)
+print(xs[1], xs[2], xs[3])
+print(table.concat({ "a", "b", "c" }, "-"))
+print(table.contains({ 1, 2, 3 }, 2), table.contains({ 1, 2, 3 }, 9))
+local ys = table.map({ 1, 2, 3 }, double)
+print(ys[1], ys[2], ys[3])
+local zs = table.filter({ 1, 2, 3, 4 }, is_even)
+print(#zs, zs[1], zs[2])
+table.insert(ys, 99)
+print(#ys, ys[4])
+table.reverse(ys)
+print(ys[1], ys[4])
+print(table.remove(ys, 1), #ys)
+function double(x: int): int
+    return x * 2
+end
+function is_even(x: int): bool
+    return x % 2 == 0
+end

@@ -1,0 +1,40 @@
+local a = { 1, 2, 3 }
+print(#a, a[1], a[2], a[3])
+a[1] = 99
+print(a[1])
+local b = { }
+print(#b)
+-- nested: chained indexing narrows through and-chains + if-guards
+local nested = { { 1, 2 }, { 3, 4 } }
+local first = nested[1]
+if first ~= nil then
+    print(#first, first[2])
+end
+local outer = nested[2]
+if outer ~= nil then
+    local deep = outer[1]
+    if deep ~= nil then
+        print(deep)
+    end
+end
+-- mixed contents grow into an empty table (literals require one
+-- element type); reads are optional — narrow through an and-chain
+local mix = { }
+mix[1] = 1
+mix[2] = "two"
+mix[3] = 3.5
+mix[4] = true
+local m2 = mix[2]
+local m4 = mix[4]
+if m2 ~= nil and m4 ~= nil then
+    print(m2, m4)
+end
+local c = copy(a)
+c[2] = 42
+print(a[2], c[2])
+print(a == c, a == a)
+local i = 1
+while i <= #a do
+    print(i, a[i])
+    i += 1
+end

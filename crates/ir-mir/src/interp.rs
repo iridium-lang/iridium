@@ -50,6 +50,10 @@ use std::rc::Rc;
 pub enum Outcome {
     Ok,
     Panic(Diagnostic),
+    /// `os.exit(code)`: prints have already streamed per line (like
+    /// the tree tier); the process exits with `code` (the driver
+    /// performs the exit).
+    Exit(i32),
 }
 
 /// Default budgets. The call depth matches the tree-walker (512) so
@@ -168,18 +172,28 @@ pub struct MirVm<'a> {
     prog: &'a MirProgram,
     #[allow(dead_code)]
     an: &'a Analysis,
+    /// The main chunk's EXECUTION view (`lower::main_for_execution`):
+    /// its global slots are rewritten to `Place::Global`, so the
+    /// chunk addresses the store below exactly like function bodies
+    /// do. The analyses ran on the un-rewritten lowering.
+    main_fn: MirFn,
     print: RefCell<&'a mut dyn FnMut(&str)>,
-    /// The chunk-global store (Phase 8). Function bodies address
-    /// globals as `Place::Global(i)`; the main chunk's frame slots
-    /// 0..n_globals ARE the same storage — `BindGlobal` publishes
-    /// them at entry and every main-chunk write to a global slot is
-    /// mirrored here (see `sync_global`), so both views stay
-    /// consistent no matter which piece of code touched the value.
+    /// The chunk-global store (Phase 8) — the ONE storage for chunk
+    /// globals on this tier: the main chunk and every function body
+    /// read and write it through `Place::Global(i)`, exactly like the
+    /// tree interpreter's globals table.
     globals: RefCell<Vec<Value>>,
     alloc_sites: RefCell<BTreeMap<usize, AllocSite>>,
     steps: Cell<u64>,
     max_steps: u64,
     depth: Cell<usize>,
+    /// Call-depth budget; default MAX_CALL_DEPTH (see `run_full`).
+    max_depth: usize,
+    /// Program arguments (`os.args()`): `ir run f.ir -- a b`.
+    args: Vec<String>,
+    /// Set by `os.exit(code)`; the sentinel error it returns is
+    /// dropped by the runner in favor of [`Outcome::Exit`].
+    exit_code: Cell<Option<i32>>,
 }
 
 impl<'a> MirVm<'a> {
@@ -188,15 +202,20 @@ impl<'a> MirVm<'a> {
         an: &'a Analysis,
         print: &'a mut dyn FnMut(&str),
     ) -> MirVm<'a> {
+        let main_fn = crate::lower::main_for_execution(prog);
         MirVm {
             prog,
             an,
+            main_fn,
             print: RefCell::new(print),
             globals: RefCell::new(vec![Value::Nil; prog.n_globals]),
             alloc_sites: RefCell::new(BTreeMap::new()),
             steps: Cell::new(0),
             max_steps: MAX_STEPS,
             depth: Cell::new(0),
+            max_depth: MAX_CALL_DEPTH,
+            args: Vec::new(),
+            exit_code: Cell::new(None),
         }
     }
 
@@ -205,8 +224,13 @@ impl<'a> MirVm<'a> {
         self
     }
 
-    fn with_budget_inner(self, budget: u64) -> Self {
-        self.with_budget(budget)
+    /// Map a run result to an [`Outcome`], honoring a pending
+    /// `os.exit(code)` (its sentinel error is dropped).
+    fn finish(&self, r: Outcome) -> Outcome {
+        if let Some(code) = self.exit_code.get() {
+            return Outcome::Exit(code);
+        }
+        r
     }
 
     /// Run the top-level chunk.
@@ -307,7 +331,7 @@ impl<'a> MirVm<'a> {
     fn recursion_panic(&self, name: &str, span: Span) -> Diagnostic {
         Diagnostic::error(
             code::RECURSION_TOO_DEEP,
-            format!("`{name}` called itself more than {MAX_CALL_DEPTH} times without returning"),
+            format!("`{name}` called itself more than {} times without returning", self.max_depth),
             span,
         )
         .help("look for a missing base case in the recursion")
@@ -317,7 +341,10 @@ impl<'a> MirVm<'a> {
     fn budget_panic(&self, span: Span) -> Diagnostic {
         Diagnostic::error(
             code::RECURSION_TOO_DEEP,
-            format!("this program ran too long without finishing ({MAX_STEPS} steps)"),
+            format!(
+                "this program ran too long without finishing ({} steps)",
+                self.max_steps
+            ),
             span,
         )
         .help("check for a loop that never exits")
@@ -462,10 +489,11 @@ impl<'a> MirVm<'a> {
                         }
                     }
                     (Value::Str(s), Value::Int(i)) => {
-                        let chars: Vec<char> = s.chars().collect();
-                        if i >= 1 && (i as usize) <= chars.len() {
+                        // 1-based code point, no whole-string collect
+                        let cp = s.chars().nth((i - 1).max(0) as usize);
+                        if i >= 1 && cp.is_some() {
                             Ok(Value::Str(Rc::new(
-                                chars[(i - 1) as usize].to_string(),
+                                cp.unwrap().to_string(),
                             )))
                         } else {
                             Ok(Value::Nil)
@@ -602,9 +630,10 @@ impl<'a> MirVm<'a> {
                 }
             }
             (Value::Str(s), Value::Int(i)) => {
-                let chars: Vec<char> = s.chars().collect();
-                if i >= 1 && (i as usize) <= chars.len() {
-                    Ok(Value::Str(Rc::new(chars[(i - 1) as usize].to_string())))
+                // 1-based code point, no whole-string collect
+                let cp = s.chars().nth((i - 1).max(0) as usize);
+                if i >= 1 && cp.is_some() {
+                    Ok(Value::Str(Rc::new(cp.unwrap().to_string())))
                 } else {
                     Ok(Value::Nil)
                 }
@@ -799,7 +828,7 @@ impl<'a> MirVm<'a> {
         if fid == usize::MAX || fid >= self.prog.funcs.len() {
             return Err(self.not_a_function(call_span));
         }
-        if self.depth.get() >= MAX_CALL_DEPTH {
+        if self.depth.get() >= self.max_depth {
             let name = if fid < self.prog.funcs.len() {
                 self.prog.funcs[fid].name.clone()
             } else {
@@ -807,7 +836,13 @@ impl<'a> MirVm<'a> {
             };
             return Err(self.recursion_panic(&name, call_span));
         }
-        let fn_ = &self.prog.funcs[fid];
+        // the main chunk runs from its EXECUTION view (global slots as
+        // Place::Global — see lower::main_for_execution)
+        let fn_: &MirFn = if fid == self.prog.main {
+            &self.main_fn
+        } else {
+            &self.prog.funcs[fid]
+        };
         let mut frame = Frame {
             slots: vec![Value::Nil; fn_.local_names.len()],
         };
@@ -869,34 +904,7 @@ impl<'a> MirVm<'a> {
         match s {
             Stmt::Assign { place, value, .. } => {
                 let v = self.eval_operand(value, f, fn_)?;
-                // main-chunk global slots alias the store: a write to
-                // Local(i) in main IS a write to globals[i] (mirror
-                // before write_place takes the value)
-                let mirror = if std::ptr::eq(fn_, &self.prog.funcs[self.prog.main]) {
-                    match place {
-                        Place::Local(l) if *l < self.prog.n_globals => Some((*l, v.clone())),
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
                 self.write_place(place, v, f, fn_)?;
-                if let Some((l, v2)) = mirror {
-                    let mut g = self.globals.borrow_mut();
-                    if g.len() <= l {
-                        g.resize(l + 1, Value::Nil);
-                    }
-                    g[l] = v2;
-                }
-            }
-            Stmt::BindGlobal { idx, .. } => {
-                // main prologue: publish slot idx into the store
-                let v = f.slots.get(*idx).cloned().unwrap_or(Value::Nil);
-                let mut g = self.globals.borrow_mut();
-                if g.len() <= *idx {
-                    g.resize(*idx + 1, Value::Nil);
-                }
-                g[*idx] = v;
             }
             Stmt::GetField { place, base, field, span } => {
                 let b = self.read_place(base, f, fn_)?;
@@ -1115,6 +1123,41 @@ impl<'a> MirVm<'a> {
     }
 
     fn call_std(&self, f: ir_hir::StdFn, argv: Vec<Value>, span: Span) -> Result<Value, Diagnostic> {
+        // os.exit never returns: record the code and unwind with a
+        // sentinel error; the runner turns it into Outcome::Exit and
+        // the driver flushes + exits. Without this, buffered print
+        // lines would be lost (process::exit inside the VM would skip
+        // the line forwarding).
+        if matches!(f, ir_hir::StdFn::OsExit) {
+            let code = match argv.first() {
+                Some(Value::Int(i)) => *i as i32,
+                _ => {
+                    return Err(Diagnostic::error(
+                        ir_diag::code::BAD_OPERATION,
+                        "os.exit: the exit code must be an int".to_string(),
+                        span,
+                    ))
+                }
+            };
+            self.exit_code.set(Some(code));
+            return Err(Diagnostic::error(
+                ir_diag::code::BAD_OPERATION,
+                "os.exit".to_string(),
+                Span::dummy(),
+            ));
+        }
+        // os.args is host state: the arguments the driver passed
+        // after `--` (native binaries read their own argv[1..]).
+        if matches!(f, ir_hir::StdFn::OsArgs) {
+            let items: Vec<Value> = self
+                .args
+                .iter()
+                .map(|a| Value::Str(std::rc::Rc::new(a.clone())))
+                .collect();
+            return Ok(Value::Array(std::rc::Rc::new(std::cell::RefCell::new(
+                items,
+            ))));
+        }
         // table.map/filter are higher-order: call back into Iridium
         // functions (Phase 8) — same element-at-a-time semantics as
         // the tree-walker's call_hof.
@@ -1182,13 +1225,12 @@ impl<'a> MirVm<'a> {
                     Value::Int(i) => Value::Int(i),
                     Value::Float(f) => Value::Float(f),
                     Value::Str(s) => {
+                        // strings parse to a float (SPEC §2.4): the
+                        // declared float? is true on every path
                         let t = s.trim();
-                        if let Ok(i) = t.parse::<i64>() {
-                            Value::Int(i)
-                        } else if let Ok(f) = t.parse::<f64>() {
-                            Value::Float(f)
-                        } else {
-                            Value::Nil
+                        match t.parse::<f64>() {
+                            Ok(f) => Value::Float(f),
+                            Err(_) => Value::Nil,
                         }
                     }
                     _ => Value::Nil,
@@ -1237,44 +1279,85 @@ const NATIVE_STACK: usize = 256 * 1024 * 1024;
 
 /// Run a program end-to-end (helper mirroring `ir_interp::run`).
 /// Executes on a dedicated large-stack thread (see [`NATIVE_STACK`]).
+/// The print callback must be `Send`: it is moved into the
+/// interpreter thread and called per line (see [`run_full`]).
 pub fn run(
     prog: &MirProgram,
     an: &Analysis,
-    print: &mut dyn FnMut(&str),
+    print: &mut (dyn FnMut(&str) + Send),
 ) -> Outcome {
     run_with_budget(prog, an, MAX_STEPS, print)
 }
 
-/// Budgeted variant for tests/fuzzing.
+/// Like [`run`] with the program arguments for `os.args()`
+/// (`ir run FILE.ir -- a b` passes `["a", "b"]`).
+pub fn run_with_args(
+    prog: &MirProgram,
+    an: &Analysis,
+    args: &[String],
+    print: &mut (dyn FnMut(&str) + Send),
+) -> Outcome {
+    run_full(prog, an, args, MAX_STEPS, MAX_CALL_DEPTH, print)
+}
+
+/// Fully configured run: program arguments plus the resource budgets
+/// (`ir run --max-steps N --max-depth N --backend=mir`).
+///
+/// Print lines STREAM per line across the thread boundary: the
+/// `Send` callback is moved into the interpreter thread and invoked
+/// as each line is produced. Until Stage 5 this runner buffered all
+/// lines in a Vec and forwarded them after the run — harmless while
+/// nothing else wrote to the process stdio mid-run, but wrong the
+/// moment something can: `io.stderr` writes immediately, and an
+/// `os.run` child inherits stdio and writes while the parent is
+/// still executing. Buffered prints would land AFTER that output on
+/// this tier, reordered against the tree and native tiers.
+/// Per-line streaming makes all three agree.
+pub fn run_full(
+    prog: &MirProgram,
+    an: &Analysis,
+    args: &[String],
+    max_steps: u64,
+    max_depth: usize,
+    print: &mut (dyn FnMut(&str) + Send),
+) -> Outcome {
+    run_on_thread(prog, an, args.to_vec(), max_steps, max_depth, print)
+}
+
+/// Budgeted variant for tests/fuzzing. Print lines stream per line
+/// (see [`run_full`]).
 pub fn run_with_budget(
     prog: &MirProgram,
     an: &Analysis,
     budget: u64,
-    print: &mut dyn FnMut(&str),
+    print: &mut (dyn FnMut(&str) + Send),
 ) -> Outcome {
-    // print closure must cross the thread boundary: buffer lines and
-    // forward them after (ordering preserved; the volumes are small)
-    let mut lines: Vec<String> = Vec::new();
-    let outcome = {
-        let lines = std::sync::Mutex::new(&mut lines);
-        let mut sink = move |l: &str| lines.lock().unwrap().push(l.to_string());
-        let res = std::thread::scope(|scope| {
-            let handle = std::thread::Builder::new()
-                .stack_size(NATIVE_STACK)
-                .spawn_scoped(scope, move || {
-                    let vm = MirVm::new(prog, an, &mut sink);
-                    let vm = vm.with_budget_inner(budget);
-                    vm.run()
-                })
-                .expect("spawn interpreter thread");
-            handle.join().expect("interpreter thread panicked")
-        });
-        res
-    };
-    for l in lines {
-        print(&l);
-    }
-    outcome
+    run_on_thread(prog, an, Vec::new(), budget, MAX_CALL_DEPTH, print)
+}
+
+/// The shared runner body: execute on a [`NATIVE_STACK`] thread,
+/// streaming each print line through `print` as it is produced.
+fn run_on_thread(
+    prog: &MirProgram,
+    an: &Analysis,
+    args: Vec<String>,
+    max_steps: u64,
+    max_depth: usize,
+    print: &mut (dyn FnMut(&str) + Send),
+) -> Outcome {
+    std::thread::scope(|scope| {
+        let handle = std::thread::Builder::new()
+            .stack_size(NATIVE_STACK)
+            .spawn_scoped(scope, move || {
+                let mut vm = MirVm::new(prog, an, print);
+                vm.args = args;
+                vm.max_steps = max_steps;
+                vm.max_depth = max_depth;
+                vm.finish(vm.run())
+            })
+            .expect("spawn interpreter thread");
+        handle.join().expect("interpreter thread panicked")
+    })
 }
 
 fn op_text(op: ir_parser::BinOp) -> &'static str {
