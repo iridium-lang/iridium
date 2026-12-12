@@ -1,3 +1,36 @@
+## [Unreleased] — Stage 6, P0 part 2: the A/B verdict — cc -O2 refuted for the driver, the release profile measured 4.4x; the Rust-free recovery command fixed
+
+Measured before adopted, exactly as amended. One stage2.c (10,133,250
+bytes on the new source), four cc configurations, one corpus case +
+the 112 KB front-end probe, best of 3 (numbers and method in
+STAGE6_PLAN (g) and SELFHOST_NOTES):
+
+- **cc -O2 for D2/D3: REFUTED, not adopted.** The -O2 driver is
+  within noise of -O1 on the probe (6.0 s vs 6.1 s) while each -O2
+  link costs +25 s (51-53 s vs 27-28 s on the 10.1 MB C). The plan's
+  1.3-2x estimate assumed codegen-bound time; the emitted C is
+  straight-line and -O1 already captures it. The harness build lines
+  stay -O1; `irc build --release` keeps its -O2 link (the designed
+  user-facing semantics; typical user programs are small C).
+- **The release profile: 4.4x on the C-tier driver** (6.1 s -> 1.4
+  s) — the leak registry's per-allocation memmove is ~77% of the
+  driver's runtime, where the Rust tier's equivalent costs ~6%.
+  Opt-in and pinned (part 1); adopting it in the bootstrap legs
+  moves the fixpoint and the strict gate onto the release emission —
+  a coverage trade recorded as P0b's decision, with the measured
+  menu (stage1 `ir build --release` is free; stage2/3 `--release` is
+  the big win at that cost; a runtime.c registry rework is the
+  principled fix that keeps every gate where it is).
+- **The documented Rust-free recovery command was broken** (missing
+  `-Irt`; the first real run died on `runtime.h` not found) — caught
+  by the seed dry-run, fixed in STAGE6_PLAN (b), to be pinned by the
+  CI seed step. The seed itself validated locally: the cc -O1 driver
+  emits byte-identically to D1 on l1-hello and its compiled program
+  prints exactly `hello, world`, exit 0.
+
+No code in this commit — the measurement record and the plan-status
+flip (P0 EXECUTED; F0+ still awaiting approval).
+
 ## [Unreleased] — Stage 6, P0 part 1: `irc build --release` — the profile flag (the A/B and the CI step follow)
 
 P0's first commit: the release profile exists end to end, opt-in,

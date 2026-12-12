@@ -2697,3 +2697,48 @@ Verified locally: `cargo build --workspace`, `cargo test --no-run`,
 end). NOT run locally (per the P0 amendments): the full suite, the
 stage5f bootstrap, the corpus gauntlet — CI's job. The A/B
 measurement and the -O2 decision follow in the next unit.
+
+## Stage 6 P0, part 2: the A/B — -O2 refuted for the driver, the release profile 4.4x, the recovery command fixed
+
+Method (the amended prescription): one stage2.c, four cc
+configurations, timed on one corpus case (l1-hello.ir) and one
+front-end-heavy input (the standard probe, crates/ir-hir/src/
+analyze.rs, 112 KB / 2,620 lines / 697 diagnostics), best of 3, this
+2-core container. Numbers in STAGE6_PLAN (g); the shape:
+
+- **-O2 on the D2/D3 link lines gains nothing** (probe 6.1 -> 6.0 s)
+  and costs +25 s of cc per link (27-28 s at -O1, 51-53 s at -O2 on
+  the 10.1 MB C). The plan's 1.3-2x estimate assumed codegen-bound
+  time; the emitted C is straight-line and -O1 already captures it.
+  NOT adopted — the harness keeps -O1 (and every strict gate stays
+  -O1 regardless).
+- **The release profile is 4.4x on the C-tier driver** (6.1 -> 1.4
+  s). The leak registry (sorted array, memmove per insert/remove)
+  is ~77% of the driver's runtime; on the Cranelift tier the
+  equivalent BTreeMap bookkeeping costs ~6% (D1 1.7 s vs D1r 1.6
+  s). The 4.4x is a runtime.c implementation gap. The flag is
+  opt-in; harness adoption is a coverage decision (P0b) — moving
+  the bootstrap legs to --release moves the fixpoint and the strict
+  gate onto the release emission, and the default emission would
+  keep only the 33-case corpus parity. Recorded, recommended, NOT
+  decided here.
+- **Full-graph emission is profile-independent** (~51 s through D1
+  in every D1-profile x emission-profile combination; D1r's
+  emission is byte-identical to D1's at full scale) — the fixpoint
+  concept holds across the driver's own build profile.
+- **The documented Rust-free recovery was broken**: `cc -std=c11
+  -O1 stage2-driver.c rt/runtime.c ...` fails — runtime.h is in
+  rt/ and `#include "runtime.h"` does not find it without `-Irt`.
+  The first actual end-to-end run of those commands (the seed
+  dry-run) caught it; STAGE6_PLAN (b) is fixed, and the CI seed
+  step pins the corrected lines. Lesson recorded: an unrun
+  recovery path is an unverified recovery path — exactly why the
+  seed step exists.
+- **The seed validated locally**: cc -O1 of stage2.c produces a
+  driver whose l1-hello emission is byte-identical to D1's (2,250
+  bytes), and the compiled program prints exactly `hello, world`
+  (od-verified), exit 0.
+
+stage2.c on the new source: 10,133,250 bytes / 359,791 lines (the
+cgen_program signature grew it; the fixpoint asserts equality
+stage2.c == stage3.c on the NEW bytes, not run 3's).

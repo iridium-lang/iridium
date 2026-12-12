@@ -1,17 +1,19 @@
 # STAGE6_PLAN — language growth through the bootstrap (Part A: the plan, no code)
 
-> **STATUS: PLANNING — no feature code exists, and none will be
-> written before this plan is approved.** Stage 5 is verified on CI
-> (run 3 green end to end, tag `selfhost-stage5-done`): the fixpoint
+> **STATUS: P0 EXECUTED (this document updated in place where P0
+> corrected it); F0 and beyond still PROPOSALS — no feature code will
+> be written before each slice is approved.** Stage 5 is verified on
+> CI (run 3 green end to end, tag `selfhost-stage5-done`): the fixpoint
 > holds (stage2.c == stage3.c, 10,125,219 bytes / 359,577 lines), the
 > compiler's own C is strict-clean, and the 33-case corpus agreement
 > passed with real three-driver parity. Stage 6's subject is the
 > language itself: grow it so the compiler's own source gets simpler
 > and faster — through the bootstrap, without ever breaking the
-> fixpoint or the four-way differential. This document is Part A only:
-> the limitation inventory, the add-a-feature protocol, the feature
-> order, the performance picture, the remaining irc gaps, and the Rust
-> implementation's role. Everything here is a PROPOSAL with an
+> fixpoint or the four-way differential. The P0 outcome is recorded
+> at the end of this document (the -O2 leg refuted by measurement,
+> the release profile measured 4.4x, the harness-adoption question
+> left for approval as P0b); (a)-(f) below are the approved Part A
+> plan as written. Everything here is a PROPOSAL with an
 > estimate, not a decision; the rule carried since Stage 1.5 stands:
 > **no new language features without approval.**
 
@@ -95,12 +97,16 @@ lags" buys, and it is why no committed binary is REQUIRED. As
 Rust-free insurance on top, every green bootstrap run already
 uploads `stage2-driver.c` / `stage3-driver.c` as artifacts (ci.yml,
 success and failure alike), and tag releases attach the seed C. The
-documented recovery, no Rust toolchain needed:
+documented recovery, no Rust toolchain needed (the `-Irt` is
+required — `#include "runtime.h"` resolves relative to the C file's
+own directory first, and runtime.h lives in rt/; the pre-P0 wording
+omitted it and the first actual run of these commands failed on
+exactly that — caught by the P0 seed dry-run, now pinned by CI):
 
 ```bash
-cc -std=c11 -O1 stage2-driver.c rt/runtime.c -lm -lpthread -o cgen-driver
+cc -std=c11 -O1 -Irt stage2-driver.c rt/runtime.c -lm -lpthread -o cgen-driver
 ./cgen-driver FILE.ir > FILE.c          # the documented direct interface
-cc -std=c11 -O1 FILE.c rt/runtime.c -lm -lpthread -o prog
+cc -std=c11 -O1 -Irt FILE.c rt/runtime.c -lm -lpthread -o prog
 ```
 
 A new ~2-minute **seed self-sufficiency** step in the bootstrap job
@@ -357,3 +363,85 @@ orders cheapest-first and keeps F6 deferred.
 - Estimated total for P0+F0+F1: Rust ~700 lines, .ir ~650,
   runtime.c ~50, tests ~750 — one approval unit if the user prefers,
   or three commits, one per slice, as the protocol prescribes.
+
+## (g) The P0 outcome — measured, adopted, and refuted (this section is the record)
+
+P0 ran under the amended scope: measure first, adopt only what wins,
+no language features, no full local suite, zip for push. Three
+commits: the `--release` flag (driver + wrapper + the l6 pins), this
+measurement record, and the seed self-sufficiency CI step.
+
+**The A/B** (local, 2-core / 3 GB container, best of 3; the probe is
+`crates/ir-hir/src/analyze.rs`, THE 112 KB front-end-heavy input,
+697 diagnostics through the whole front end; the corpus case is
+`l1-hello.ir`, sub-50 ms in every configuration — the time is all in
+the front end on big inputs):
+
+| driver | build | probe |
+|---|---|---|
+| D1 (Cranelift, debug) | `ir build` | 1.7 s |
+| D1r (Cranelift, release) | `ir build --release` | 1.6 s |
+| A = cc -O1, debug emission | today's D2/D3 | 6.1 s |
+| B = cc -O2, debug emission | the -O2 axis | 6.0 s |
+| C = cc -O1, release emission | the profile axis | 1.4 s |
+| D = cc -O2, release emission | both | 1.3 s |
+
+cc of the 10,133,250-byte stage2.c + runtime.c: **-O1 27-28 s, -O2
+51-53 s (+25 s per link)**. Full-graph emission through D1: ~51 s in
+every combination of D1's own profile and the emission profile
+(tracking cost on the Cranelift tier is ~6%; emission is independent
+of the driver's own build profile — the compiler-identity datum).
+
+**Verdict 1 — cc -O2 for D2/D3: REFUTED, not adopted.** The plan's
+1.3-2x expectation does not hold for this code shape: the emitted C
+is straight-line generated code and -O1 already captures it (6.1 ->
+6.0 s, noise); the driver's cost is runtime bookkeeping, not codegen
+quality. At +25 s cc per stage and ~0 s saved, the harness build
+lines stay `-O1`. `irc build --release` still links `-O2` (the
+STAGE5_PLAN (d) design, user-facing: typical user programs are small
+C, the cc delta is negligible there, and -O2 can genuinely help
+compute-bound user code) — with the measured caveat recorded here
+for driver-scale C.
+
+**Verdict 2 — the release profile: 4.4x on the C-tier driver**
+(6.1 -> 1.4 s), far above the plan's "single-digit to tens of
+percent". The leak registry's per-allocation sorted-array memmove is
+~77% of the C driver's runtime; the Rust tier's BTreeMap equivalent
+costs ~6% — the gap is a runtime.c implementation property, not a
+language one. The flag shipped (opt-in, default emission
+byte-stable, pinned by the l6 test). **Harness adoption is NOT part
+of P0** — the plan's own framing ("default emission and the fixpoint
+are untouched") holds, and the tempting step (building stage2/3 with
+`--release`) would move the fixpoint and the strict gate onto the
+release emission, trading away the only full-scale DEFAULT-emission
+pins (the corpus agreement keeps 33-case three-driver default
+parity; the 10 MB fixpoint + strict pass would go release-only).
+That trade is P0b's call, not P0's. The measured menu, for whoever
+decides: (i) stage1 goes `ir build --release` — pure win, no
+coverage impact, saves ~6% of the stage-2 emit leg; (ii) stage2/3 go
+`--release` — stage 3's 622-1235 s CI leg drops ~4.4x to ~140-280 s,
+at the coverage trade above; (iii) a runtime.c follow-up — replace
+the sorted-array leak registry with a cheaper structure and keep
+DEBUG parity cheap on the C tier (a 5b-shaped slice with the
+leak-report goldens to re-pin). P0's recommendation: (iii) is the
+principled fix (it speeds up the DEFAULT profile everywhere without
+moving any gate), (i) is free, (ii) is the big but coverage-costly
+win — decide before F0.
+
+**Also caught by the dry-run:** the documented Rust-free recovery
+command was broken as written (missing `-Irt`; the first real run
+died on `runtime.h` not found). Fixed in (b) above; the CI seed step
+now pins the corrected commands. The seed itself validated locally:
+cc -O1 of stage2.c -> a driver whose l1-hello emission is
+byte-identical to D1's, whose compiled program prints exactly
+`hello, world` (od-verified), exit 0.
+
+**Verified locally:** `cargo build --workspace`, `cargo test
+--no-run`, the targeted `l6_irc_build_and_run_wiring` (its CgenHome
+`ir build` validates the changed cgen.ir/cgen-driver.ir end to end),
+and the A/B + seed dry-run above. **Awaits CI:** the whole ladder on
+the changed compiler source — note the fixpoint BYTES MOVE with the
+new `cgen_program` signature (stage2.c/stage3.c must stay equal to
+each other; run 3's 10,125,219 bytes is superseded by the new
+source's ~10,133,250), the corpus agreement (default emission,
+byte-stable vs run 3), and the new seed step.
