@@ -29,13 +29,16 @@ and the `.ir` side must run on **all three tiers**:
 | 2 | `compiler/lexer.ir` (port of crates/ir-lexer) + `ir lex` stable dump + three-tier differential (`tests/stage2.rs`) | done |
 | 3 | `compiler/ast.ir` + `compiler/parser.ir` (port of crates/ir-parser lib.rs + ast.rs) + `ir parse` stable AST dump + differential (`tests/stage3.rs`) | done (6 commits + 2 prep) |
 | 4 | HIR + semantic analysis (`compiler/ty.ir`, `compiler/analyze.ir`, `compiler/modules.ir`, `compiler/stdfn.ir`, `compiler/mir.ir`), `ir check --emit=resolve-stable/types-stable` dumps, differential (`tests/stage4.rs`) | plan approved with amendments (docs/STAGE4_PLAN.md). **4a done**: name resolution, scopes and module expansion. **4b done**: types and inference — `compiler/ty.ir` (the type arena) + the 4b analyzer surface + `ir check --emit=types-stable` + the 4b differential (both dumps, three tiers, 74-case battery, the self-check). **4c done**: flow narrowing (SPEC §2.5), the narrowing-region filter deleted. **4d done**: stdlib call validation (check_std_args, IR0383, the ipairs misuse), the std-shape carve-out deleted — every diagnostic the plan assigns to 4a–4d is now compared in full on all three tiers. **NEXT: the decision gate** (docs/STAGE4_GATE.md) on 4e (MIR lowering + the four analyses) vs stopping at the front-end milestone; 4f (moveck/modes) only after that decision. The Rust analyzer stays the default everywhere; the .ir analysis runs only behind the harness and drivers. **GATE DECIDED**: the front-end milestone is banked first — `irc check` (crates/ir-driver/src/irc.rs, tests/stage4_milestone.rs, tag `selfhost-frontend-milestone`) runs the self-hosted front end and delegates only the MIR-level analyses to Rust, byte-identical to `ir check` — then one profiling/cleanup unit, then slice 4e-1 (mir.ir + lowering + the --emit=mir byte-diff), stopping after each. **4e done** (4e-1 mir.ir + the printer; 4e-2 definite-init + partial moves; 4e-3 iterator invalidation + borrow conflicts — all four MIR analyses of analysis.rs self-hosted, in emission order). **4f done**: the moveck/mode port, the last harness carve-outs deleted (FULL stdout/stderr/exit comparison, no phantom rule), `irc check` fully self-hosted with no handover — **Stage 4 COMPLETE** (docs/STAGE4_DONE.md, tag `selfhost-stage4-done`) |
-| 5 | self-compilation: the C backend (`compiler/cgen.ir` consuming mir.ir) + the C runtime (`rt/runtime.c`, replicating ir-rt + stdexec) + `irc build`/`irc run` + the stage1/2/3 bootstrap fixpoint | **Plan approved with conditions** (os.run: argv arrays only, exit code int / 128+signal / nil on spawn failure, identical on all tiers with failure-case tests). **5a done** (two commits): the MIR print-streaming fix + the four os.* builtins (StdFn 46-49, semantics shared through stdexec — identical by construction —, stdfn.ir rows, SPEC §13/USAGE, the 9-test battery + 3 ui corpus cases). Estimate flags: .ir +14/+12 net (est ~60, under); Rust impl+docs ~245 (est ~250, on the nose); tests (~520) and the streaming fix (~60) were outside the estimate — total slice ~830 lines, flagged to the user per the 50% rule. **NEXT: 5b** (rt/runtime.c + runtime.h, tested standalone with cc-compiled goldens) — independent of 5a/5c ordering. |
+| 5 | self-compilation: the C backend (`compiler/cgen.ir` consuming mir.ir) + the C runtime (`rt/runtime.c`, replicating ir-rt + stdexec) + `irc build`/`irc run` + the stage1/2/3 bootstrap fixpoint | **done and VERIFIED ON CI** — 5a..5f complete (docs/STAGE5_DONE.md). Three CI runs: run 1 flushed two codegen bugs at the warning gate (fixed in cgen.ir); run 2 held the fixpoint and passed the strict gate but tripped three harness bugs in the never-run corpus leg (fixed in tests/stage5f.rs); **run 3 GREEN end to end** — the strict pass clean, the fixpoint held (stage2.c == stage3.c, 359,577 lines / 10,125,219 bytes), the 33-case corpus agreement green with real D1/D2/D3 parity, ~1 h on ubuntu-latest. Tag `selfhost-stage5-done` (`selfhost-stage5-unverified` superseded, kept for the record) |
+| 6 | language growth through the bootstrap: the limitation inventory, the add-a-feature protocol (Rust never lags), the feature order, performance, the irc gaps, the Rust role | **Part A (the plan, no code) — docs/STAGE6_PLAN.md, awaiting approval. No feature code before approval.** |
 
 Approvals so far: Stage 1.5 approved Stage 2; Stage 2 approved Stage 3;
 Stage 3 approved Stage 4 scoping; the Stage 4 plan was approved with
 amendments (slice-by-slice with stops, Rust analyzer stays default,
 SELFHOST_NOTES updated per slice, decision gate after 4d); Stage 4
-completion approved Stage 5 scoping (Part A only, no code).
+completion approved Stage 5 scoping (Part A only, no code); Stage 5
+verification (the green CI run 3) approved Stage 6 scoping (Part A
+only, no code — docs/STAGE6_PLAN.md).
 **Rule carried between stages: no new language features without
 approval; plain compiler bugs may be fixed directly with a regression
 test.** One commit per logical unit, `cargo test --workspace` green
@@ -2583,3 +2586,54 @@ The tag flips: `selfhost-stage5-done` on the verified commit;
 (it marks the pre-verification state the packaging commit
 documented). Still never run: the full suite (`STAGE4_FULL=1
 STAGE5_FULL=1`) — the manual `full` job, on demand.
+
+## Stage 6 Part A: the growth plan (no code)
+
+Stage 5's verification approved Stage 6 scoping; the plan is
+docs/STAGE6_PLAN.md (this section is the log entry). Part A only —
+no feature code exists or is proposed for writing before approval.
+The plan's contents, in one pass:
+
+- **(a) The limitation inventory, ranked** by lines/time saved in
+  compiler/*.ir per unit of risk: 1. no multiple returns (the
+  helper-record class, the nil-first trap); 2. no keyed maps (the
+  parallel-array stores — 831 table.insert/remove lines today);
+  3. and/or neither narrow nor fall back (SPEC §2.5 already
+  specifies `x or 0`); 4. no named record types; 5. array reads
+  always T?; 6. arrays of records do not propagate (the arenas
+  stay flat regardless); 7. module-level local collisions; 8.
+  tonumber float-only; then the deep/deferred tail (field-move
+  relaxation, one-line `if`, closures, by-design items).
+- **(b) The bootstrap protocol**: Rust never lags. Three commits per
+  feature — Rust commit, port commit (.ir + C + corpus, source
+  F-free), adoption commit — each CI-certified; the seed is the
+  port commit's green bootstrap run (Rust stage 1 always rebuilds
+  it from source; the artifacts are Rust-free insurance, with a
+  documented cc-only recovery and a new ~2-min seed
+  self-sufficiency CI step); a per-feature forbidden-syntax grep
+  gate in quick-tests keeps compiler/*.ir F-free until then.
+- **(c) The order**: P0 performance (no language change), F0
+  hygiene, F1 or-fallback/and-narrowing, F2 multiple returns, F3
+  named records, F4 map<K,V>, F5 arrays-of-records, F6 closures
+  deferred indefinitely. Per-feature SPEC/Rust/.ir/C/tests/risk/
+  estimates are in the plan.
+- **(d) Performance**: stage 3 is the self-hosted front end at the
+  ~50x factor; the STEP-2 quadratics are gone and the residuals
+  documented. Wins, measured-first: cc -O2 on the D2/D3 link lines
+  (strict gate stays -O1), the release profile (leak tracking off,
+  checked arithmetic kept), F1/F2 adoption. NO cgen optimization
+  pass (cc's job; fixpoint churn).
+- **(e) The irc gaps**: --release do now (P0); fmt and --json/--time/
+  --deny-warnings later; repl never for irc; error texts split —
+  front-end and runtime texts are already byte-pinned, the ENOENT
+  hardcode is never; ASCII-only case mapping never in Stage 6
+  (the deliberate 5b decision, golden-pinned).
+- **(f) The Rust role**: co-developed, Rust-first — the permanent
+  stage 1 and the reference oracle; Rust may lead .ir by exactly
+  one slice, never lag. Frozen-seed rejected on the record. CI
+  cost: structure unchanged, per-feature growth linear and small,
+  P0 expected to CUT the bootstrap wall time.
+
+STOPPING here for the Stage 6 Part A approval. The estimated first
+unit (P0+F0+F1): Rust ~700 lines, .ir ~650, runtime.c ~50, tests
+~750.
