@@ -1,3 +1,64 @@
+## [Unreleased] — Stage 6, P0b: the leak registry reworked — tracking stays ON in the default profile at ~1/4 the price
+
+The P0 recommendation (iii), executed and measured. The 5b leak
+registry was a sorted array of (ptr, site) in pointer order — binary
+search + memmove per insert AND per remove, bought to reproduce
+BTreeMap's iteration order. P0 measured its cost at ~77% of the
+C-tier driver; P0b profiled WHERE it goes, then replaced the
+structure without moving a single observable byte:
+
+- **The profile first** (the instrumented registry, 112 KB probe):
+  798,274 inserts + 731,786 removes, ~23 BILLION array-element
+  moves (avg live set ~40k, peak 68,300; ~14,700 elements moved per
+  op) — 2.407 s insert + 2.283 s remove = 4.690 s of the 6.098 s
+  debug run (76.9%, split ~51/49; the binary searches, the 14
+  grows, everything else: noise). The cost is the memmove shifts on
+  BOTH sides, not one hot path.
+- **The rework**: an open-addressing hash map keyed by pointer
+  (linear probing, power-of-two capacity, fibonacci indexing,
+  tombstone deletes, >= 1/4 slots always empty) — insert and remove
+  O(1) amortized. BTreeMap's iteration order is reproduced where it
+  is the only observable: `rt_report_leaks` gathers the reportable
+  entries and sorts ONCE by pointer (qsort, unique keys) before the
+  unchanged emission. A hash set over an intrusive list: no header
+  or ABI surface moves, no call site changes — the smallest diff
+  that keeps the ordering contract.
+- **The A/B re-run** (same inputs, best of 3, same container): the
+  112 KB probe in the DEFAULT profile drops 6,122 ms -> 1,400 ms
+  (4.37x); the --release probe is unchanged (1,278 -> 1,271 ms —
+  release never touches the registry); l1-hello stays 3 ms / 2 ms.
+  The debug/release gap collapses from 4.85x to 1.10x: tracking ON
+  now costs ~10%, not ~79%. Full-compiler emission (the CI stage-3
+  leg's core): 43 s new vs >600 s old (killed at 600 s; CI's own
+  stage-3 record is 622-1235 s) — the bootstrap leg should drop
+  ~10x with every gate still on the DEFAULT emission. P0's
+  harness-adoption question (ii) is thereby MOOT: the speed is
+  there without trading any coverage.
+- **Nothing observable moved**: all 33 corpus cases emit
+  byte-identically old vs new; the probe's 1,775 diagnostics are
+  byte-identical; the full-scale fixpoint holds LOCALLY (D2-new
+  emits stage3.c == stage2.c, 10,133,250 bytes — the bytes did not
+  move, as predicted: runtime.c is linked into the driver, never
+  emitted); the l5-cycle-leak program's leak report is
+  byte-identical (exit 101, 2x IR0620). Peak RSS +1.8 MB (the
+  table's slots at 68k live).
+- **The teeth followed the code**: rt_harness_has_teeth's
+  "leak report reversed" mutation probed the old report loop's
+  text; re-pointed at the new emission loop (same intent — a
+  reversed report must fail the order golden). The goldens
+  themselves are UNCHANGED and pass: rt_golden_b_leak_order (C vs
+  Rust leg byte-for-byte, ASan/UBSan transparent), the ops/std/
+  protocol batteries, the case golden — 7/7.
+
+Verified locally: the strict -Wall -Wextra -Werror -pedantic -O1
+compile of rt/runtime.c (plain AND ASan/UBSan modes), `cargo build
+--workspace`, `cargo test --no-run`, the seven stage5 runtime tests,
+and the measurements above. Awaits CI: the five jobs on the changed
+runtime — the full suite, the fixpoint + strict gate + corpus
+agreement legs, the seed self-sufficiency step (its cc line picks up
+the new runtime.c), and the bootstrap timing report where the
+stage-3 speedup lands.
+
 ## [Unreleased] — Stage 6, P0 part 3: the seed self-sufficiency CI step — the Rust-free recovery is pinned, not aspirational
 
 A new step in the `bootstrap` job, between the stage5f test and the

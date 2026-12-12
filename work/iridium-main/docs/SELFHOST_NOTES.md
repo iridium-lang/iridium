@@ -2776,3 +2776,93 @@ P0 status after this commit: all three deliverables done (the
 harness-adoption question the A/B opened (the 4.4x release-profile
 win vs fixpoint coverage) is recorded as P0b and awaits a decision;
 F0 awaits approval. STOPPING for the go.
+
+## Stage 6 P0b: the leak registry reworked — the sorted array is gone, the order is not
+
+The decision came back: tracking stays ON in the default profile;
+make it cheap. Profile first, smallest change that keeps the
+ordering contract, no default-emission move, no full local suite.
+
+**The profile (before touching anything).** A scratch copy of
+runtime.c with counters + CLOCK_MONOTONIC timers around
+rt_leak_insert_sorted / rt_leak_remove, atexit-dumped (the driver
+exits through os.exit, so the report path never runs — the whole
+tracking cost IS insert+remove). On the 112 KB probe (6.098 s
+debug / 1.257 s release = 79.4% black-box tracking share, matching
+P0's ~77%): **798,274 inserts, 731,786 removes (0 misses), 2.407 s
+in insert + 2.283 s in remove = 4.690 s, 76.9% of the whole run,
+split ~51/49.** The mechanism is the memmove: ~14,700 elements
+moved per op on average (avg live set ~40k, peak 68,300) — 22.79
+BILLION element moves in one probe run. The binary searches
+(log2(40k) ~ 16 compares), the 14 array grows, everything else:
+noise. So the answer to "insert, remove, or something else" is:
+BOTH, almost exactly half and half, and it is all shift cost.
+
+**The design.** Hash map keyed by pointer, not an intrusive list:
+an intrusive list needs the index (or prev/next) stored in every
+object header — an ABI/header surface shared with the Rust
+staticlib leg and every alloc call site; the hash map is confined
+to the registry block. Open addressing, linear probing,
+power-of-two capacity, fibonacci indexing (heap addresses are
+aligned; the multiply spreads the high bits), NULL/tombstone slot
+states, >= 1/4 slots always empty (rehash at 3/4 occupancy,
+tombstones recycled on insert and cleared on rehash) — insert and
+remove O(1) amortized, probes guaranteed to terminate. The ORDER
+contract moves to the one place it is observable:
+rt_report_leaks gathers the reportable entries (site != u32::MAX)
+and qsorts ONCE by pointer — BTreeMap's iteration order, unique
+keys, deterministic — then runs the unchanged emission loop. The
+5b goldens were not touched and pass (C leg vs Rust leg
+byte-for-byte, ASan/UBSan byte-transparent); the one test that
+DID move is rt_harness_has_teeth, whose "leak report reversed"
+mutation probed the old loop's source text — re-pointed at the
+new emission loop, same intent (a reversed report must fail the
+order golden). Net runtime.c: +121/-47 non-comment lines — 48%
+over the plan's ~50-line runtime.c anchor (that anchor covered
+P0+F0+F1; P0 used none of it), inside the 50% rule, stated here.
+
+**The A/B re-run** (same stage2.c, same probe and l1-hello, best
+of 3, the before binaries built with the old runtime):
+
+| input / profile | old runtime | new runtime | |
+|---|---|---|---|
+| probe, DEFAULT (track on) | 6,122 ms | **1,400 ms** | 4.37x |
+| probe, --release (track off) | 1,278 ms | 1,271 ms | noise |
+| l1-hello, DEFAULT | 3 ms | 3 ms | — |
+| l1-hello, --release | 2 ms | 2 ms | — |
+
+Tracking ON now costs ~10% (1,400 vs 1,271) instead of ~79%. The
+full-compiler emission (the CI stage-3 leg's core, the workload
+that made it 622-1235 s): 43 s with the new runtime vs >600 s
+with the old one (killed at the 600 s timeout locally) — the
+bootstrap leg should drop ~10x, every gate still on the DEFAULT
+emission. P0's harness-adoption menu item (ii) — stage2/3 going
+--release at the coverage cost — is thereby MOOT: (iii) delivered
+the speed without moving any gate. Item (i) (stage1 --release,
+~6%) remains a free micro-win, unadopted, now barely worth the
+ink. Peak RSS +1.8 MB (30.2 -> 32.0 MB on the probe — the table's
+slots at 68k live), against a 10 MB-emission working set.
+
+**Nothing observable moved.** All 33 corpus cases: emission
+byte-identical old vs new (exit codes agree). The probe's 1,775
+diagnostics: byte-identical. The full-scale fixpoint, verified
+LOCALLY this time: D2-new (same stage2.c, new runtime.c) emits
+stage3.c == stage2.c, 10,133,250 bytes — the bytes did NOT move,
+exactly because runtime.c is linked into the driver and never
+emitted. The l5-cycle-leak program, compiled with old vs new
+runtime: leak report byte-identical, exit 101, 2x IR0620.
+
+**Verified locally:** the strict -Wall -Wextra -Werror -pedantic
+-O1 compile of rt/runtime.c in BOTH modes (plain and ASan+UBSan
+-fno-sanitize-recover, the stage5 harness's own cc lines), cargo
+build --workspace, cargo test --no-run, the seven stage5 runtime
+tests (rt_golden_a/b/c, the ops/std/protocol batteries, the
+teeth). NOT run locally, per the amended protocol: the full
+suite, the stage5f bootstrap, the corpus gauntlet — CI's job.
+**Awaits CI:** the five jobs on the changed runtime, the seed
+step's cc line (it picks up the new runtime.c — the seed driver
+must still emit byte-identically to D3), and the bootstrap timing
+report where the ~10x stage-3 drop lands.
+
+P0b status after this commit: done. F0 awaits approval. STOPPING
+for the go.

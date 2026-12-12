@@ -1,8 +1,10 @@
 # STAGE6_PLAN — language growth through the bootstrap (Part A: the plan, no code)
 
-> **STATUS: P0 EXECUTED (this document updated in place where P0
-> corrected it); F0 and beyond still PROPOSALS — no feature code will
-> be written before each slice is approved.** Stage 5 is verified on
+> **STATUS: P0 + P0b EXECUTED (this document updated in place
+> where they corrected it; P0b's harness-adoption question is
+> RESOLVED by measurement — see (h)); F0 and beyond still PROPOSALS
+> — no feature code will be written before each slice is approved.**
+> Stage 5 is verified on
 > CI (run 3 green end to end, tag `selfhost-stage5-done`): the fixpoint
 > holds (stage2.c == stage3.c, 10,125,219 bytes / 359,577 lines), the
 > compiler's own C is strict-clean, and the 33-case corpus agreement
@@ -12,7 +14,9 @@
 > fixpoint or the four-way differential. The P0 outcome is recorded
 > at the end of this document (the -O2 leg refuted by measurement,
 > the release profile measured 4.4x, the harness-adoption question
-> left for approval as P0b); (a)-(f) below are the approved Part A
+> left for approval as P0b; P0b's outcome — the registry reworked,
+> the default profile 4.37x, the question moot — follows it as (h));
+> (a)-(f) below are the approved Part A
 > plan as written. Everything here is a PROPOSAL with an
 > estimate, not a decision; the rule carried since Stage 1.5 stands:
 > **no new language features without approval.**
@@ -445,3 +449,60 @@ new `cgen_program` signature (stage2.c/stage3.c must stay equal to
 each other; run 3's 10,125,219 bytes is superseded by the new
 source's ~10,133,250), the corpus agreement (default emission,
 byte-stable vs run 3), and the new seed step.
+
+## (h) The P0b outcome — the leak registry reworked; the default profile got the 4.4x, every gate stayed put
+
+The decision on (g)'s menu: option (iii), the principled fix.
+Executed and measured (full record in SELFHOST_NOTES and the
+CHANGELOG):
+
+**Profile first** (instrumented registry, the 112 KB probe, 6.098 s
+debug run): 798,274 inserts + 731,786 removes; 2.407 s insert +
+2.283 s remove = 4.690 s, **76.9% of the run, split ~51/49** — the
+cost is the memmove shifts on BOTH sides (~23 billion element
+moves, avg live set ~40k, peak 68,300), not one hot path; the
+binary searches and the 14 grows are noise.
+
+**The rework**: an open-addressing hash map keyed by pointer
+(linear probing, power-of-two capacity, fibonacci indexing,
+tombstone deletes, >= 1/4 slots always empty) — O(1) amortized
+insert and remove. BTreeMap's iteration order is reproduced where
+it is the only observable: rt_report_leaks gathers the reportable
+entries and qsorts once by pointer before the unchanged emission.
+Chosen over the intrusive list because nothing outside the
+registry block moves — no header/ABI surface, no call sites. Net
+runtime.c +121/-47 non-comment lines, 48% over the ~50-line
+runtime.c anchor for the whole stage (P0 used none of it) — inside
+the 50% rule, recorded.
+
+**Measured after** (same inputs, best of 3): the probe in the
+DEFAULT profile 6,122 -> 1,400 ms (4.37x); --release unchanged
+(1,278 -> 1,271 — release never touches the registry); l1-hello
+3/3 ms and 2/2 ms. Tracking ON costs ~10% instead of ~79%. The
+full-compiler emission (the CI stage-3 leg's core): 43 s new vs
+>600 s old — the bootstrap leg should drop ~10x with every gate
+still on the DEFAULT emission.
+
+**Consequences for (g)'s menu**: (ii) — stage2/3 going --release
+at the coverage cost — is MOOT; the speed is in the default
+profile now, and the fixpoint + strict gate stay where the
+coverage is. (i) — stage1 at --release, ~6% of the stage-2 emit
+leg — remains technically free and is left unadopted (the ink
+costs more than the seconds). The release FLAG keeps its
+user-facing meaning (SPEC 8.1: tracking off for user programs).
+
+**Nothing observable moved**: 33/33 corpus emissions byte-identical
+old vs new; the probe's diagnostics byte-identical; the fixpoint
+verified at full scale LOCALLY (D2-new emits stage3.c == stage2.c,
+10,133,250 bytes — runtime.c is linked, never emitted); the
+l5-cycle-leak report byte-identical (exit 101, 2x IR0620). The
+5b goldens pass unchanged (C vs Rust leg, ASan/UBSan transparent);
+rt_harness_has_teeth's order-reversal mutation was re-pointed at
+the new emission loop — the goldens' teeth, not their text.
+
+**Verified locally**: strict -Werror -pedantic -O1 compile of
+runtime.c (plain + ASan/UBSan), cargo build --workspace, cargo
+test --no-run, the seven stage5 runtime tests. **Awaits CI**: the
+five jobs on the changed runtime — the full suite, the fixpoint +
+strict gate + corpus agreement, the seed step (its cc line picks
+up the new runtime.c), and the bootstrap timing report.
