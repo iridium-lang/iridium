@@ -10,7 +10,10 @@
 #                  including the ASan/UBSan legs
 #   bootstrap      stage5f — the stage1 -> stage2 -> stage3 fixpoint;
 #                  uploads stage2.c / stage3.c / build logs / timing
-#                  as artifacts on success AND failure
+#                  as artifacts on success AND failure; then the seed
+#                  self-sufficiency step re-builds a compiler from the
+#                  uploaded stage2.c with cc ALONE (the documented
+#                  Rust-free recovery) and runs a corpus case through it
 #   full           manual (workflow_dispatch) only: the whole
 #                  workspace with STAGE4_FULL=1 and STAGE5_FULL=1
 #
@@ -116,6 +119,46 @@ jobs:
         run: |
           set -o pipefail
           cargo test --locked -p ir-driver --test stage5f -- --nocapture 2>&1 | tee stage5f-build-and-test.log
+      - name: Seed self-sufficiency — the Rust-free recovery, CI-pinned
+        # The documented recovery from docs/STAGE6_PLAN.md (b), run for
+        # real on the just-built artifact: no cargo, no ir, no rustc —
+        # cc alone rebuilds a working compiler from stage2-driver.c,
+        # which then compiles and runs a corpus case through the
+        # documented direct interface. The commands are the documented
+        # ones verbatim, -Irt included (the pre-P0 wording omitted it
+        # and the first real run of them failed on exactly that). Only
+        # runs when the bootstrap test itself passed; a broken recovery
+        # fails the job (the artifact steps below still run, always()).
+        run: |
+          set -euxo pipefail
+          home=""
+          for base in "${TMPDIR:-/tmp}" "$RUNNER_TEMP" /tmp; do
+            for d in "$base"/irr_stage5f_home_*; do
+              [ -d "$d" ] || continue
+              [ -f "$d/stage2-driver.c" ] || continue
+              home="$d"
+              break
+            done
+            if [ -n "$home" ]; then
+              break
+            fi
+          done
+          if [ -z "$home" ]; then
+            echo "::error::no stage5f milestone home with stage2-driver.c found"
+            exit 1
+          fi
+          cd "$home"
+          # 1. the documented recovery, verbatim: cc only
+          cc -std=c11 -O1 -Irt stage2-driver.c rt/runtime.c -lm -lpthread -o seed-cgen-driver
+          # 2. the seed driver compiles one corpus case (the direct interface)
+          ./seed-cgen-driver corpus/l1-hello.ir > seed-l1-hello.c
+          grep -q irr_main seed-l1-hello.c
+          # 3. its emission matches the stage3 driver's — the uploaded C IS the compiler
+          ./stage3-driver corpus/l1-hello.ir > d3-l1-hello.c
+          cmp seed-l1-hello.c d3-l1-hello.c
+          # 4. the emitted program builds and runs with the documented second command
+          cc -std=c11 -O1 -Irt seed-l1-hello.c rt/runtime.c -lm -lpthread -o seed-hello
+          test "$(./seed-hello)" = "hello, world"
       - name: Collect the emitted C, logs and timing
         if: always()
         run: |

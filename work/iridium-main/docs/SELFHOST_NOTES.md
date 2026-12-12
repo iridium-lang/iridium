@@ -2742,3 +2742,37 @@ analyze.rs, 112 KB / 2,620 lines / 697 diagnostics), best of 3, this
 stage2.c on the new source: 10,133,250 bytes / 359,791 lines (the
 cgen_program signature grew it; the fixpoint asserts equality
 stage2.c == stage3.c on the NEW bytes, not run 3's).
+
+## Stage 6 P0, part 3: the seed self-sufficiency CI step
+
+The (b) recommendation, wired: a new step in ci.yml's `bootstrap`
+job, between the stage5f test and the artifact collection. On a
+green bootstrap run it (1) finds the milestone home (the artifact
+step's discovery loop), (2) runs the documented Rust-free recovery
+VERBATIM — `cc -std=c11 -O1 -Irt stage2-driver.c rt/runtime.c -lm
+-lpthread -o seed-cgen-driver`, no cargo/ir/rustc anywhere in the
+step, (3) has the seed driver compile corpus/l1-hello.ir through
+the direct interface and requires the emission byte-equal to the
+stage3 driver's on the same case, and (4) builds and runs the
+emitted program with the documented second command, requiring
+exactly `hello, world`. Success-only placement: a broken recovery
+fails the job, while the always() artifact steps still collect
+everything.
+
+The step body was dry-run locally end to end against a simulated
+home (irr_stage5f_home_* shape, D1 standing in for stage3-driver
+because the real D3 costs a full slow stage-3 leg locally); the
+real seed-vs-D3 comparison happens on CI, where D3 exists for free.
+Cost: ~1 min of cc (the 27-28 s -O1 link measured in part 2, plus
+the small case compile) — the plan's ~2-min estimate holds.
+
+What this pins that nothing else did: the recovery path itself.
+Before this, the documented commands had never been executed end to
+end — and indeed they were broken (the -Irt omission, part 2). An
+unrun recovery path is an unverified recovery path.
+
+P0 status after this commit: all three deliverables done (the
+--release flag, the A/B with its verdicts, the seed step). The
+harness-adoption question the A/B opened (the 4.4x release-profile
+win vs fixpoint coverage) is recorded as P0b and awaits a decision;
+F0 awaits approval. STOPPING for the go.

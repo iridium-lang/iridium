@@ -1,3 +1,27 @@
+## [Unreleased] — Stage 6, P0 part 3: the seed self-sufficiency CI step — the Rust-free recovery is pinned, not aspirational
+
+A new step in the `bootstrap` job, between the stage5f test and the
+artifact collection (success-only: a broken recovery fails the job;
+the artifact steps still run on any outcome):
+
+1. locate the stage5f milestone home (the artifact step's own
+   discovery loop — proven by CI run 3);
+2. `cc -std=c11 -O1 -Irt stage2-driver.c rt/runtime.c -lm -lpthread
+   -o seed-cgen-driver` — the documented recovery VERBATIM (no
+   cargo, no `ir`, no rustc — cc alone rebuilds a compiler from the
+   uploaded C);
+3. the seed driver compiles one corpus case (`l1-hello.ir`) through
+   the documented direct interface, and its emission must be
+   byte-identical to the stage3 driver's on the same case — the
+   uploaded C IS the compiler, and the recovery reproduces it;
+4. the emitted program builds and runs with the documented second
+   command and prints exactly `hello, world`.
+
+The step body was dry-run locally end to end against a simulated
+home (D1 standing in for stage3-driver — the real D3 comparison
+runs on CI). Expected cost: ~1 minute of cc — the plan's ~2-minute
+estimate holds. Awaits CI: the step's first real run.
+
 ## [Unreleased] — Stage 6, P0 part 2: the A/B verdict — cc -O2 refuted for the driver, the release profile measured 4.4x; the Rust-free recovery command fixed
 
 Measured before adopted, exactly as amended. One stage2.c (10,133,250
