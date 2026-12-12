@@ -1,3 +1,48 @@
+## [Unreleased] — Stage 6, P0 part 1: `irc build --release` — the profile flag (the A/B and the CI step follow)
+
+P0's first commit: the release profile exists end to end, opt-in,
+with the default emission pinned byte-stable. No language change,
+no runtime.c change (`irr_boot(bool track)` already had the switch —
+5b built it; P0 just threads a flag to it).
+
+- `cgen-driver FILE [--release]` (the documented direct interface):
+  the flag is parsed after FILE, exactly check-driver's
+  `--show-modes` pattern, and forwarded as `cgen_program`'s new
+  third parameter.
+- `compiler/cgen.ir`: `cgen_program(lc, src, rel: bool)` →
+  `emit_main_shim(g, rel)`; the main shim's `pthread_create` boot
+  argument emits `1` (debug, the default) or `0` (release). The
+  DEFAULT emission is byte-identical to the pre-P0 output — the
+  flag changes exactly one emitted line, the boot argument.
+- `irc build FILE [--release]`: the wrapper forwards the flag to
+  the driver and links at `-O2` when it is given (`-O1` default —
+  the STAGE5_PLAN (d) design; the P0 A/B measurement decides
+  whether the default itself flips, in the next commit). `irc run`
+  stays profile-less (build-only, like the plan's usage line).
+- The profile's semantics, pinned by the extended l6 wiring test:
+  the two builds' C differs in exactly the boot line (content
+  asserted: `(void *)(intptr_t)1` vs `0`), the release binary runs
+  with the oracle's output, and a leaking program
+  (l5-cycle-leak.ir) reports IR0620 and exits 101 in a debug build
+  but exits 0 with no report under `--release` — SPEC 8.1's
+  checked arithmetic is unconditional in the C runtime, so release
+  keeps every panic.
+- What this does NOT touch: the bootstrap harness (stage5f.rs) and
+  every strict `-Wall -Wextra -Werror -pedantic` gate in the test
+  harnesses — separate cc lines, all still `-O1` (gcc's warning set
+  is optimization-dependent; the gate's meaning must not move). The
+  fixpoint and the corpus agreement keep verifying the DEFAULT
+  emission; the compiler's own C changes shape (the new
+  `cgen_program` signature is in the source), so stage2.c/stage3.c
+  bytes move — they must stay equal to EACH OTHER, not to run 3's
+  10,125,219 bytes.
+
+Verified locally: `cargo build --workspace`, `cargo test --no-run`,
+and the targeted `l6_irc_build_and_run_wiring` (which builds the
+driver from the changed sources through `ir build` — the .ir change
+validated end to end). Awaits CI: the whole ladder on the changed
+compiler source.
+
 ## [Unreleased] — CI run 3: GREEN end to end — the fixpoint, the strict gate, and the 33-case corpus agreement all verified ON CI; the tag flips to selfhost-stage5-done
 
 Run 3 of the `bootstrap` job — the first on the run-2-fixed tree —

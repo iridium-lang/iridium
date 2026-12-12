@@ -123,7 +123,7 @@ compiles them.
 
 ```
 irc check FILE [--emit=resolve-stable|types-stable] [--show-modes]
-irc build FILE [-o NAME | --out=NAME]     # emit C, cc it against rt/runtime.c
+irc build FILE [-o NAME | --out=NAME] [--release]  # emit C, cc it against rt/runtime.c
 irc run   FILE [-- ARGS]                   # build to a temp, run, clean up
 ```
 
@@ -131,9 +131,16 @@ The produced executable is standalone: no Rust, no Cranelift, no
 Iridium libraries — just the emitted C linked with `rt/runtime.c`
 (the C text is kept next to the output for inspection, like `ir
 build` keeps the `.o`). A rejected program prints the front end's
-diagnostics verbatim and exits 1; `--release` is rejected (the C
-backend emits the debug profile, leak tracking on — `ir build`'s
-default).
+diagnostics verbatim and exits 1. `--release` (build-only) is
+`ir build --release`'s mirror: the emitted C boots with leak
+tracking off (`irr_boot(0)`; checked arithmetic stays per SPEC 8.1,
+so every runtime panic survives) and the cc link line moves to
+`-O2`. The default (no flag) emission is byte-identical to the
+output before the flag existed — `--release` changes exactly one
+emitted line, the boot argument — so the bootstrap fixpoint and the
+corpus agreement keep pinning the debug profile; a leaking program
+reports IR0620 and exits 101 in a debug build but exits cleanly
+under `--release` (no tracking, no report).
 
 `irc` finds its pieces next to its own binary or on `PATH`, and the
 environment can pin them explicitly: `IRC_FRONTEND` (check driver),

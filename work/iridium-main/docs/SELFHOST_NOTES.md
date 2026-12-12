@@ -2637,3 +2637,63 @@ The plan's contents, in one pass:
 STOPPING here for the Stage 6 Part A approval. The estimated first
 unit (P0+F0+F1): Rust ~700 lines, .ir ~650, runtime.c ~50, tests
 ~750.
+
+## Stage 6 P0, part 1: `--release` through the driver and the wrapper
+
+P0 approved with amendments: measure first (A/B, adopt only what
+wins), P0 only then stop, no language features, no full local suite,
+zip for push. This is the flag half — the profile exists end to end
+before any timing decides adoption.
+
+**What changed** (one logical unit, the flag):
+
+- `cgen-driver.ir`: `--release` parsed after FILE (check-driver's
+  `--show-modes` pattern — args[1] is the file, flags scan from 2),
+  forwarded as `CG.cgen_program(lc, src, release)`.
+- `compiler/cgen.ir`: `cgen_program`'s third parameter `rel: bool`
+  flows to `emit_main_shim(g, rel)`; the boot argument emits
+  `tostring(track)` with `track = rel and 0 or 1` spelled as a
+  two-arm `if` (the language has no `and/or` expressions —
+  limitation #3; the plain shape keeps cgen.ir F-free before F1).
+- `irc.rs`: `build` accepts `--release` (the old explicit rejection
+  is gone), `emit_c` forwards it to the driver (FILE first, flag
+  after — the drivers' convention), `link_c` takes the profile and
+  links `-O2` with it / `-O1` without (STAGE5_PLAN (d); whether the
+  DEFAULT flips is the A/B's call, next unit). `run` stays
+  profile-less. USAGE.md's irc section updated.
+
+**What did NOT change, deliberately:**
+
+- `rt/runtime.c`: nothing. `irr_boot(bool track)` has had the switch
+  since 5b; release just passes 0. Checked arithmetic (SPEC 8.1) is
+  unconditional in the C runtime — release keeps every panic, which
+  is exactly the spec.
+- Default emission: byte-identical to pre-P0. `rel = false` emits
+  the same `1` the shim always had. The corpus agreement and the
+  fixpoint keep pinning the default profile — the harness never
+  passes the flag (see the A/B unit for why the bootstrap legs must
+  NOT go release: the fixpoint's coverage would move off the
+  default emission).
+- The strict gates (`-Wall -Wextra -Werror -pedantic -O1` in
+  stage5c/stage5f `compile_c` and `cc_strict`): separate cc lines,
+  untouched — gcc's warning set is optimization-dependent.
+
+**The fixpoint bytes move, as expected:** cgen.ir's source changed
+(the new signature), so stage2.c/stage3.c differ from run 3's
+10,125,219 bytes — the assertion is stage2.c == stage3.c on the NEW
+source, not byte-stability across commits. The corpus cases'
+emission (unchanged sources, default profile) is byte-stable.
+
+**Pinned by the extended l6 wiring test** (stage5c.rs): the debug
+and release builds of l1-hello.ir differ in exactly one emitted line
+(the boot argument, contents asserted both ways); the release binary
+runs with the oracle's output; and l5-cycle-leak.ir debug-builds to
+101 + IR0620 but release-builds to 0 with no report — the profile's
+semantics in one test.
+
+Verified locally: `cargo build --workspace`, `cargo test --no-run`,
+`cargo test -p ir-driver --test stage5c l6_irc_build_and_run_wiring`
+(the CgenHome `ir build` inside it validates the .ir change end to
+end). NOT run locally (per the P0 amendments): the full suite, the
+stage5f bootstrap, the corpus gauntlet — CI's job. The A/B
+measurement and the -O2 decision follow in the next unit.

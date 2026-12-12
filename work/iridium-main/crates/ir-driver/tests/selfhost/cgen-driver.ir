@@ -1,6 +1,6 @@
 -- cgen-driver.ir — Stage 5 (slice 5c) C emission driver.
 --
---   usage: cgen-driver FILE
+--   usage: cgen-driver FILE [--release]
 --
 -- The compile half of `irc build`: reads FILE, runs the WHOLE
 -- self-hosted front end (lexer, parser, module expansion, the 4a–4d
@@ -17,6 +17,12 @@
 -- driver is a compiler: its arenas are intentionally alive at exit;
 -- print flushes per line on every tier, so the output ordering is
 -- unaffected).
+--
+-- --release (Stage 6 P0) selects the release profile: the emitted
+-- main shim boots with leak tracking off (irr_boot(0) — SPEC 8.1's
+-- checked arithmetic stays; only the exit-time leak report and the
+-- allocation bookkeeping that feeds it go away). The default is the
+-- debug profile, byte-identical to every emission before P0.
 --
 -- Divergence from the Rust CLI (never reached through the harness,
 -- which only feeds readable files): an unreadable file prints
@@ -35,8 +41,17 @@ local diag = require("./compiler/diag")
 local args = os.args()
 local path = args[1]
 if path == nil then
-    io.stderr("usage: cgen-driver FILE\n")
+    io.stderr("usage: cgen-driver FILE [--release]\n")
     os.exit(2)
+end
+local release = false
+local ai = 2
+local nargs = #args
+while ai <= nargs do
+    if args[ai] == "--release" then
+        release = true
+    end
+    ai += 1
 end
 local src = io.read_file(path)
 if src == nil then
@@ -89,7 +104,7 @@ if #diags == 0 then
         k += 1
     end
     if #diags == 0 then
-        local lines = CG.cgen_program(lc, src)
+        local lines = CG.cgen_program(lc, src, release)
         local i = 1
         local n = CG.line_count(lines)
         while i <= n do

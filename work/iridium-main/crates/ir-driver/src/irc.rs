@@ -31,7 +31,7 @@
 //! to Linux's wording on the .ir side and matches this platform's
 //! Rust io::Error text — documented in docs/SELFHOST_NOTES.md.
 //!
-//! `irc build FILE -o OUT` (slice 5c): the natively built
+//! `irc build FILE -o OUT [--release]` (slice 5c): the natively built
 //! `cgen-driver` (compiler/cgen.ir — the C emitter) runs the whole
 //! self-hosted front end on FILE and emits a C translation unit,
 //! which `cc` (IRR_CC) compiles against `rt/runtime.c` into a
@@ -39,6 +39,15 @@
 //! output runs on the C runtime alone. `irc run FILE [-- ARGS]`
 //! builds to a temp executable and runs it, forwarding the exit
 //! code (IRR_MAX_DEPTH budgets it like every native tier).
+//!
+//! `--release` (Stage 6 P0) is the profile flag, `ir build`'s mirror:
+//! the emitted C boots with leak tracking off (irr_boot(0); SPEC
+//! 8.1's checked arithmetic stays — the C runtime has no switch to
+//! turn off, so release keeps every panic) and the link line moves
+//! to -O2. Default emission is UNCHANGED — byte-identical to the
+//! pre-P0 output — so the bootstrap fixpoint and the corpus
+//! agreement keep pinning the debug profile; --release only changes
+//! the output when it is asked for.
 //!
 //! Not bootstrap-honesty theater in the other direction either: the
 //! Rust binary remains the DEFAULT `ir` everywhere; `irc` is the
@@ -62,7 +71,7 @@ tests/stage4.rs on the whole corpus).
 
 USAGE:
     irc check FILE [--emit=resolve-stable|types-stable] [--show-modes]
-    irc build FILE [-o NAME | --out=NAME]
+    irc build FILE [-o NAME | --out=NAME] [--release]
     irc run FILE [-- ARGS]
 
 OPTIONS:
@@ -73,6 +82,10 @@ OPTIONS:
     --show-modes            print the inferred parameter modes (like
                             `ir check --show-modes`; denied on error
                             runs, exactly like the CLI)
+    --release               (build) the release profile: leak tracking
+                            off in the emitted C (irr_boot(0), checked
+                            arithmetic kept per SPEC 8.1), -O2 on the
+                            cc link line
     -h, --help              print this help
     -V, --version           print the version
 
@@ -99,7 +112,9 @@ ENVIRONMENT:
                       its own source).
 
 Not supported (deliberately): --json, --color, --deny-warnings,
---time, --emit=mir|tokens|ast, --release, `lex`/`parse`/`repl`.
+--time, --emit=mir|tokens|ast, `lex`/`parse`/`repl`. --release is
+build-only (like the plan's usage line; `ir run`'s mirror can be
+added if a need appears).
 ";
 
 // ---------------------------------------------------------------------------
@@ -425,12 +440,18 @@ fn find_rt_dir() -> Option<PathBuf> {
 
 /// The shared pipeline: emit the C for `file` through the cgen
 /// driver. Ok(stdout text) or an already-printed error + code.
-fn emit_c(file: &str) -> Result<String, ExitCode> {
+/// `release` forwards the profile flag to the driver (FILE first,
+/// flag after — the drivers' shared convention, check-driver's
+/// --show-modes).
+fn emit_c(file: &str, release: bool) -> Result<String, ExitCode> {
     let driver = find_cgen_driver();
     let mut c = Command::new(&driver);
     c.arg(file)
         .env("NO_COLOR", "1")
         .env_remove("IRR_UI_BLESS");
+    if release {
+        c.arg("--release");
+    }
     if std::env::var_os("IRR_MAX_DEPTH").is_none() {
         c.env("IRR_MAX_DEPTH", "16384"); // the analyzer's own need, like the native front end
     }
@@ -461,12 +482,22 @@ fn emit_c(file: &str) -> Result<String, ExitCode> {
 }
 
 /// cc the emitted text into `exe`. Ok(()) or an already-printed
-/// error + code.
-fn link_c(c_path: &std::path::Path, rt_dir: &std::path::Path, exe: &std::path::Path) -> Result<(), ExitCode> {
+/// error + code. The optimization level: -O1 by default, -O2 with
+/// --release (the STAGE5_PLAN (d) design; the P0 A/B decides
+/// whether the default itself flips). The strict -Wall -Wextra
+/// -Werror -pedantic gates in the test harnesses are SEPARATE cc
+/// lines and stay at -O1 — gcc's warning set is
+/// optimization-dependent and the gate's meaning must not move.
+fn link_c(
+    c_path: &std::path::Path,
+    rt_dir: &std::path::Path,
+    exe: &std::path::Path,
+    release: bool,
+) -> Result<(), ExitCode> {
     let cc = std::env::var("IRR_CC").unwrap_or_else(|_| "cc".to_string());
     let mut c = Command::new(&cc);
     c.arg("-std=c11")
-        .arg("-O1")
+        .arg(if release { "-O2" } else { "-O1" })
         .arg("-I")
         .arg(rt_dir)
         .arg(c_path)
@@ -496,10 +527,11 @@ fn link_c(c_path: &std::path::Path, rt_dir: &std::path::Path, exe: &std::path::P
     Ok(())
 }
 
-/// `irc build FILE [-o NAME | --out=NAME]`.
+/// `irc build FILE [-o NAME | --out=NAME] [--release]`.
 fn cmd_build(args: &[String]) -> ExitCode {
     let mut file: Option<String> = None;
     let mut out: Option<String> = None;
+    let mut release = false;
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
@@ -515,8 +547,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
         } else if let Some(v) = a.strip_prefix("--out=") {
             out = Some(v.to_string());
         } else if a == "--release" {
-            eprintln!("error: --release is not implemented in irc (the C backend emits the debug profile: leak tracking on)");
-            return ExitCode::from(2);
+            release = true;
         } else if a.starts_with("--") {
             eprintln!("error: unknown option {a}");
             eprint!("{USAGE}");
@@ -536,7 +567,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
         eprintln!("error: cannot read {file}: {e}");
         return ExitCode::from(2);
     }
-    let text = match emit_c(&file) {
+    let text = match emit_c(&file, release) {
         Ok(t) => t,
         Err(code) => return code,
     };
@@ -563,7 +594,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
         eprintln!("error: cannot write {}: {e}", c_path.display());
         return ExitCode::from(2);
     }
-    if let Err(code) = link_c(&c_path, &rt_dir, std::path::Path::new(&out)) {
+    if let Err(code) = link_c(&c_path, &rt_dir, std::path::Path::new(&out), release) {
         return code;
     }
     println!("built {out} (C: {})", c_path.display());
@@ -600,7 +631,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
         eprintln!("error: cannot read {file}: {e}");
         return ExitCode::from(2);
     }
-    let text = match emit_c(&file) {
+    let text = match emit_c(&file, false) {
         Ok(t) => t,
         Err(code) => return code,
     };
@@ -616,7 +647,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
         eprintln!("error: cannot write {}: {e}", c_path.display());
         return ExitCode::from(2);
     }
-    if let Err(code) = link_c(&c_path, &rt_dir, &exe) {
+    if let Err(code) = link_c(&c_path, &rt_dir, &exe, false) {
         let _ = std::fs::remove_file(&c_path);
         return code;
     }

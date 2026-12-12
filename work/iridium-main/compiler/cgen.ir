@@ -1854,7 +1854,7 @@ end
 -- Program assembly
 -- ---------------------------------------------------------------------------
 
-function cgen_program(lc, src: string): string[]
+function cgen_program(lc, src: string, rel: bool): string[]
     local g = new_ctx(lc, src)
 
     -- function bodies first (they intern sites/keys/strs as they go)
@@ -1870,7 +1870,7 @@ function cgen_program(lc, src: string): string[]
 
     -- dispatch + the main shim
     emit_dispatch(g)
-    emit_main_shim(g)
+    emit_main_shim(g, rel)
 
     -- assemble
     local out: string[] = { }
@@ -2122,11 +2122,15 @@ function emit_dispatch(g)
 end
 
 -- The main shim: publish the process arguments for os.args, then run
--- irr_boot (leak tracking on — `ir build`'s debug default) on a
--- 512 MB stack thread, `ir run`'s big-stack parity (IRR_MAX_DEPTH
--- budgets beyond the default 8 MB stack behave like the interpreter
--- tiers).
-function emit_main_shim(g)
+-- irr_boot on a 512 MB stack thread, `ir run`'s big-stack parity
+-- (IRR_MAX_DEPTH budgets beyond the default 8 MB stack behave like
+-- the interpreter tiers). rel selects the profile: debug (the
+-- default, `ir build`'s debug parity — leak tracking on) boots with
+-- 1; release (SPEC 8.1: checked arithmetic stays, the exit-time
+-- leak report and its bookkeeping go) boots with 0. The emitted C
+-- differs in exactly this one argument — default emission is
+-- byte-identical to the pre-P0 output.
+function emit_main_shim(g, rel: bool)
     table.insert(g.out.tail, "")
     table.insert(g.out.tail, "int irr_argc = 0;")
     table.insert(g.out.tail, "char **irr_argv = NULL;")
@@ -2147,7 +2151,11 @@ function emit_main_shim(g)
     table.insert(g.out.tail, "    if (pthread_attr_setstacksize(&attr, (size_t)512 * 1024 * 1024) != 0) {")
     table.insert(g.out.tail, "        return 101;")
     table.insert(g.out.tail, "    }")
-    table.insert(g.out.tail, "    if (pthread_create(&th, &attr, irr_boot_thunk, (void *)(intptr_t)1) != 0) {")
+    local track: int = 1
+    if rel then
+        track = 0
+    end
+    table.insert(g.out.tail, "    if (pthread_create(&th, &attr, irr_boot_thunk, (void *)(intptr_t)" .. tostring(track) .. ") != 0) {")
     table.insert(g.out.tail, "        return 101;")
     table.insert(g.out.tail, "    }")
     table.insert(g.out.tail, "    (void)pthread_attr_destroy(&attr);")

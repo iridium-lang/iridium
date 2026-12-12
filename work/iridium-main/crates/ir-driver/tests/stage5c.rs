@@ -909,4 +909,91 @@ fn l6_irc_build_and_run_wiring() {
     assert_eq!(via_irc.code, oracle.code);
     let _ = std::fs::remove_file(&out);
     let _ = std::fs::remove_file(home.dir.join("rec-bin.c"));
+
+    // 7. --release (Stage 6 P0): the profile flag — the emitted C
+    //    differs from the default build in EXACTLY the irr_boot
+    //    argument (leak tracking off), and the built binary still
+    //    runs with the oracle's output
+    let dbg_out = home.dir.join("hello-dbg");
+    let rel_out = home.dir.join("hello-rel");
+    for (flag, out) in [(None, &dbg_out), (Some("--release"), &rel_out)] {
+        let mut cmd = Command::new(&irc);
+        cmd.arg("build").arg(&hello).arg(format!("--out={}", out.display()));
+        if let Some(f) = flag {
+            cmd.arg(f);
+        }
+        let b = spawn(cmd.current_dir(&home.dir));
+        assert_eq!(b.code, 0, "irc build {} failed:\n{}", flag.unwrap_or(""), b.stderr);
+    }
+    let dbg_c = std::fs::read_to_string(home.dir.join("hello-dbg.c")).unwrap();
+    let rel_c = std::fs::read_to_string(home.dir.join("hello-rel.c")).unwrap();
+    let dbg_lines: Vec<&str> = dbg_c.lines().collect();
+    let rel_lines: Vec<&str> = rel_c.lines().collect();
+    assert_eq!(dbg_lines.len(), rel_lines.len(), "the profiles changed the emitted line count");
+    let diffs: Vec<usize> = (0..dbg_lines.len())
+        .filter(|&i| dbg_lines[i] != rel_lines[i])
+        .collect();
+    assert_eq!(
+        diffs.len(),
+        1,
+        "the profiles must differ in exactly the irr_boot argument line, at {diffs:?}"
+    );
+    let boot_at = diffs[0];
+    assert!(
+        dbg_lines[boot_at].contains("irr_boot_thunk, (void *)(intptr_t)1)"),
+        "the default boot line is not tracking-on: {}",
+        dbg_lines[boot_at]
+    );
+    assert!(
+        rel_lines[boot_at].contains("irr_boot_thunk, (void *)(intptr_t)0)"),
+        "the release boot line is not tracking-off: {}",
+        rel_lines[boot_at]
+    );
+    let run = spawn(Command::new(&rel_out).current_dir(&home.dir));
+    let oracle = spawn(
+        Command::new(ir_binary())
+            .args(["run"])
+            .arg(&hello)
+            .current_dir(&home.dir),
+    );
+    assert_eq!(run.code, oracle.code);
+    assert_eq!(run.stdout, oracle.stdout);
+    assert!(run.stderr.is_empty(), "the release binary was not clean:\n{}", run.stderr);
+    for p in [&dbg_out, &rel_out, &home.dir.join("hello-dbg.c"), &home.dir.join("hello-rel.c")] {
+        let _ = std::fs::remove_file(p);
+    }
+
+    // 8. --release on a leaking program: the profile's SEMANTICS — no
+    //    exit-time leak report (the debug build of the same case
+    //    reports IR0620 and exits 101, the corpus's pinned behavior)
+    let leak_case = home.dir.join("corpus/l5-cycle-leak.ir");
+    let mut dbg_run = None;
+    let mut rel_run = None;
+    for (flag, slot) in [(None, &mut dbg_run), (Some("--release"), &mut rel_run)] {
+        let out = home.dir.join("leak-bin");
+        let mut cmd = Command::new(&irc);
+        cmd.arg("build").arg(&leak_case).arg(format!("--out={}", out.display()));
+        if let Some(f) = flag {
+            cmd.arg(f);
+        }
+        let b = spawn(cmd.current_dir(&home.dir));
+        assert_eq!(b.code, 0, "irc build of the leak case failed:\n{}", b.stderr);
+        *slot = Some(spawn(Command::new(&out).current_dir(&home.dir)));
+        let _ = std::fs::remove_file(&out);
+        let _ = std::fs::remove_file(home.dir.join("leak-bin.c"));
+    }
+    let dbg_run = dbg_run.unwrap();
+    let rel_run = rel_run.unwrap();
+    assert_eq!(dbg_run.code, 101, "the debug build of the leak case must exit 101");
+    assert!(dbg_run.stderr.contains("IR0620"), "the debug build must report the leak:\n{}", dbg_run.stderr);
+    assert_eq!(
+        rel_run.code, 0,
+        "the release build must not fail on a leak (no tracking, no report)"
+    );
+    assert!(
+        !rel_run.stderr.contains("IR0620"),
+        "the release build must not report a leak:\n{}",
+        rel_run.stderr
+    );
+    assert_eq!(dbg_run.stdout, rel_run.stdout, "the profiles must not change the program's output");
 }
