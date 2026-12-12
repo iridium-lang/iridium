@@ -1906,8 +1906,8 @@ fn rt_harness_has_teeth() {
         },
         Mut {
             name: "leak report reversed (order golden must catch)",
-            find: "    for (size_t i = 0; i < rt_live.len; i++) {\n        if (rt_live.sites[i] == 0xFFFFFFFFu) {",
-            repl: "    for (size_t i = rt_live.len; i-- > 0;) {\n        if (rt_live.sites[i] == 0xFFFFFFFFu) {",
+            find: "    for (size_t i = 0; i < n; i++) {\n        RtDiag d;\n        rt_diag_init(&d, \"IR0620\", rt_span_of(entries[i].site));",
+            repl: "    for (size_t i = n; i-- > 0;) {\n        RtDiag d;\n        rt_diag_init(&d, \"IR0620\", rt_span_of(entries[i].site));",
             driver: "drv_b_leaks.c",
             case: "order",
             envs: vec![],

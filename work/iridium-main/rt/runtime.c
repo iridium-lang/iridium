@@ -442,67 +442,131 @@ void irrt_free(void *p) {
 /* ------------------------------------------------------------------ */
 /* Leak registry (ir-rt's LIVE BTreeMap<ptr, site>)                    */
 /*                                                                     */
-/* A sorted array of (ptr, site) kept in ascending pointer order —     */
-/* insertion and removal are binary search + memmove, which gives      */
-/* BTreeMap's iteration order (pointer order) exactly. Report order    */
-/* and membership are pinned by the 5b golden tests.                   */
+/* An open-addressing hash map keyed by pointer (linear probing,      */
+/* power-of-two capacity, tombstone deletes) — insert and remove are  */
+/* O(1) amortized. The 5b sorted array's binary search + memmove was  */
+/* the C driver's dominant cost (the P0b profile: on the 112 KB       */
+/* probe, 798k inserts + 732k frees moved ~23 billion array entries — */
+/* ~77% of the whole run, split ~51/49 insert/remove). Leak tracking  */
+/* stays ON in the default profile; only its price changed.          */
+/*                                                                     */
+/* BTreeMap's iteration order (ascending pointer) is reproduced       */
+/* where it is the only observable: rt_report_leaks gathers the       */
+/* reportable entries and sorts them ONCE by pointer before emitting. */
+/* Report order, text and membership stay pinned by the 5b golden     */
+/* tests, byte-identical.                                             */
 /* ------------------------------------------------------------------ */
 
 static bool rt_tracking = false;
 static uint32_t rt_cur_site = 0xFFFFFFFFu; /* LEAK_CUR_SITE: u32::MAX */
 
+/* Slot states: NULL = empty, RT_TOMB = deleted (probed through),     */
+/* anything else = live key. No allocation ever returns those two     */
+/* addresses, and they are never dereferenced — only compared.        */
+#define RT_TOMB ((void *)(uintptr_t)1)
+
 static struct {
     void **ptrs;
     uint32_t *sites;
-    size_t len, cap;
+    size_t len, cap; /* live entries; capacity (a power of two) */
+    size_t tomb;     /* tombstones (reusable on insert) */
+    unsigned shift; /* 64 - log2(cap): the fibonacci index bits */
 } rt_live;
 
-static void rt_leak_insert_sorted(void *p, uint32_t site) {
-    if (rt_live.len == rt_live.cap) {
-        size_t want = rt_live.cap ? rt_live.cap * 2 : 16;
-        void **np = (void **)realloc(rt_live.ptrs, want * sizeof(void *));
-        uint32_t *ns = (uint32_t *)realloc(rt_live.sites, want * sizeof(uint32_t));
-        if (!np || !ns) {
-            rt_oom(want * sizeof(void *));
-        }
-        rt_live.ptrs = np;
-        rt_live.sites = ns;
-        rt_live.cap = want;
+/* Fibonacci hashing: heap addresses are aligned (zero low bits), so
+ * the key is multiplied into the high bits and the TOP log2(cap)
+ * bits are taken as the home index. */
+static size_t rt_leak_index(const void *p) {
+    uint64_t h = (uint64_t)(uintptr_t)p * 0x9E3779B97F4A7C15ull;
+    return (size_t)(h >> rt_live.shift);
+}
+
+/* Rebuild at the next power of two >= want (min 16), clearing the
+ * tombstones. Called when len + tomb would pass 3/4 of capacity —
+ * the table is always >= 1/4 empty, so probes terminate. */
+static void rt_leak_rehash(size_t want) {
+    void **op = rt_live.ptrs;
+    uint32_t *os = rt_live.sites;
+    size_t ocap = rt_live.cap;
+    size_t cap = 16;
+    while (cap < want) {
+        cap <<= 1;
     }
-    size_t lo = 0, hi = rt_live.len;
-    while (lo < hi) {
-        size_t mid = lo + (hi - lo) / 2;
-        if (rt_live.ptrs[mid] < p) {
-            lo = mid + 1;
-        } else {
-            hi = mid;
+    rt_live.ptrs = (void **)calloc(cap, sizeof(void *));
+    rt_live.sites = (uint32_t *)malloc(cap * sizeof(uint32_t));
+    if (!rt_live.ptrs || !rt_live.sites) {
+        rt_oom(cap * sizeof(void *));
+    }
+    rt_live.cap = cap;
+    rt_live.tomb = 0;
+    unsigned bits = 0;
+    while ((1ull << bits) < cap) {
+        bits++;
+    }
+    rt_live.shift = 64 - bits;
+    for (size_t i = 0; i < ocap; i++) {
+        if (op[i] != NULL && op[i] != RT_TOMB) {
+            size_t j = rt_leak_index(op[i]);
+            while (rt_live.ptrs[j] != NULL) {
+                j = (j + 1) & (cap - 1);
+            }
+            rt_live.ptrs[j] = op[i];
+            rt_live.sites[j] = os[i];
         }
     }
-    memmove(rt_live.ptrs + lo + 1, rt_live.ptrs + lo,
-            (rt_live.len - lo) * sizeof(void *));
-    memmove(rt_live.sites + lo + 1, rt_live.sites + lo,
-            (rt_live.len - lo) * sizeof(uint32_t));
-    rt_live.ptrs[lo] = p;
-    rt_live.sites[lo] = site;
-    rt_live.len++;
+    free(op);
+    free(os);
+}
+
+static void rt_leak_insert(void *p, uint32_t site) {
+    if ((rt_live.len + rt_live.tomb + 1) * 4 > rt_live.cap * 3) {
+        rt_leak_rehash(4 * (rt_live.len + 1));
+    }
+    size_t i = rt_leak_index(p);
+    size_t hole = rt_live.cap; /* the first tombstone seen, if any */
+    for (;;) {
+        void *k = rt_live.ptrs[i];
+        if (k == NULL) {
+            if (hole != rt_live.cap) {
+                i = hole; /* prefer recycling a tombstone */
+                rt_live.tomb--;
+            }
+            rt_live.ptrs[i] = p;
+            rt_live.sites[i] = site;
+            rt_live.len++;
+            return;
+        }
+        if (k == RT_TOMB) {
+            if (hole == rt_live.cap) {
+                hole = i;
+            }
+        } else if (k == p) {
+            /* unreachable in practice (a free always precedes address
+             * reuse); BTreeMap's semantics is replace, so replace */
+            rt_live.sites[i] = site;
+            return;
+        }
+        i = (i + 1) & (rt_live.cap - 1);
+    }
 }
 
 static void rt_leak_remove(void *p) {
-    size_t lo = 0, hi = rt_live.len;
-    while (lo < hi) {
-        size_t mid = lo + (hi - lo) / 2;
-        if (rt_live.ptrs[mid] < p) {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
+    if (rt_live.cap == 0) {
+        return;
     }
-    if (lo < rt_live.len && rt_live.ptrs[lo] == p) {
-        memmove(rt_live.ptrs + lo, rt_live.ptrs + lo + 1,
-                (rt_live.len - lo - 1) * sizeof(void *));
-        memmove(rt_live.sites + lo, rt_live.sites + lo + 1,
-                (rt_live.len - lo - 1) * sizeof(uint32_t));
-        rt_live.len--;
+    size_t i = rt_leak_index(p);
+    for (;;) {
+        void *k = rt_live.ptrs[i];
+        if (k == NULL) {
+            return; /* not live: a no-op, like the old search miss */
+        }
+        if (k == p) {
+            rt_live.ptrs[i] = RT_TOMB;
+            rt_live.len--;
+            rt_live.tomb++;
+            return;
+        }
+        i = (i + 1) & (rt_live.cap - 1);
     }
 }
 
@@ -511,7 +575,7 @@ static void rt_leak_on_alloc(void *p) {
     if (!rt_tracking) {
         return;
     }
-    rt_leak_insert_sorted(p, rt_cur_site);
+    rt_leak_insert(p, rt_cur_site);
 }
 
 static void rt_leak_on_free(void *p) {
@@ -1131,21 +1195,53 @@ static void rt_diag_note_str(RtDiag *d, Sb text) {
 
 /* The leak report (ir-rt report_leaks): one IR0620 per live allocation
  * in pointer order; the source_map-per-render wart gives the first
- * report a snippet and the rest headers only. Returns the count of
- * reportable leaks (site != u32::MAX). */
+ * report a snippet and the rest headers only. The registry is a hash
+ * map (unordered), so the reportable entries are gathered and sorted
+ * ONCE by pointer here — BTreeMap's iteration order, the exact order
+ * the 5b goldens pin. Returns the count of reportable leaks
+ * (site != u32::MAX). */
+typedef struct {
+    void *p;
+    uint32_t site;
+} RtLeakEntry;
+
+static int rt_leak_entry_cmp(const void *a, const void *b) {
+    uintptr_t x = (uintptr_t)((const RtLeakEntry *)a)->p;
+    uintptr_t y = (uintptr_t)((const RtLeakEntry *)b)->p;
+    if (x < y) {
+        return -1;
+    }
+    if (x > y) {
+        return 1;
+    }
+    return 0;
+}
+
 static size_t rt_report_leaks(void) {
     size_t n = 0;
-    for (size_t i = 0; i < rt_live.len; i++) {
-        if (rt_live.sites[i] != 0xFFFFFFFFu) {
+    RtLeakEntry *entries = NULL;
+    if (rt_live.len > 0) {
+        entries = (RtLeakEntry *)malloc(rt_live.len * sizeof(RtLeakEntry));
+        if (!entries) {
+            rt_oom(rt_live.len * sizeof(RtLeakEntry));
+        }
+        for (size_t i = 0; i < rt_live.cap; i++) {
+            void *k = rt_live.ptrs[i];
+            if (k == NULL || k == RT_TOMB) {
+                continue;
+            }
+            if (rt_live.sites[i] == 0xFFFFFFFFu) {
+                continue; /* interned field names: not user data */
+            }
+            entries[n].p = k;
+            entries[n].site = rt_live.sites[i];
             n++;
         }
+        qsort(entries, n, sizeof(RtLeakEntry), rt_leak_entry_cmp);
     }
-    for (size_t i = 0; i < rt_live.len; i++) {
-        if (rt_live.sites[i] == 0xFFFFFFFFu) {
-            continue; /* interned field names: not user data */
-        }
+    for (size_t i = 0; i < n; i++) {
         RtDiag d;
-        rt_diag_init(&d, "IR0620", rt_span_of(rt_live.sites[i]));
+        rt_diag_init(&d, "IR0620", rt_span_of(entries[i].site));
         sb_puts(&d.message, "an allocation was never released before the program exited");
         rt_diag_label(&d, "this allocation is still alive at exit");
         RtSrcMap m = rt_source_map();
@@ -1157,6 +1253,7 @@ static size_t rt_report_leaks(void) {
         rt_map_free(&m);
         sb_free(&d.message);
     }
+    free(entries);
     return n;
 }
 
