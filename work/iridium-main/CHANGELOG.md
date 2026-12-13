@@ -1,3 +1,44 @@
+## [Unreleased] — Stage 6, F0 (Rust side): the hygiene slice — multi-line if conditions, tonumber(s, base), module-local namespacing
+
+Three features, three commits on `f0-work` (the plan's (c) F0
+slice, Rust side only — the .ir port is the next commit and closes
+the expected-red window):
+
+- **Multi-line if conditions** (F0-1): a condition-mode flag in
+  the parser — operator-leading continuation lines (including
+  `is`), `then` on its own line, the state saved and restored
+  across function bodies. if/elseif only; the statement-per-line
+  rule and every pinned diagnostic are untouched. 7 parser unit
+  tests.
+- **tonumber(s, base)** (F0-2, SPEC 2.4): the base form is `int?`,
+  parsed with exact `i64::from_str_radix` parity (sign, case-folded
+  digits, no trim, no `0x`; the i64::MIN edge included); non-string
+  first args, non-int or out-of-range bases, and parse failures are
+  nil. One shared `parse_int_radix` (ir-hir stdexec) feeds the tree
+  and MIR interpreters and ir-rt's `irrt_tonumber2`; the native
+  compiler selects the 2-arg entry only when argc is 2; runtime.c
+  mirrors the parse in C (strict -Werror -pedantic clean). The
+  1-arg form is byte-identical in behavior. `tests/f0.rs` runs the
+  battery through tree, MIR and native.
+- **Module-local namespacing** (F0-3, SPEC 9): the Rust merger's
+  rename pass is now scope-aware — each module's top-level locals
+  become `mod<n>_L_<name>` (numeric fallback on collision), nested
+  locals/params/loop variables shadow, exports keep pre-F0
+  precedence, the `local function` sugar recurses correctly, and
+  `drop` of a module local targets the renamed binding. The
+  merged-chunk collision class (the mir.ir `local A` story) dies.
+
+**Verified locally:** cargo build, cargo test --no-run, and the
+targeted suites only (ir-parser 31, ir-hir 43, tests/f0.rs 2, the
+ui_runner and ir-mir units) — per the protocol, no full suite, no
+bootstrap, no corpus gauntlet. **Expected RED until the port
+commit:** diff_4b_battery's `tonumber-arity-2` case, the module
+batteries (modbat, the ui/examples modules legs, milestone_modules),
+and the stage5f fixpoint — the Rust front end implements F0,
+compiler/*.ir does not yet. **Estimate disclosure (the 50% rule):**
+the Rust side is ~480 lines against the plan's ~250 (+92%);
+tests ~440 (~350 estimated). See STAGE6_PLAN (i).
+
 ## [Unreleased] — Stage 6, P0b: the leak registry reworked — tracking stays ON in the default profile at ~1/4 the price
 
 The P0 recommendation (iii), executed and measured. The 5b leak

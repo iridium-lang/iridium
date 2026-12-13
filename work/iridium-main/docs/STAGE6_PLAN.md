@@ -1,9 +1,10 @@
 # STAGE6_PLAN — language growth through the bootstrap (Part A: the plan, no code)
 
-> **STATUS: P0 + P0b EXECUTED (this document updated in place
-> where they corrected it; P0b's harness-adoption question is
-> RESOLVED by measurement — see (h)); F0 and beyond still PROPOSALS
-> — no feature code will be written before each slice is approved.**
+> **STATUS: P0 + P0b EXECUTED; F0's RUST SIDE EXECUTED (three
+> commits on f0-work — multi-line if conditions, tonumber(s, base),
+> module-local namespacing — plus this record; the .ir PORT is the
+> next commit and closes the expected-red window listed in (i));
+> F1 and beyond still PROPOSALS.**
 > Stage 5 is verified on
 > CI (run 3 green end to end, tag `selfhost-stage5-done`): the fixpoint
 > holds (stage2.c == stage3.c, 10,125,219 bytes / 359,577 lines), the
@@ -506,3 +507,56 @@ test --no-run, the seven stage5 runtime tests. **Awaits CI**: the
 five jobs on the changed runtime — the full suite, the fixpoint +
 strict gate + corpus agreement, the seed step (its cc line picks
 up the new runtime.c), and the bootstrap timing report.
+
+## (i) The F0 execution record (the Rust side; the port follows)
+
+Three commits on `f0-work` (pushed to the WIP remote as the backup
+the sandbox instability forced — see SELFHOST_NOTES), one per
+feature, each green locally before pushing:
+
+- **F0-1 multi-line if conditions** (`250a003`): condition mode in
+  the Rust parser — operator-leading continuation lines (including
+  `is`), `then` on its own line, the flag saved and restored across
+  function bodies. if/elseif only; `while` stays single-line;
+  one-statement-per-line untouched; the missing-`then` diagnostic
+  text unchanged (the goldens do not move).
+- **F0-2 tonumber(s, base)** (`b76bc0c`): the shared
+  `parse_int_radix` in ir-hir's stdexec (from_str_radix parity, the
+  i64::MIN edge, unit-tested against the real from_str_radix),
+  analyzer typing `int?` with strings-only nil semantics, the tree
+  and MIR interpreters, `irrt_tonumber2` in ir-rt, the 2-arg native
+  entry in compile.rs (selected only when argc is 2), and
+  rt/runtime.c's `irrt_tonumber2` + `rt_parse_i64_radix` (strict
+  -Werror -pedantic clean). `tests/f0.rs` drives the battery through
+  tree, MIR and native; the 1-arg form is untouched.
+- **F0-3 module-local namespacing** (`c8b8d21`): the scope-aware
+  rename pass in the Rust merger — `mod<n>_L_<name>` locals, the
+  collision fallback, exports-first precedence (the pre-F0 quirk
+  preserved), the shadow stack (nested locals, params, loop vars
+  win), the `local function` sugar's self-recursion, drop of
+  locals, one binding per name. Fixtures shaped to the language's
+  real scoping (locals observed via top-level funnels; shadows
+  shadow an export — function bodies see globals only).
+
+**Estimate vs actual (the 50% rule, disclosed):** the plan priced
+F0 at Rust ~250 / .ir ~300 / tests ~350. The Rust side alone
+landed at ~480 non-test lines (F0-1 ~80, F0-2 ~170, F0-3 ~230),
++92% over — the eight-surface tonumber wiring and F0-3's
+user-specified shadow-stack design are simply bigger than the plan
+guessed. Tests landed at ~440 lines (in range). The .ir port
+estimate (~300) should be re-anchored to ~450-500 by the same
+ratio; it is the port commit's first job to confirm or refute
+that.
+
+**The expected-red window (by design, until the port commit):**
+the Rust front end now implements F0; `compiler/*.ir` does not
+yet. Comparisons between them are red on exactly: stage4's
+`diff_4b_battery` (one case: `tonumber-arity-2`), stage4's
+`diff_4a_modules_battery` (the module fixtures, including the
+three new F0-3 ones), the modules legs of `diff_ui_corpus` and
+`diff_examples_corpus`, `milestone_modules`, and — the widest —
+the stage5f fixpoint itself: the Rust merger renames the
+compiler's OWN module locals, so stage2.c and stage3.c diverge
+until `compiler/modules.ir` is ported. Emission for programs that
+use none of F0 is unchanged; the corpus (l1-l5) has no module
+locals, so the corpus agreement stays green throughout.

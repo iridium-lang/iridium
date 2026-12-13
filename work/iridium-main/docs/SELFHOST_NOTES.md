@@ -2866,3 +2866,86 @@ report where the ~10x stage-3 drop lands.
 
 P0b status after this commit: done. F0 awaits approval. STOPPING
 for the go.
+
+## Stage 6 F0 (the Rust side): three commits, an unstable sandbox, and the port that comes next
+
+Executed as three commits on `f0-work` (F0-1 multi-line if
+conditions `250a003`, F0-2 tonumber(s, base) `b76bc0c`, F0-3
+module-local namespacing `c8b8d21`), each green locally before
+pushing, each pushed to the GitHub WIP remote
+(iridium-lang/iridium-WIP-glm, branch f0-work) — the remote became
+the anchor because the sandbox turned out to be recycling mid-
+session (below). Zips per push point: iridium-f0-1/2/3.zip in the
+download dir.
+
+**What each feature is** is in the CHANGELOG entry and STAGE6_PLAN
+(i). The notes-worthy traps this slice met:
+
+- **Function bodies see globals, not chunk locals.** The first
+  F0-3 fixture draft had module functions reading module locals —
+  the analyzer gives every function body a fresh scope from the
+  HOISTED top scope (functions + assign-globals; `local`s are
+  declared positionally into the main chunk's scope only). Locals
+  are observable through TOP-LEVEL funnels (assignments into
+  exports) — that is why the fixtures are shaped the way they are,
+  and it is the same rule the .ir sources live by (the
+  state-record-as-first-parameter idiom).
+- **One binding per chunk-local name.** The analyzer's pre-pass
+  declares a chunk-level local name once; a second `local x` reuses
+  the binding. The renamer matches: repeated top-level local names
+  reuse the first `mod<n>_L_` allocation. The pre-F0 collision
+  class was therefore SHAPE collisions (mir.ir's `local A` record
+  truncating the ast table), not value crosstalk — the T/A fixture
+  pins exactly that.
+- **repeat-until does not see body locals** (the body's scope pops
+  before the condition is checked — unlike Lua). The renamer
+  mirrors the analyzer's arm ordering.
+- **Neither front end emits IRW0104** — shadows are silent today;
+  the shadow fixtures produce no warnings on either side.
+
+**Verified locally:** cargo build, cargo test --no-run, targeted
+only: ir-parser (31), ir-hir lib (43 — the parse_int_radix parity
+battery against the real from_str_radix), tests/f0.rs (2 — the
+tonumber battery and the namespacing battery, each through tree,
+MIR and native), ui_runner (5), ir-mir (31). The strict
+-Wall -Wextra -Werror -pedantic -O1 compile of runtime.c passes
+with the new `rt_parse_i64_radix`/`irrt_tonumber2`.
+
+**Awaits the port, expected RED right now (the .ir front end does
+not implement F0 yet):** stage4 `diff_4b_battery` (the
+`tonumber-arity-2` case only), stage4 `diff_4a_modules_battery`
+(including the three new fixtures: ta-collision, same-value-locals,
+scope-aware-shadows), the modules legs of `diff_ui_corpus` and
+`diff_examples_corpus`, `milestone_modules`, and the stage5f
+fixpoint (stage2.c is emitted by the NEW Rust merger — the
+compiler's own module locals are renamed — while stage3.c comes
+from the OLD .ir merger; they diverge until compiler/modules.ir
+is ported). The corpus agreement stays green throughout (no
+l1-l5 case uses module locals or the F0 syntax).
+
+**The port's worklist (the next commit):** compiler/parser.ir
+(condition mode — the same flag, the same look-ahead rules),
+compiler/modules.ir (the scoped rename pass: the two maps, the
+shadow stack, the sugar, drop, the fallback), compiler/stdfn.ir +
+analyze.ir + cgen.ir (the tonumber base form: the arity/typing arm
+and the 2-arg irrt_tonumber2 emission), the forbidden-syntax grep
+gate (a script under scripts/, wired into quick-tests by the ONE
+ci.yml line the user adds), and the l6-* corpus cases exercising
+each feature. compiler/*.ir itself stays F0-free until adoption.
+
+**Estimate (the 50% rule, disclosed):** Rust landed at ~480
+non-test lines vs the plan's ~250 (+92%); tests ~440 vs ~350. The
+per-slice estimates for the .ir port (~300) should be re-anchored
+to ~450-500; if the port lands outside that, stop and report.
+
+**Sandbox instability, on the record:** the session hit at least
+three silent recycles — the working tree reverted mid-session
+twice (once taking tests/f0.rs out of the F0-2 commit — caught and
+the file re-landed with F0-3; once reverting the branch checkout
+to main). Countermeasures that worked: commit-and-push immediately
+after green, verify the commit's file list (git show --stat) before
+moving on, keep in-flight work backed up under scripts/backup/
+(outside the repo, gitignored), and re-check `git branch` before
+every commit. The pushed remote is the source of truth; the
+b76bc0c zip (iridium-f0-2.zip) predates the f0.rs restore by
+necessity — iridium-f0-3.zip contains the complete file.

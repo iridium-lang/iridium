@@ -171,6 +171,16 @@ part is non-zero), `tostring(v)`, `tonumber(x)` — identity on numbers
 digit-by-digit (e.g. via `string.codepoints`); `tonumber("42")` is
 `42.0`, so the declared type is true on every path.
 
+The base form `tonumber(s, base)` (Stage 6, F0): `s` must be a
+string and `base` an int in `2..=36`; the result is `int?`, parsed
+with exactly Rust's `i64::from_str_radix` grammar — an optional
+`+`/`-` sign, then one or more case-folded digits valid in the base,
+and nothing else (no surrounding whitespace, no `0x` prefix). Any
+other first argument, a non-int or out-of-range base, or a parse
+failure (including the overflow edge: `-9223372036854775808` parses,
+`+9223372036854775808` does not) evaluates to nil — errors are
+values here, not checks. The one-argument form is unchanged.
+
 ### 2.5 Optional (`nil`) discipline
 
 Indexing an array (`xs[i]`) yields `T?` only when the compiler cannot
@@ -400,6 +410,17 @@ same shared state. Mutating an exported array or record through one
 require site is visible through every other. This is Lua's
 `package.loaded` semantics, made static; a `require` cycle is a
 compile error (IR0105-class) because the first copy never finishes.
+
+**Module-local namespacing** (Stage 6, F0): when a module's top
+level is inlined into the using chunk, every top-level `local` is
+renamed `mod<n>_L_<name>` (a numeric suffix disambiguates
+collisions), so modules no longer share one namespace for their
+private bindings. Nested locals, parameters and loop variables
+shadow the renaming; a module local that shares a name with one of
+the module's own exports keeps the long-standing behavior (its
+references resolve to the export). This is an implementation detail
+of module merging — no observable semantics change for programs
+that did not rely on the collision.
 
 ## 10. The `dynamic` escape hatch
 
