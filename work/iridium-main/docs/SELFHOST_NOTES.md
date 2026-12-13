@@ -3009,3 +3009,33 @@ is F0-free by grep), cargo build. **The module batteries and the
 corpus run against this head next** (their results recorded in the
 follow-up); the fixpoint and the full corpus agreement remain CI's
 to verify.
+
+## Stage 6 F0: the port head's local verification — all module batteries green
+
+Run against the port commit (ed7f0f3), each after a tree-state
+verify (the sandbox recycled repeatedly; every battery command began
+by restoring the committed tree and checking HEAD):
+
+- **diff_4a_modules_battery**: 16 cases x 3 tiers green (13 prior +
+  ta-collision, same-value-locals, scope-aware-shadows) — 91 s.
+- **diff_4b_battery**: green — the tonumber-arity-2 case now agrees
+  (the .ir front end accepts the base form) — 380 s.
+- **diff_examples_corpus**: green (the examples/modules leg) — 71 s.
+- **diff_ui_corpus**: green (the ui/modules legs, modules.ir and
+  diamond.ir with their data trees) — 298 s.
+- **milestone_modules**: green — 44 s.
+
+The three l6 corpus cases also ran end to end through the .ir front
+end's own cgen pipeline (cgen-driver.ir -> C -> strict
+-Wall -Wextra -Werror -pedantic cc -> run): all three strict-clean,
+and their outputs are byte-identical to the Rust oracle's `ir run`.
+The f0 tests (2), stage1 (11), ir-parser (31) and ir-hir (43) pass
+unchanged on the same head.
+
+**Still CI's to verify on this head**: the stage5f bootstrap (the
+fixpoint — stage2.c == stage3.c with the NEW merged shape; the bytes
+move from run 3's 10,125,219 because the compiler's own module
+locals are renamed now, and that is expected), the corpus agreement
+over the enlarged 36-case corpus, the strict per-case pass, the
+quick-tests workspace suite, and the seed self-sufficiency step.
+The f0-forbidden gate needs the user's one ci.yml line to run on CI.
