@@ -68,11 +68,17 @@ struct Parser {
     toks: Vec<Token>,
     pos: usize,
     diags: Vec<Diagnostic>,
+    /// Condition mode (F0): inside an `if`/`elseif` condition, a
+    /// newline followed by a binary operator (or `is`) continues the
+    /// condition onto the next line. Cleared inside function bodies
+    /// (their statements own their line ends) and never set anywhere
+    /// else, so the one-statement-per-line rule is untouched.
+    in_cond: bool,
 }
 
 impl Parser {
     fn new(toks: Vec<Token>) -> Parser {
-        Parser { toks, pos: 0, diags: Vec::new() }
+        Parser { toks, pos: 0, diags: Vec::new(), in_cond: false }
     }
 
     // ---- cursor helpers ----
@@ -116,6 +122,56 @@ impl Parser {
     fn skip_newlines(&mut self) {
         while matches!(self.peek().tok, Tok::Newline) {
             self.bump();
+        }
+    }
+
+    /// Is the first non-newline token at least `k` ahead an infix
+    /// continuation point (a binary operator, or `is` before a type
+    /// name)? Used by condition mode to decide whether a newline
+    /// continues the condition (F0).
+    fn newline_continues_cond(&self) -> bool {
+        let mut k = 1;
+        while matches!(self.peek_at(k).tok, Tok::Newline) {
+            k += 1;
+        }
+        let next = &self.peek_at(k).tok;
+        if infix_prec(next).is_some() {
+            return true;
+        }
+        matches!(next, Tok::Ident(n) if n == "is")
+            && matches!(self.peek_at(k + 1).tok, Tok::Ident(_))
+    }
+
+    /// In condition mode, is the first non-newline token `then`?
+    /// (F0: `then` may sit on its own line after the condition.)
+    fn newline_then_then(&self) -> bool {
+        let mut k = 1;
+        while matches!(self.peek_at(k).tok, Tok::Newline) {
+            k += 1;
+        }
+        matches!(self.peek_at(k).tok, Tok::Then)
+    }
+
+    /// Parse an `if`/`elseif` condition (F0): condition mode on for
+    /// the duration, restored after — a function literal inside the
+    /// condition saves and restores its own state (see parse_fnbody).
+    fn parse_cond(&mut self) -> Option<Expr> {
+        let saved = self.in_cond;
+        self.in_cond = true;
+        let e = self.parse_expr();
+        self.in_cond = saved;
+        e
+    }
+
+    /// After an `if`/`elseif` condition: allow `then` on its own line
+    /// (F0). Only consumes the newlines when `then` really follows —
+    /// a genuinely missing `then` still reports `found end of line`
+    /// exactly as before, so the pinned diagnostics do not move.
+    /// (No `in_cond` check: only the if/elseif arms call this, which
+    /// are condition contexts by construction.)
+    fn skip_newlines_before_then(&mut self) {
+        if self.newline_then_then() {
+            self.skip_newlines();
         }
     }
 
@@ -430,7 +486,8 @@ impl Parser {
         let start = self.peek().span;
         self.bump(); // if
         let mut arms = Vec::new();
-        let cond = self.parse_expr()?;
+        let cond = self.parse_cond()?;
+        self.skip_newlines_before_then();
         if self.expect(Tok::Then, "`then` after the if condition").is_none() {
             self.resync(&[Tok::End, Tok::Else, Tok::Elseif]);
         }
@@ -441,7 +498,8 @@ impl Parser {
             match self.peek().tok {
                 Tok::Elseif => {
                     self.bump();
-                    let c = self.parse_expr()?;
+                    let c = self.parse_cond()?;
+                    self.skip_newlines_before_then();
                     if self.expect(Tok::Then, "`then` after the elseif condition").is_none() {
                         self.resync(&[Tok::End, Tok::Else, Tok::Elseif]);
                     }
@@ -550,7 +608,21 @@ impl Parser {
 
     /// `( params ) [: type] block end`. `allow_self` inserts the
     /// implicit self parameter for `function A:b()`.
+    ///
+    /// A function body inside a condition (F0) owns its line ends:
+    /// condition mode is cleared for the body and restored after, so
+    /// the body's statements keep the one-statement-per-line rule and
+    /// the surrounding condition continues across lines once the
+    /// literal closes.
     fn parse_fnbody(&mut self, allow_self: bool) -> Option<FnBody> {
+        let saved_cond = self.in_cond;
+        self.in_cond = false;
+        let body = self.parse_fnbody_inner(allow_self);
+        self.in_cond = saved_cond;
+        body
+    }
+
+    fn parse_fnbody_inner(&mut self, allow_self: bool) -> Option<FnBody> {
         let mut params = Vec::new();
         if self.expect(Tok::LParen, "`(` to start the parameter list").is_none() {
             // recovery: skip to `)`
@@ -694,6 +766,15 @@ impl Parser {
         self.skip_newlines();
         let mut lhs = self.parse_prefix()?;
         loop {
+            // Condition mode (F0): a newline whose next non-newline
+            // token is a binary operator (or `is`) continues the
+            // condition — operator-leading continuation lines. Any
+            // other newline ends the expression exactly as before.
+            if self.in_cond && matches!(self.peek().tok, Tok::Newline) {
+                if self.newline_continues_cond() {
+                    self.skip_newlines();
+                }
+            }
             let op = self.peek().tok.clone();
             // `is` operator: TypeExpr on the right
             if op == Tok::Ident("is".into())
@@ -1065,6 +1146,95 @@ mod tests {
     #[test]
     fn is_expr_parses() {
         ok("if s is Circle then print(s.radius) end");
+    }
+
+    // ---- F0-1: multi-line if conditions ----
+
+    /// Operator-leading continuation lines inside an if condition.
+    #[test]
+    fn multiline_if_operator_leading() {
+        let c = ok("if a > 0\n    and b > 0\n    or c == 5\nthen\n    print(1)\nend\n");
+        match &c.block.stmts[0] {
+            Stmt::If { arms, .. } => {
+                // the whole chain is ONE condition: or(and(cmp, cmp), cmp)
+                match &arms[0].0 {
+                    Expr::Bin { op: BinOp::Or, .. } => {}
+                    e => panic!("top should be or, got {e:?}"),
+                }
+            }
+            _ => panic!("expected an if"),
+        }
+        // .. and unary comparisons continue too
+        ok("if s ~= nil\n    and #s > 1\nthen\n    print(2)\nend\n");
+        ok("if a\n    .. \"x\"\n    == \"ax\"\nthen\n    print(3)\nend\n");
+    }
+
+    /// `then` on its own line, with and without continuation lines.
+    #[test]
+    fn multiline_if_then_own_line() {
+        ok("if x\nthen\n    print(1)\nend\n");
+        ok("if x > 0\n    and y > 0\nthen\n    print(2)\nend\n");
+        ok("if a then print(1)\nelseif b\n    and c\nthen\n    print(2)\nend\n");
+    }
+
+    /// `is` may lead a continuation line.
+    #[test]
+    fn multiline_if_is_continuation() {
+        ok("if s\n    is Circle\nthen\n    print(s.radius)\nend\n");
+    }
+
+    /// A function literal inside a multi-line condition: the body's
+    /// statements keep the one-statement-per-line rule (condition mode
+    /// off inside), and the condition resumes across lines after the
+    /// literal closes (mode restored).
+    #[test]
+    fn multiline_if_function_body_resets_and_restores() {
+        let src = "local g = 1\nif g(function()\n    local a = 1\n    return a\nend)\n    and g > 0\nthen\n    print(1)\nend\n";
+        let c = ok(src);
+        assert_eq!(c.block.stmts.len(), 2);
+        // the if condition is g(fn) and g > 0; the literal's body has
+        // its two statements intact (not merged with the continuation)
+        match &c.block.stmts[1] {
+            Stmt::If { arms, .. } => match &arms[0].0 {
+                Expr::Bin { op: BinOp::And, lhs, .. } => match &**lhs {
+                    Expr::Call { args, .. } => match &args[0] {
+                        Expr::Function { body, .. } => {
+                            assert_eq!(body.stmts.len(), 1, "body has the local stmt");
+                            assert!(body.ret.is_some(), "trailing return kept separate");
+                        }
+                        e => panic!("expected function literal arg, got {e:?}"),
+                    },
+                    e => panic!("expected call on the left of and, got {e:?}"),
+                },
+                e => panic!("expected and-chain, got {e:?}"),
+            },
+            _ => panic!("expected the if as the second statement"),
+        }
+    }
+
+    /// The feature is scoped to if/elseif conditions: statements keep
+    /// the one-statement-per-line rule, and `while` conditions still
+    /// must fit one line.
+    #[test]
+    fn multiline_if_stays_scoped_to_if() {
+        // statement level: a newline before `and` is still an error
+        let (_, d) = parse_src("local x = 1\nand y\n");
+        assert!(!d.is_empty(), "statement continuation must not parse");
+        // while conditions are unchanged (single line)
+        let (_, d) = parse_src("while x > 0\nand y do\n    print(1)\nend\n");
+        assert!(
+            d.iter().any(|x| x.code == "IR0001"),
+            "while condition must not continue across lines: {d:#?}"
+        );
+    }
+
+    /// A genuinely missing `then` reports the same diagnostic as
+    /// before (found end of line, not the next statement's token).
+    #[test]
+    fn multiline_if_missing_then_text_unchanged() {
+        let (_, d) = parse_src("if x > 5\nprint(x)\nend\n");
+        assert_eq!(d.len(), 1, "{d:#?}");
+        assert!(d[0].message.contains("found end of line"), "{}", d[0].message);
     }
 
     #[test]
