@@ -203,9 +203,29 @@ Narrowing is flow-sensitive. Two forms narrow a `T?` binding to `T`:
 
 Assigning to the binding (or re-declaring it) discards the narrowing:
 the new value may be nil again, and the binding reverts to its
-declared type until narrowed once more. Only the direct `x == nil` /
-`x ~= nil` comparison of a simple name is narrowed (no `and`/`or`
-combinations, no field or index expressions) in Phase 1.
+declared type until narrowed once more. (F1 lifted the Phase-1
+restriction on `and`-combinations:) an `and`-chain narrows every
+operand in two places — each operand's own nil-test narrows the RIGHT
+operand's typing as the chain is walked (`x ~= nil and x.f` needs
+`x` as `T` inside the rhs) and the whole chain narrows the guarded
+body. `or` never narrows (its right operand runs only when the left
+was falsy); field and index expressions are still not narrowed —
+only simple names.
+
+The **`or`-fallback** (F1): `x or default` types as `T` when `x` is
+`T?` and the default is `T`. `T? or T?` stays `T?`, so
+`x or y or 0` composes to `T`; bool operands keep `bool` — there is
+no ternary idiom beyond the fallback. Evaluation is the value-select
+the tiers already run: the truthy side's value is the result. The
+move interaction, pinned: the nil check READS `x` (a tag read —
+never a move); the selected value follows the normal move rules; and
+because either operand may be the selected one and the checker cannot
+prove which, an or consumed by a moving context (local init,
+assignment value, consume-mode call argument) marks BOTH operands
+moved-from when their type is owning (record/array/function, or `T?`
+of those) — using either is use-after-move until the binding is
+re-assigned. Copy-type operands (`int`/`float`/`bool`/`string`, or
+`T?` of those) keep the copy rule: the binding stays usable.
 
 ### 2.6 Enums, `is`, exhaustiveness
 

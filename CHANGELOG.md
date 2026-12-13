@@ -1,3 +1,29 @@
+## [Unreleased] — Stage 6, F1 (Rust side): or-fallback + and-chain narrowing (SPEC §2.5)
+
+`x or default` types as `T` when `x` is `T?` (binop_result_ty's Or
+arm — the fallback §2.5's own IR0420 help text names; `T? or T?`
+keeps `T?` so `x or y or 0` composes to `T`; bool-`or` untouched —
+the tiers already value-select, only the typing lagged). The
+and-chain's nil-tests now narrow the RIGHT operand's own typing
+(`x ~= nil and x.f` — the guard-arm frame pushed around the rhs; the
+guarded body was already 5c's chain arm). The move interaction
+pinned in SPEC §2.5 and the battery: the nil check reads x; the
+selected value follows the normal move rules; an or in a moving
+context (local init, assignment value, consume-mode call arg) marks
+every owning Var leaf moved-from — either operand may be the selected
+one, using either is use-after-move until re-assignment; copy types
+keep the copy rule. Pre-F1 `z = a or b` marked nothing even for
+owning operands (an unsound hole — closed). Emission unchanged
+wherever the feature is not used: the one lowering touch (ir-mir's
+short_circuit) allocates the or-temp as `T?` (a boxed slot) exactly
+when the fallback shape is present — bool and same-ty ors keep the
+pre-F1 unboxed temp slots bit-for-bit; no parser, no native-compile
+and no runtime.c surface (the uniform tagged Val ABI on every tier
+already value-selects — the native tier's unboxed scalar slots were
+the one repr gap, closed by the boxed temp). tests/f1.rs: the
+three-tier battery + the `ir check` pins. Awaits the port commit:
+the .ir front end still types the fallback as `T?` until then.
+
 ## [Unreleased] — Stage 6, F0 (the adoption): compiler/*.ir starts using the hygiene slice; the forbidden-syntax gate is deleted
 
 Three usage commits on `f0-adopt` (one per feature per the bootstrap

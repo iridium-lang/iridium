@@ -276,7 +276,27 @@ pub fn binop_result_ty(op: BinOp, lhs: &Ty, rhs: &Ty) -> Option<Ty> {
             (Unknown, _) | (_, Unknown) => Some(Bool),
             _ => None,
         },
-        And | Or => Ty::unify(lhs, rhs),
+        And => Ty::unify(lhs, rhs),
+        Or => match (lhs, rhs) {
+            // F1 or-fallback (SPEC §2.5): `x or default` types as T
+            // when x is `T?` — the fallback §2.5's own IR0420 help
+            // text names. The tiers already value-select (truthy lhs
+            // wins, else rhs; uniform tagged reprs on every tier), so
+            // only the typing lagged: plain unify answers `T?`, which
+            // re-fed IR0420 at the very next use. (T?, T) -> T here;
+            // (T?, T?) keeps T? through the unify arm so `x or y or 0`
+            // composes to T. Unknowns route to unify (eq_kind is
+            // Unknown-tolerant; an unknown-bearing fallback must not
+            // lose its Opt); bool-only `or` never enters this arm.
+            (Opt(a), b)
+                if !matches!(&**a, Unknown)
+                    && !matches!(b, Unknown)
+                    && Ty::eq_kind(&**a, b) =>
+            {
+                Some((**a).clone())
+            }
+            _ => Ty::unify(lhs, rhs),
+        },
     }
 }
 
@@ -354,6 +374,32 @@ mod tests {
         let src = "local a = { 1, 2, 3 }\nlocal b = a\nprint(a[1])\n";
         let (_, d) = run(src);
         assert!(codes(&d).contains(&code::USE_AFTER_MOVE), "{d:#?}");
+    }
+
+    #[test]
+    fn or_fallback_typing() {
+        // F1 (SPEC §2.5): the Or arm — `x or default` types as T.
+        let o = |l: Ty, r: Ty| binop_result_ty(BinOp::Or, &l, &r);
+        let iq = Ty::Opt(Box::new(Ty::Int));
+        let sq = Ty::Opt(Box::new(Ty::Str));
+        // T? or T -> T
+        assert_eq!(o(iq.clone(), Ty::Int), Some(Ty::Int));
+        assert_eq!(o(sq.clone(), Ty::Str), Some(Ty::Str));
+        // chains compose: T? or T? -> T?, then or T -> T
+        assert_eq!(o(iq.clone(), iq.clone()), Some(iq.clone()));
+        let chained = o(o(iq.clone(), iq.clone()).unwrap(), Ty::Int);
+        assert_eq!(chained, Some(Ty::Int));
+        // pre-F1 shapes keep unify's answers (bool-or, same-kind or)
+        assert_eq!(o(Ty::Bool, Ty::Bool), Some(Ty::Bool));
+        assert_eq!(o(Ty::Int, Ty::Int), Some(Ty::Int));
+        assert_eq!(o(Ty::Str, Ty::Str), Some(Ty::Str));
+        // mismatched fallback and Unknown routing: unchanged by F1
+        assert_eq!(o(iq.clone(), Ty::Float), None);
+        assert_eq!(o(iq.clone(), Ty::Unknown), Some(iq.clone()));
+        assert_eq!(
+            o(Ty::Opt(Box::new(Ty::Unknown)), Ty::Int),
+            Some(Ty::Opt(Box::new(Ty::Unknown)))
+        );
     }
 
     #[test]

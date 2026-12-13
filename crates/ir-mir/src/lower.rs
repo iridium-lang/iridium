@@ -1034,8 +1034,31 @@ impl<'a> Builder<'a> {
     /// Short-circuit `and`/`or` via control flow.
     fn short_circuit(&mut self, op: BinOp, lhs: &a::Expr, rhs: &a::Expr, span: Span) -> Place {
         // `a and b` / `a or b` yield one of the operands' values — the
-        // unified operand type (HIR's And/Or rule).
-        let out = Place::local(self.slots.temp(ty_of(self.an, span)));
+        // unified operand type (HIR's And/Or rule). F1 or-fallback:
+        // the temp holds the LHS's value transiently — for
+        // `x or default` (x: T?) that value may be nil, and the truthy
+        // test that routes the branch is a TAG read. An unboxed scalar
+        // temp (native slot_kind Int/Float/Bool) drops the tag on the
+        // first Assign — a nil lhs would re-box as the scalar zero
+        // (int 0 is truthy!) and skip the default. Box the temp
+        // (allocate it as `T?`) exactly when the fallback shape is
+        // present — lhs nil-able, result non-opt. Bool `or`/`and`
+        // temps and same-ty value ors keep the pre-F1 unboxed slots,
+        // so their emission is byte-identical; the MIR interpreter is
+        // Value-based (no slot kinds) and the C backend's slots are
+        // uniform Vals, so only the native tier needed this.
+        let ty = ty_of(self.an, span);
+        let temp_ty = if matches!(op, BinOp::Or) {
+            let lt = ty_of(self.an, lhs.span());
+            if matches!(lt, Ty::Opt(_)) && !matches!(ty, Ty::Opt(_)) {
+                Ty::Opt(Box::new(ty))
+            } else {
+                ty
+            }
+        } else {
+            ty
+        };
+        let out = Place::local(self.slots.temp(temp_ty));
         let l = self.expr(lhs);
         // out = l; if l truthy (and) / falsy (or) -> out = rhs
         self.push_stmt(Stmt::Assign { place: out.clone(), value: l, span });

@@ -1668,7 +1668,24 @@ fn check_expr(cx: &mut Cx, e: &a::Expr) {
         }
         a::Expr::Bin { op, lhs, rhs, .. } => {
             check_expr(cx, lhs);
-            check_expr(cx, rhs);
+            // F1 (SPEC §2.5): the and-chain's earlier nil-tests narrow
+            // the RIGHT operand's own typing — `x ~= nil and x.f` needs
+            // x as T inside the rhs. The guarded body already narrows
+            // (narrow_from_cond's 5c chain arm); this is the same
+            // frame pushed around the rhs instead. `or` never narrows:
+            // its rhs runs only when the lhs was falsy.
+            let rhs_narrow = if *op == BinOp::And {
+                narrow_from_cond(cx, lhs, false)
+            } else {
+                None
+            };
+            if let Some(m) = rhs_narrow {
+                cx.narrow.push(m);
+                check_expr(cx, rhs);
+                cx.narrow.pop();
+            } else {
+                check_expr(cx, rhs);
+            }
             let lt = cx.expr_ty(lhs).unwrap_or(Ty::Unknown);
             let rt = cx.expr_ty(rhs).unwrap_or(Ty::Unknown);
             match binop_result_ty(*op, &lt, &rt) {
@@ -2477,17 +2494,12 @@ fn moveck_stmt(cx: &mut Cx, stmt: &a::Stmt) {
             for e in init {
                 moveck_expr_reads(cx, e);
             }
-            // owning-type init moves the source var
-            for (i, e) in init.iter().enumerate() {
-                let _ = i;
-                if let a::Expr::Var(n) = e {
-                    if let Some(res) = cx.lookup(&n.name) {
-                        let t = res_ty(cx, res);
-                        if t.map(|t| t.is_owning()).unwrap_or(false) {
-                            cx.mark_moved(&n.name, e.span());
-                        }
-                    }
-                }
+            // owning-type init moves the source var; F1: an
+            // or-fallback init moves its selected operand — every
+            // owning Var leaf of the or is marked (either operand
+            // may be the selected one)
+            for e in init {
+                mark_or_moves(cx, e);
             }
             for (n, _) in names {
                 cx.unmark_moved(&n.name);
@@ -2498,14 +2510,9 @@ fn moveck_stmt(cx: &mut Cx, stmt: &a::Stmt) {
                 moveck_expr_reads(cx, v);
             }
             for v in values {
-                if let a::Expr::Var(n) = v {
-                    if let Some(res) = cx.lookup(&n.name) {
-                        let t = res_ty(cx, res);
-                        if t.map(|t| t.is_owning()).unwrap_or(false) {
-                            cx.mark_moved(&n.name, v.span());
-                        }
-                    }
-                }
+                // F1: or-fallback values move their selected operand
+                // (mark_or_moves covers the plain-Var case too)
+                mark_or_moves(cx, v);
             }
             for t in targets {
                 if let a::Expr::Var(n) = t {
@@ -2633,14 +2640,10 @@ fn moveck_expr_reads(cx: &mut Cx, e: &a::Expr) {
                     let modes = compute_modes(cx, fid);
                     for (i, a_) in args.iter().enumerate() {
                         if modes.get(i) == Some(&Mode::Consume) {
-                            if let a::Expr::Var(n) = a_ {
-                                if let Some(res) = cx.lookup(&n.name) {
-                                    let t = res_ty(cx, res);
-                                    if t.map(|t| t.is_owning()).unwrap_or(false) {
-                                        cx.mark_moved(&n.name, a_.span());
-                                    }
-                                }
-                            }
+                            // F1: an or-fallback argument moves its
+                            // selected operand (mark_or_moves covers
+                            // the plain-Var case too)
+                            mark_or_moves(cx, a_);
                         }
                     }
                 }
@@ -2676,6 +2679,35 @@ fn moveck_expr_reads(cx: &mut Cx, e: &a::Expr) {
             }
         }
         a::Expr::Is { expr, .. } => moveck_expr_reads(cx, expr),
+        _ => {}
+    }
+}
+
+/// F1 or-fallback move pin (SPEC §2.5): the nil check READS x (a tag
+/// read, never a move); the SELECTED value follows the normal move
+/// rules. Statically either operand may be the selected one and the
+/// checker cannot prove which, so an `or` consumed by a moving
+/// context (local init, assignment value, consume-mode call arg)
+/// marks every OWNING-type Var leaf of the tree moved-from — using
+/// either operand afterwards is USE_AFTER_MOVE until the binding is
+/// re-assigned. Copy-type leaves (int/float/bool/string, `T?` of
+/// those) keep the copy rule: nothing is marked. Pre-F1, `z = a or b`
+/// marked NOTHING even for owning a/b (an unsound hole: the selected
+/// value did move); F1 closes it for every or in a moving context.
+fn mark_or_moves(cx: &mut Cx, e: &a::Expr) {
+    match e {
+        a::Expr::Bin { op: BinOp::Or, lhs, rhs, .. } => {
+            mark_or_moves(cx, lhs);
+            mark_or_moves(cx, rhs);
+        }
+        a::Expr::Var(n) => {
+            if let Some(res) = cx.lookup(&n.name) {
+                let t = res_ty(cx, res);
+                if t.map(|t| t.is_owning()).unwrap_or(false) {
+                    cx.mark_moved(&n.name, e.span());
+                }
+            }
+        }
         _ => {}
     }
 }

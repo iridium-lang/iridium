@@ -4,7 +4,9 @@
 > side in three commits, the port in the fourth, the adoption commits
 > on f0-adopt — compiler/*.ir now USES all three features, the
 > forbidden-syntax gate is deleted, and the fixpoint is re-verified
-> on CI at the adoption head); F1 and beyond still PROPOSALS.**
+> on CI at the adoption head); F1 EXECUTED on the Rust side (the
+> or-fallback + and-chain narrowing — SPEC §2.5's own lift; the
+> record is (k)); F2 and beyond still PROPOSALS.**
 > Stage 5 is verified on
 > CI (run 3 green end to end, tag `selfhost-stage5-done`): the fixpoint
 > holds (stage2.c == stage3.c, 10,125,219 bytes / 359,577 lines), the
