@@ -839,7 +839,10 @@ function decl_find(m, mf: int, file: int, lo: int, hi: int): int
     if lo + 1 <= #m.declb_head then
         local row = P.id_at(m.declb_head, lo + 1)
         while row ~= 0 do
-            if P.id_at(m.declb_fn, row) == mf and P.id_at(m.declb_file, row) == file and P.id_at(m.declb_hi, row) == hi then
+            if P.id_at(m.declb_fn, row) == mf
+                and P.id_at(m.declb_file, row) == file
+                and P.id_at(m.declb_hi, row) == hi
+            then
                 return P.id_at(m.declb_slot, row)
             end
             row = P.id_at(m.declb_next, row)
@@ -854,7 +857,10 @@ function decl_set(m, mf: int, file: int, lo: int, hi: int, slot: int)
     end
     local row = P.id_at(m.declb_head, lo + 1)
     while row ~= 0 do
-        if P.id_at(m.declb_fn, row) == mf and P.id_at(m.declb_file, row) == file and P.id_at(m.declb_hi, row) == hi then
+        if P.id_at(m.declb_fn, row) == mf
+            and P.id_at(m.declb_file, row) == file
+            and P.id_at(m.declb_hi, row) == hi
+        then
             return
         end
         row = P.id_at(m.declb_next, row)
@@ -1156,7 +1162,10 @@ function local_binding_ty(c, b, of_fid: int, idx: int): int
     local i = 1
     local n = #an.loc_owner
     while i <= n do
-        if P.id_at(an.loc_owner, i) == of_fid + 1 and P.id_at(an.loc_idx, i) == idx and P.id_at(an.loc_dead, i) == 0 then
+        if P.id_at(an.loc_owner, i) == of_fid + 1
+            and P.id_at(an.loc_idx, i) == idx
+            and P.id_at(an.loc_dead, i) == 0
+        then
             return P.id_at(an.loc_ty, i)
         end
         i += 1
@@ -1314,7 +1323,13 @@ function b_expr_to_place(c, b, e: int): int
         local lhs = P.child_a(p, e)
         local rhs = P.child_b(p, e)
         local borrow = 0
-        if op == KA.BIN_EQ or op == KA.BIN_NE or op == KA.BIN_LT or op == KA.BIN_GT or op == KA.BIN_LE or op == KA.BIN_GE then
+        if op == KA.BIN_EQ
+            or op == KA.BIN_NE
+            or op == KA.BIN_LT
+            or op == KA.BIN_GT
+            or op == KA.BIN_LE
+            or op == KA.BIN_GE
+        then
             borrow = 1
         end
         local l
@@ -1796,7 +1811,13 @@ function b_stmt(c, b, s: int)
         local kind
         if op == KA.BIN_CONCAT then
             kind = ST_CONCAT
-        elseif op == KA.BIN_EQ or op == KA.BIN_NE or op == KA.BIN_LT or op == KA.BIN_GT or op == KA.BIN_LE or op == KA.BIN_GE then
+        elseif op == KA.BIN_EQ
+            or op == KA.BIN_NE
+            or op == KA.BIN_LT
+            or op == KA.BIN_GT
+            or op == KA.BIN_LE
+            or op == KA.BIN_GE
+        then
             kind = ST_CMP
         else
             kind = ST_BIN

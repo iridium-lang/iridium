@@ -1066,7 +1066,10 @@ function fn_find_local_by_key(an, fid: int, file: int, lo: int, hi: int): int
     local n = #an.loc_owner
     while i <= n do
         if P.id_at(an.loc_owner, i) == fid and P.id_at(an.loc_dead, i) == 0 then
-            if P.id_at(an.loc_file, i) == file and P.id_at(an.loc_lo, i) == lo and P.id_at(an.loc_hi, i) == hi then
+            if P.id_at(an.loc_file, i) == file
+                and P.id_at(an.loc_lo, i) == lo
+                and P.id_at(an.loc_hi, i) == hi
+            then
                 return i
             end
         end
@@ -1095,7 +1098,10 @@ function glob_find_by_key(an, file: int, lo: int, hi: int): int
     local i = 1
     local n = #an.glob_name
     while i <= n do
-        if P.id_at(an.glob_file, i) == file and P.id_at(an.glob_lo, i) == lo and P.id_at(an.glob_hi, i) == hi then
+        if P.id_at(an.glob_file, i) == file
+            and P.id_at(an.glob_lo, i) == lo
+            and P.id_at(an.glob_hi, i) == hi
+        then
             return i
         end
         i += 1
@@ -3193,15 +3199,18 @@ function check_bin(an, p, e: int): int
         return r
     end
     local optext = A.binop_text(op)
-    local arith = op == A.BIN_ADD or op == A.BIN_SUB or op == A.BIN_MUL
-    local int_float = TY.ty_eq(an.t, lt, TY.T_INT) and TY.ty_eq(an.t, rt, TY.T_FLOAT)
-    local float_int = TY.ty_eq(an.t, lt, TY.T_FLOAT) and TY.ty_eq(an.t, rt, TY.T_INT)
-    local cmp = op == A.BIN_LT or op == A.BIN_GT or op == A.BIN_LE or op == A.BIN_GE
-    if arith and (int_float or float_int) then
+    if (op == A.BIN_ADD or op == A.BIN_SUB or op == A.BIN_MUL)
+        and (TY.ty_eq(an.t, lt, TY.T_INT) and TY.ty_eq(an.t, rt, TY.T_FLOAT)
+            or TY.ty_eq(an.t, lt, TY.T_FLOAT) and TY.ty_eq(an.t, rt, TY.T_INT))
+    then
         push_diag(an, "IR0301", "`int` and `float` cannot be combined directly", P.file_of(p, e), P.lo_of(p, e), P.hi_of(p, e), "this is a " .. TY.ty_show(an.t, lt), P.file_of(p, rhs), P.lo_of(p, rhs), P.hi_of(p, rhs), "this is a " .. TY.ty_show(an.t, rt), 0, 0, 0, "", "make both the same kind: `1.0 + 1.5` (float)", "", "")
-    elseif op == A.BIN_CONCAT and (not TY.ty_eq(an.t, lt, TY.T_STR) or not TY.ty_eq(an.t, rt, TY.T_STR)) then
+    elseif op == A.BIN_CONCAT
+        and (not TY.ty_eq(an.t, lt, TY.T_STR) or not TY.ty_eq(an.t, rt, TY.T_STR))
+    then
         push_diag(an, "IR0604", "`..` joins strings, but one side is not a string", P.file_of(p, e), P.lo_of(p, e), P.hi_of(p, e), "this is a " .. TY.ty_show(an.t, lt), P.file_of(p, rhs), P.lo_of(p, rhs), P.hi_of(p, rhs), "this is a " .. TY.ty_show(an.t, rt), 0, 0, 0, "", "convert first: `tostring(x) .. \" ...\"`", "", "")
-    elseif cmp and not TY.ty_eq(an.t, lt, rt) then
+    elseif (op == A.BIN_LT or op == A.BIN_GT or op == A.BIN_LE or op == A.BIN_GE)
+        and not TY.ty_eq(an.t, lt, rt)
+    then
         push_diag(an, "IR0302", "cannot compare " .. TY.ty_show(an.t, lt) .. " with " .. TY.ty_show(an.t, rt) .. " using `" .. optext .. "`", P.file_of(p, e), P.lo_of(p, e), P.hi_of(p, e), "", 0, 0, 0, "", 0, 0, 0, "", "compare like with like, or convert first", "", "")
     else
         push_diag(an, "IR0604", "`" .. optext .. "` cannot be applied to " .. TY.ty_show(an.t, lt) .. " and " .. TY.ty_show(an.t, rt), P.file_of(p, e), P.lo_of(p, e), P.hi_of(p, e), "", 0, 0, 0, "", 0, 0, 0, "", "", "", "")
@@ -3558,7 +3567,9 @@ function check_user_call(an, p, fid: int, call: int): int
             if got_ty == 0 then
                 got_ty = TY.T_UNKNOWN
             end
-            if not TY.ty_eq(an.t, want_ty, TY.T_UNKNOWN) and not TY.ty_eq(an.t, got_ty, TY.T_UNKNOWN) then
+            if not TY.ty_eq(an.t, want_ty, TY.T_UNKNOWN)
+                and not TY.ty_eq(an.t, got_ty, TY.T_UNKNOWN)
+            then
                 if TY.ty_unify(an.t, want_ty, got_ty) == 0 then
                     local pname = sd_at(an.loc_name, prow)
                     local use = find_param_use_span(an, p, fid, prow)

@@ -459,7 +459,12 @@ end
 function binop_result_ty(t, op: int, lt: int, rt: int): int
     local lk = ty_kind_of(t, lt)
     local rk = ty_kind_of(t, rt)
-    if op == A.BIN_ADD or op == A.BIN_SUB or op == A.BIN_MUL or op == A.BIN_MOD or op == A.BIN_INT_DIV then
+    if op == A.BIN_ADD
+        or op == A.BIN_SUB
+        or op == A.BIN_MUL
+        or op == A.BIN_MOD
+        or op == A.BIN_INT_DIV
+    then
         if lk == K_INT and rk == K_INT then
             return T_INT
         end
@@ -489,11 +494,11 @@ function binop_result_ty(t, op: int, lt: int, rt: int): int
         return 0
     end
     if op == A.BIN_POW then
-        local both_int = lk == K_INT and rk == K_INT
-        local both_float = lk == K_FLOAT and rk == K_FLOAT
-        local float_int = lk == K_FLOAT and rk == K_INT
-        local int_float = lk == K_INT and rk == K_FLOAT
-        if both_int or both_float or float_int or int_float then
+        if (lk == K_INT and rk == K_INT)
+            or (lk == K_FLOAT and rk == K_FLOAT)
+            or (lk == K_FLOAT and rk == K_INT)
+            or (lk == K_INT and rk == K_FLOAT)
+        then
             return T_FLOAT
         end
         if lk == K_UNKNOWN or rk == K_UNKNOWN then

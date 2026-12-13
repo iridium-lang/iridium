@@ -1022,15 +1022,26 @@ function parse_block(p, stops: int[]): int
             bump(p)
             local values: int[] = { }
             local k = cur_kind(p)
-            if k == T.NEWLINE or k == T.EOF or k == T.END or k == T.ELSE or k == T.ELSEIF or k == T.UNTIL then
+            if k == T.NEWLINE
+                or k == T.EOF
+                or k == T.END
+                or k == T.ELSE
+                or k == T.ELSEIF
+                or k == T.UNTIL
+            then
                 -- no values
             else
                 values = parse_exprlist(p)
             end
             local rs = new_ret_stmt(p, values, sp_lo, sp_hi)
             skip_newlines(p)
-            local trailing = at_eof(p) or at(p, T.END) or at(p, T.ELSE) or at(p, T.ELSEIF) or at(p, T.UNTIL) or has_stop(stops, cur_kind(p))
-            if trailing then
+            if at_eof(p)
+                or at(p, T.END)
+                or at(p, T.ELSE)
+                or at(p, T.ELSEIF)
+                or at(p, T.UNTIL)
+                or has_stop(stops, cur_kind(p))
+            then
                 ret_id = rs
                 going = false
             else
@@ -1243,7 +1254,13 @@ function parse_stmt_expr_or_assign(p, start_lo: int, start_hi: int): int
     else
         -- expression continues onto this line: e.g. call
         local fk = kind_of(p, first)
-        if (fk == A.CALL or fk == A.METHOD_CALL) and (k == T.LPAREN or k == T.DOT or k == T.COLON or k == T.LBRACKET or k == T.LBRACE) then
+        if (fk == A.CALL or fk == A.METHOD_CALL)
+            and (k == T.LPAREN
+                or k == T.DOT
+                or k == T.COLON
+                or k == T.LBRACKET
+                or k == T.LBRACE)
+        then
             local e = parse_postfix_chain(p, first)
             return new_exprstmt(p, e)
         end
