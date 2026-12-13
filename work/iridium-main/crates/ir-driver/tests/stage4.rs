@@ -2453,6 +2453,35 @@ fn diff_4a_modules_battery() {
     // a module local named like an export: the renamer's documented
     // simplification renames the local's REFERENCES too
     dir.write("shadowy.ir", "y = 5\nlocal y2 = 1\nprint(y2)\n");
+    // F0-3 (module-local namespacing): these fixtures are RED
+    // until the .ir merger is ported — the Rust merger renames
+    // top-level locals mod<n>_L_<name>, the .ir merger does not yet.
+    // The language's scoping shapes them: locals are observed via
+    // top-level funnels into exports (function bodies see globals
+    // only), and the shadows shadow an EXPORT.
+    dir.write("ta-a.ir", "local T = { tag = \"tokA\" }\nlocal A = \"auxA\"\ntagged = T.tag\ncombined = T.tag .. \"/\" .. A\n");
+    dir.write("ta-b.ir", "local T = { tag = \"tokB\" }\nlocal A = \"auxB\"\ntagged = T.tag\ncombined = T.tag .. \"/\" .. A\n");
+    dir.write("samec-a.ir", "local c = 1\nc += 1\nbumped = c\n");
+    dir.write("samec-b.ir", "local c = 1\ncounted = c\n");
+    dir.write(
+        "shadowy2.ir",
+        "S = \"outer\"\nfunction shadow_param(S)\n    return S\nend\nfunction shadow_block(): string\n    local S = \"inner\"\n    local out = S\n    for k = 1, 2 do\n        out ..= tostring(k)\n    end\n    return out\nend\nfunction shadow_loop(): string\n    local out = \"\"\n    for S = 1, 2 do\n        out ..= tostring(S)\n    end\n    return out\nend\n",
+    );
+    dir.write("broken.ir", "x = 1\nlocal bad = = 2\n");
+    // a module local named like an export: the renamer's documented
+    // simplification renames the local's REFERENCES too
+    dir.write("shadowy.ir", "y = 5\nlocal y2 = 1\nprint(y2)\n");
+    // F0-3 (module-local namespacing): these fixtures are RED
+    // until the .ir merger is ported — the Rust merger renames
+    // top-level locals mod<n>_L_<name>, the .ir merger does not yet
+    dir.write("ta-a.ir", "local T = \"tokA\"\nlocal A = \"auxA\"\nfunction taga()\n    return T .. \"/\" .. A\nend\n");
+    dir.write("ta-b.ir", "local T = \"tokB\"\nlocal A = \"auxB\"\nfunction tagb()\n    return T .. \"/\" .. A\nend\n");
+    dir.write("samec-a.ir", "local c = 1\nfunction ca_bump(): int\n    c += 1\n    return c\nend\n");
+    dir.write("samec-b.ir", "local c = 1\nfunction cb_count(): int\n    return c\nend\n");
+    dir.write(
+        "shadowy2.ir",
+        "local T = \"outer\"\nfunction sh_param(T)\n    return T\nend\nfunction sh_block()\n    local T = \"inner\"\n    local out = \"\"\n    for A = 1, 2 do\n        out ..= T .. tostring(A)\n    end\n    return out\nend\n",
+    );
 
     let cases: Vec<(&str, String)> = vec![
         ("simple", "local util = require(\"./util\")\nprint(util.version)\nprint(util.greet(\"ada\"))\nprint(util.shout(\"ada\"))\n".into()),
@@ -2466,6 +2495,23 @@ fn diff_4a_modules_battery() {
         (
             "double-require",
             "local u1 = require(\"./util\")\nlocal u2 = require(\"./util\")\nprint(u1.version == u2.version)\n".into(),
+        ),
+        // F0-3: the T collision across two modules and the using
+        // chunk (different record shapes — the pre-F0 one-binding
+        // shape-collision class), same-value locals (independent
+        // bindings), and scope-aware shadows (a parameter, a nested
+        // local, a loop variable)
+        (
+            "ta-collision",
+            "local T = { tag = \"main\" }\nlocal a = require(\"./ta-a\")\nlocal b = require(\"./ta-b\")\nprint(T.tag)\nprint(a.combined)\nprint(b.combined)\n".into(),
+        ),
+        (
+            "same-value-locals",
+            "local a = require(\"./samec-a\")\nlocal b = require(\"./samec-b\")\nprint(a.bumped)\nprint(b.counted)\n".into(),
+        ),
+        (
+            "scope-aware-shadows",
+            "local s = require(\"./shadowy2\")\nprint(s.shadow_param(\"param\"))\nprint(s.shadow_block())\nprint(s.shadow_loop())\n".into(),
         ),
         // require shapes that are NOT the literal form flow into the
         // analyzer as undefined names

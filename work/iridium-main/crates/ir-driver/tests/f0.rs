@@ -200,3 +200,137 @@ fn tonumber_base_form_three_tiers() {
         assert!(out.stderr.is_empty(), "{tier} stderr: {}", out.stderr);
     }
 }
+
+/// F0-3: module-local namespacing, end to end on the Rust tiers
+/// (tree, MIR, native — no .ir driver involved; the modbat battery
+/// carries the .ir-parity legs and is red until the port commit).
+///
+/// The language's scoping shapes the fixtures: function bodies see
+/// only the hoisted globals, so module TOP-LEVEL LOCALS are observed
+/// through top-level funnels (assignments into exports), and the
+/// shadow cases shadow an EXPORT (the function-visible kind of
+/// module name). Covered: the T collision across two modules and
+/// the using chunk (different record shapes — the pre-F0
+/// one-binding shape-collision class), same-named same-valued
+/// locals in two modules (independent bindings), scope-aware
+/// shadows (a parameter, a nested local, a loop variable), the
+/// `local function` sugar with self-recursion, drop of a module
+/// local, and the collision fallback (an export literally named
+/// `L_x` versus a local `x`).
+const NAMESP_IR: &str = r#"-- module-local namespacing (F0-3)
+local T = { tag = "tok" }
+local A = "aux"
+
+-- the `local function` sugar: recursion through the self binding
+local function fact(n: int): int
+    if n < 2 then
+        return 1
+    end
+    return n * fact(n - 1)
+end
+
+-- top-level funnels: locals are visible to the top level only
+tagged = T.tag
+combined = T.tag .. "/" .. A
+fact5 = fact(5)
+
+-- a same-name local, mutated at the top level, then funneled
+local c = 1
+c += 1
+counter = c
+
+-- the collision fallback: the export L_x takes mod0_L_x, so the
+-- local x falls back to mod0_L_x2
+L_x = "export-L_x"
+local x = "local-x"
+xval = x
+
+-- drop of a module local must drop the RENAMED binding
+local sink = { 1, 2 }
+drop(sink)
+
+-- scope-aware shadows over an EXPORT (function-visible): a
+-- parameter, a nested local and a loop variable all win
+S = "outer"
+function shadow_param(S)
+    return S
+end
+
+function shadow_block(): string
+    local S = "inner"
+    local out = S
+    for k = 1, 2 do
+        out ..= tostring(k)
+    end
+    return out
+end
+
+function shadow_loop(): string
+    local out = ""
+    for S = 1, 2 do
+        out ..= tostring(S)
+    end
+    return out
+end
+"#;
+
+const NAMESP2_IR: &str = r#"-- the second module: a same-named local with a DIFFERENT record
+-- shape (the pre-F0 one-binding shape-collision class) and a
+-- same-named same-valued int local (an independent binding)
+local T = { label = "tok2" }
+local c = 1
+tagged = T.label
+counter = c
+"#;
+
+const NAMESP_MAIN: &str = r#"-- the using chunk's own T must not collide with the modules'
+local T = { tag = "main" }
+local ns = require("./namesp")
+local ns2 = require("./namesp2")
+print(T.tag)
+print(ns.combined)
+print(ns.tagged)
+print(ns.fact5)
+print(ns.counter)
+print(ns2.counter)
+print(ns2.tagged)
+print(ns.xval)
+print(ns.L_x)
+print(ns.shadow_param("param"))
+print(ns.shadow_block())
+print(ns.shadow_loop())
+print(ns.S)
+"#;
+
+const NAMESP_EXPECTED: &str = "\
+main
+tok/aux
+tok
+120
+2
+1
+tok2
+local-x
+export-L_x
+param
+inner12
+12
+outer
+";
+
+#[test]
+fn module_local_namespacing_three_tiers() {
+    let dir = Dir::new("namesp");
+    dir.write("namesp.ir", NAMESP_IR);
+    dir.write("namesp2.ir", NAMESP2_IR);
+    dir.write("main.ir", NAMESP_MAIN);
+    let expected = NAMESP_EXPECTED;
+    let tree = run_tree(dir.path(), "main.ir");
+    let mir = run_mir(dir.path(), "main.ir");
+    let native = run_native(dir.path(), "main.ir");
+    for (tier, out) in [("tree", &tree), ("mir", &mir), ("native", &native)] {
+        assert_eq!(out.code, 0, "{tier} failed:\n{}{}", out.stdout, out.stderr);
+        assert_eq!(out.stdout, expected, "{tier} output mismatch");
+        assert!(out.stderr.is_empty(), "{tier} stderr: {}", out.stderr);
+    }
+}
