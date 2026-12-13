@@ -115,7 +115,13 @@ MD_CONSUME = 3
 -- Rust's usize::MAX sentinel for unresolved callee fids, as i64.
 FID_MAX = -1
 
-local KA = {
+-- The AST kind + BinOp codes (ast.ir's vocabulary, duplicated here so
+-- the pinning stays independent). Its natural name is A — the alias
+-- every consumer binds require("./ast") to; pre-F0 a module-local
+-- named A truncated the shared table for everyone (the collision
+-- class the T/A fixture pins), so it lived as KA until F0-3
+-- namespacing made the name safe.
+local A = {
     CHUNK = 1, BLOCK = 2, LOCAL = 3, ASSIGN = 4, COMPOUND = 5,
     EXPR_STMT = 6, IF = 7, IF_ARM = 8, WHILE = 9, REPEAT = 10,
     NUM_FOR = 11, ITER_FOR = 12, FUNC_DECL = 13, FUNC_NAME = 14,
@@ -578,17 +584,17 @@ end
 
 function mode_scan_stmt(an, p, s: int, name: string, m: int): int
     local k = P.kind_of(p, s)
-    if k == KA.LOCAL then
+    if k == A.LOCAL then
         local e = P.child_b(p, s)
         while e ~= 0 do
             m = mode_scan_expr(an, p, e, name, m)
             e = P.next_of(p, e)
         end
-    elseif k == KA.ASSIGN then
+    elseif k == A.ASSIGN then
         local t = P.child_a(p, s)
         while t ~= 0 do
             local tk = P.kind_of(p, t)
-            if tk == KA.FIELD or tk == KA.INDEX then
+            if tk == A.FIELD or tk == A.INDEX then
                 m = mode_scan_expr_assign(an, p, P.child_a(p, t), name, m)
             else
                 m = mode_scan_expr(an, p, t, name, m)
@@ -600,12 +606,12 @@ function mode_scan_stmt(an, p, s: int, name: string, m: int): int
             m = mode_scan_expr(an, p, v, name, m)
             v = P.next_of(p, v)
         end
-    elseif k == KA.COMPOUND then
+    elseif k == A.COMPOUND then
         m = mode_scan_expr(an, p, P.child_a(p, s), name, m)
         m = mode_scan_expr(an, p, P.child_b(p, s), name, m)
-    elseif k == KA.EXPR_STMT then
+    elseif k == A.EXPR_STMT then
         m = mode_scan_expr(an, p, P.child_a(p, s), name, m)
-    elseif k == KA.IF then
+    elseif k == A.IF then
         local arm = P.child_a(p, s)
         while arm ~= 0 do
             m = mode_scan_expr(an, p, P.child_a(p, arm), name, m)
@@ -616,13 +622,13 @@ function mode_scan_stmt(an, p, s: int, name: string, m: int): int
         if eb ~= 0 then
             m = mode_scan_block(an, p, eb, name, m)
         end
-    elseif k == KA.WHILE then
+    elseif k == A.WHILE then
         m = mode_scan_expr(an, p, P.child_a(p, s), name, m)
         m = mode_scan_block(an, p, P.child_b(p, s), name, m)
-    elseif k == KA.REPEAT then
+    elseif k == A.REPEAT then
         m = mode_scan_block(an, p, P.child_a(p, s), name, m)
         m = mode_scan_expr(an, p, P.child_b(p, s), name, m)
-    elseif k == KA.NUM_FOR then
+    elseif k == A.NUM_FOR then
         m = mode_scan_expr(an, p, P.child_b(p, s), name, m)
         m = mode_scan_expr(an, p, P.child_c(p, s), name, m)
         local st = P.child_d(p, s)
@@ -630,17 +636,17 @@ function mode_scan_stmt(an, p, s: int, name: string, m: int): int
             m = mode_scan_expr(an, p, st, name, m)
         end
         m = mode_scan_block(an, p, P.child_e(p, s), name, m)
-    elseif k == KA.ITER_FOR then
+    elseif k == A.ITER_FOR then
         m = mode_scan_expr(an, p, P.child_b(p, s), name, m)
         m = mode_scan_block(an, p, P.child_c(p, s), name, m)
-    elseif k == KA.RETURN then
+    elseif k == A.RETURN then
         local rs = P.child_a(p, s)
         local v = P.child_a(p, rs)
         while v ~= 0 do
             m = mode_scan_escape(an, p, v, name, m)
             v = P.next_of(p, v)
         end
-    elseif k == KA.DROP then
+    elseif k == A.DROP then
         local n = P.child_a(p, s)
         if P.name_text(p, n) == name then
             m = MD_CONSUME
@@ -652,15 +658,15 @@ end
 
 function mode_scan_expr(an, p, e: int, name: string, m: int): int
     local k = P.kind_of(p, e)
-    if k == KA.VAR then
+    if k == A.VAR then
         -- a bare read: stays Read (Rust's comment)
         return m
-    elseif k == KA.FIELD then
+    elseif k == A.FIELD then
         return mode_scan_expr(an, p, P.child_a(p, e), name, m)
-    elseif k == KA.INDEX then
+    elseif k == A.INDEX then
         m = mode_scan_expr(an, p, P.child_a(p, e), name, m)
         return mode_scan_expr(an, p, P.child_b(p, e), name, m)
-    elseif k == KA.CALL then
+    elseif k == A.CALL then
         m = mode_scan_expr(an, p, P.child_a(p, e), name, m)
         local a = P.child_b(p, e)
         while a ~= 0 do
@@ -668,7 +674,7 @@ function mode_scan_expr(an, p, e: int, name: string, m: int): int
             a = P.next_of(p, a)
         end
         return m
-    elseif k == KA.METHOD_CALL then
+    elseif k == A.METHOD_CALL then
         m = mode_scan_expr(an, p, P.child_a(p, e), name, m)
         local a = P.child_c(p, e)
         while a ~= 0 do
@@ -676,28 +682,28 @@ function mode_scan_expr(an, p, e: int, name: string, m: int): int
             a = P.next_of(p, a)
         end
         return m
-    elseif k == KA.BIN then
+    elseif k == A.BIN then
         m = mode_scan_expr(an, p, P.child_a(p, e), name, m)
         return mode_scan_expr(an, p, P.child_b(p, e), name, m)
-    elseif k == KA.UN then
+    elseif k == A.UN then
         return mode_scan_expr(an, p, P.child_a(p, e), name, m)
-    elseif k == KA.TABLE then
+    elseif k == A.TABLE then
         local f = P.child_a(p, e)
         while f ~= 0 do
             local fk = P.kind_of(p, f)
-            if fk == KA.TABLE_NAMED then
+            if fk == A.TABLE_NAMED then
                 m = mode_scan_escape(an, p, P.child_b(p, f), name, m)
-            elseif fk == KA.TABLE_POS then
+            elseif fk == A.TABLE_POS then
                 -- the positional field's value is child_a (no name)
                 m = mode_scan_escape(an, p, P.child_a(p, f), name, m)
-            elseif fk == KA.TABLE_INDEXED then
+            elseif fk == A.TABLE_INDEXED then
                 m = mode_scan_expr(an, p, P.child_a(p, f), name, m)
                 m = mode_scan_escape(an, p, P.child_b(p, f), name, m)
             end
             f = P.next_of(p, f)
         end
         return m
-    elseif k == KA.IS then
+    elseif k == A.IS then
         return mode_scan_expr(an, p, P.child_a(p, e), name, m)
     end
     -- literals, Function (no closures): nothing
@@ -705,7 +711,7 @@ function mode_scan_expr(an, p, e: int, name: string, m: int): int
 end
 
 function mode_scan_escape(an, p, e: int, name: string, m: int): int
-    if P.kind_of(p, e) == KA.VAR then
+    if P.kind_of(p, e) == A.VAR then
         local n = P.child_a(p, e)
         if P.name_text(p, n) == name then
             return MD_CONSUME
@@ -715,7 +721,7 @@ function mode_scan_escape(an, p, e: int, name: string, m: int): int
 end
 
 function mode_scan_expr_assign(an, p, e: int, name: string, m: int): int
-    if P.kind_of(p, e) == KA.VAR then
+    if P.kind_of(p, e) == A.VAR then
         local n = P.child_a(p, e)
         if P.name_text(p, n) == name and m == MD_READ then
             return MD_MUTATE
@@ -1195,17 +1201,17 @@ function b_expr_kind(c, b, e: int, borrow: int): int
     local m = c.m
     local p = c.p
     local k = P.kind_of(p, e)
-    if k == KA.NIL then
+    if k == A.NIL then
         return op_const_nil(m)
-    elseif k == KA.BOOL then
+    elseif k == A.BOOL then
         return op_const_bool(m, P.ival_of(p, e))
-    elseif k == KA.INT then
+    elseif k == A.INT then
         return op_const_int(m, P.ival_of(p, e))
-    elseif k == KA.FLOAT then
+    elseif k == A.FLOAT then
         return op_const_float(m, P.fval_of(p, e))
-    elseif k == KA.STR then
+    elseif k == A.STR then
         return op_const_str(m, P.sval_of(p, e))
-    elseif k == KA.VAR then
+    elseif k == A.VAR then
         local n = P.child_a(p, e)
         local res = res_of_node(c, b, n)
         -- a top-level function used as a VALUE: NsFunc("", "<fid>")
@@ -1250,7 +1256,7 @@ function b_expr_to_place(c, b, e: int): int
     local m = c.m
     local p = c.p
     local k = P.kind_of(p, e)
-    if k == KA.NIL or k == KA.BOOL or k == KA.INT or k == KA.FLOAT or k == KA.STR or k == KA.VAR then
+    if k == A.NIL or k == A.BOOL or k == A.INT or k == A.FLOAT or k == A.STR or k == A.VAR then
         local o = b_expr(c, b, e)
         local ok = P.id_at(m.op_kind, o)
         if ok == OP_COPY or ok == OP_MOVE then
@@ -1264,14 +1270,14 @@ function b_expr_to_place(c, b, e: int): int
         local hi = P.hi_of(p, e)
         b_push_stmt(c, b, ST_ASSIGN, pl_local(m, out), 0, "", 0, o, 0, 0, 0, 0, 0, 0, file, lo, hi)
         return pl_local(m, out)
-    elseif k == KA.FIELD then
+    elseif k == A.FIELD then
         local base = P.child_a(p, e)
         local fname_node = P.child_b(p, e)
         local field = P.name_text(p, fname_node)
         local fspan = fname_node
         -- math.pi / math.e: namespace constants, not fields
         local is_math = 0
-        if P.kind_of(p, base) == KA.VAR then
+        if P.kind_of(p, base) == A.VAR then
             local bn = P.child_a(p, base)
             if P.name_text(p, bn) == "math" and res_of_node(c, b, bn) == nil then
                 is_math = 1
@@ -1298,7 +1304,7 @@ function b_expr_to_place(c, b, e: int): int
         local hi = P.hi_of(p, e)
         b_push_stmt(c, b, ST_GETFIELD, pl_local(m, out), bp, field, 0, 0, 0, 0, 0, 0, 0, 0, file, lo, hi)
         return pl_local(m, out)
-    elseif k == KA.INDEX then
+    elseif k == A.INDEX then
         local base = P.child_a(p, e)
         local index = P.child_b(p, e)
         local bp = b_expr_to_place(c, b, base)
@@ -1311,24 +1317,24 @@ function b_expr_to_place(c, b, e: int): int
         local hi = P.hi_of(p, e)
         b_push_stmt(c, b, ST_GETINDEX, pl_local(m, out), bp, "", idx, 0, 0, 0, 0, 0, 0, 0, file, lo, hi)
         return pl_local(m, out)
-    elseif k == KA.CALL then
+    elseif k == A.CALL then
         return b_lower_call(c, b, e)
-    elseif k == KA.METHOD_CALL then
+    elseif k == A.METHOD_CALL then
         return b_lower_method_call(c, b, e)
-    elseif k == KA.BIN then
+    elseif k == A.BIN then
         local op = P.ival_of(p, e)
-        if op == KA.BIN_AND or op == KA.BIN_OR then
+        if op == A.BIN_AND or op == A.BIN_OR then
             return b_short_circuit(c, b, e, op)
         end
         local lhs = P.child_a(p, e)
         local rhs = P.child_b(p, e)
         local borrow = 0
-        if op == KA.BIN_EQ
-            or op == KA.BIN_NE
-            or op == KA.BIN_LT
-            or op == KA.BIN_GT
-            or op == KA.BIN_LE
-            or op == KA.BIN_GE
+        if op == A.BIN_EQ
+            or op == A.BIN_NE
+            or op == A.BIN_LT
+            or op == A.BIN_GT
+            or op == A.BIN_LE
+            or op == A.BIN_GE
         then
             borrow = 1
         end
@@ -1346,7 +1352,7 @@ function b_expr_to_place(c, b, e: int): int
         local lo = P.lo_of(p, e)
         local hi = P.hi_of(p, e)
         local kind
-        if op == KA.BIN_CONCAT then
+        if op == A.BIN_CONCAT then
             kind = ST_CONCAT
         elseif borrow == 1 then
             kind = ST_CMP
@@ -1355,7 +1361,7 @@ function b_expr_to_place(c, b, e: int): int
         end
         b_push_stmt(c, b, kind, pl_local(m, out), 0, "", 0, 0, l, r, op, 0, 0, 0, file, lo, hi)
         return pl_local(m, out)
-    elseif k == KA.UN then
+    elseif k == A.UN then
         local op = P.ival_of(p, e)
         local operand = P.child_a(p, e)
         local v = b_expr_borrow(c, b, operand)
@@ -1369,7 +1375,7 @@ function b_expr_to_place(c, b, e: int): int
             b_push_stmt(c, b, ST_UN, pl_local(m, out), 0, "", 0, v, 0, 0, op, 0, 0, 0, file, lo, hi)
         end
         return pl_local(m, out)
-    elseif k == KA.TABLE then
+    elseif k == A.TABLE then
         local ty = ty_of_node(c, b, e)
         local out = slots_temp(c, b, ty)
         local file = P.file_of(p, e)
@@ -1385,7 +1391,7 @@ function b_expr_to_place(c, b, e: int): int
         local f = P.child_a(p, e)
         while f ~= 0 do
             local fk = P.kind_of(p, f)
-            if fk == KA.TABLE_POS then
+            if fk == A.TABLE_POS then
                 -- table values BORROW (the tree tier's eval clones;
                 -- see the Table arm note in lower.rs)
                 local v = b_expr_borrow(c, b, P.child_a(p, f))
@@ -1398,7 +1404,7 @@ function b_expr_to_place(c, b, e: int): int
                     pos_tail = row
                 end
                 pos_count += 1
-            elseif fk == KA.TABLE_NAMED then
+            elseif fk == A.TABLE_NAMED then
                 local nm = P.child_a(p, f)
                 local v = b_expr_borrow(c, b, P.child_b(p, f))
                 local row = ol_cons(m, 0, v, P.name_text(p, nm))
@@ -1410,7 +1416,7 @@ function b_expr_to_place(c, b, e: int): int
                     named_tail = row
                 end
                 named_count += 1
-            elseif fk == KA.TABLE_INDEXED then
+            elseif fk == A.TABLE_INDEXED then
                 -- sparse literal: treated as positional (Rust's MVP)
                 local v = b_expr_borrow(c, b, P.child_b(p, f))
                 local row = ol_cons(m, 0, v, "")
@@ -1431,7 +1437,7 @@ function b_expr_to_place(c, b, e: int): int
             b_push_stmt(c, b, ST_ARRAY, pl_local(m, out), 0, "", 0, 0, 0, 0, 0, pos_head, 0, 0, file, lo, hi)
         end
         return pl_local(m, out)
-    elseif k == KA.FUNCTION then
+    elseif k == A.FUNCTION then
         -- a function VALUE: the fid from the use site's type/res
         -- (ty_func payloads are 1-based fn rows; FuncId is 0-based)
         local fid = FID_MAX
@@ -1458,7 +1464,7 @@ function b_expr_to_place(c, b, e: int): int
         local hi = P.hi_of(p, e)
         b_push_stmt(c, b, ST_ASSIGN, pl_local(m, out), 0, "", 0, op_const_func(m, fid), 0, 0, 0, 0, 0, 0, file, lo, hi)
         return pl_local(m, out)
-    elseif k == KA.IS then
+    elseif k == A.IS then
         local expr = P.child_a(p, e)
         local tyn = P.child_b(p, e)
         local v = b_expr(c, b, expr)
@@ -1469,7 +1475,7 @@ function b_expr_to_place(c, b, e: int): int
         local argv = ol_cons(c.m, 0, v, "")
         b_push_stmt(c, b, ST_CALL, pl_local(m, tag), 0, "", 0, 0, 0, 0, 0, argv, CL_BUILTIN, 5, file, lo, hi)
         local out = slots_temp(c, b, TY.T_BOOL)
-        b_push_stmt(c, b, ST_CMP, pl_local(m, out), 0, "", 0, 0, op_copy(m, pl_local(m, tag)), op_const_str(m, P.name_text(p, tyn)), KA.BIN_EQ, 0, 0, 0, file, lo, hi)
+        b_push_stmt(c, b, ST_CMP, pl_local(m, out), 0, "", 0, 0, op_copy(m, pl_local(m, tag)), op_const_str(m, P.name_text(p, tyn)), A.BIN_EQ, 0, 0, 0, file, lo, hi)
         return pl_local(m, out)
     end
     -- unreachable on clean HIRs (the MIR pass is gated on a clean
@@ -1553,8 +1559,8 @@ function b_lower_call(c, b, e: int): int
     local callee = FID_MAX
     local argv = 0
     local fk = P.kind_of(p, func)
-    if fk == KA.FIELD then
-        -- string.upper(s) / KA.f() — the Std res wins first
+    if fk == A.FIELD then
+        -- string.upper(s) / A.f() — the Std res wins first
         local res = res_of_node(c, b, func)
         if res ~= nil and res.k == 5 then
             calleep = CL_STD
@@ -1563,7 +1569,7 @@ function b_lower_call(c, b, e: int): int
         else
             local base = P.child_a(p, func)
             local fnode = P.child_b(p, func)
-            if P.kind_of(p, base) == KA.VAR then
+            if P.kind_of(p, base) == A.VAR then
                 local bn = P.child_a(p, base)
                 local bname = P.name_text(p, bn)
                 local mfid = ns_method_in(c, b, bname, P.name_text(p, fnode))
@@ -1590,7 +1596,7 @@ function b_lower_call(c, b, e: int): int
                 argv = b_plain_args(c, b, args)
             end
         end
-    elseif fk == KA.VAR then
+    elseif fk == A.VAR then
         local fnode = P.child_a(p, func)
         local res = res_of_node(c, b, fnode)
         if res ~= nil and res.k == 4 and res.s == "" then
@@ -1751,7 +1757,7 @@ function b_stmt(c, b, s: int)
     local m = c.m
     local p = c.p
     local k = P.kind_of(p, s)
-    if k == KA.LOCAL then
+    if k == A.LOCAL then
         local names = P.child_a(p, s)
         local init = P.child_b(p, s)
         -- walk names and inits in lockstep (Rust's enumerate/zip)
@@ -1790,7 +1796,7 @@ function b_stmt(c, b, s: int)
                 iv = P.next_of(p, iv)
             end
         end
-    elseif k == KA.ASSIGN then
+    elseif k == A.ASSIGN then
         local t = P.child_a(p, s)
         local v = P.child_b(p, s)
         while t ~= 0 and v ~= 0 do
@@ -1798,7 +1804,7 @@ function b_stmt(c, b, s: int)
             t = P.next_of(p, t)
             v = P.next_of(p, v)
         end
-    elseif k == KA.COMPOUND then
+    elseif k == A.COMPOUND then
         local target = P.child_a(p, s)
         local value = P.child_b(p, s)
         local op = P.ival_of(p, s)
@@ -1809,14 +1815,14 @@ function b_stmt(c, b, s: int)
         local lo = P.lo_of(p, s)
         local hi = P.hi_of(p, s)
         local kind
-        if op == KA.BIN_CONCAT then
+        if op == A.BIN_CONCAT then
             kind = ST_CONCAT
-        elseif op == KA.BIN_EQ
-            or op == KA.BIN_NE
-            or op == KA.BIN_LT
-            or op == KA.BIN_GT
-            or op == KA.BIN_LE
-            or op == KA.BIN_GE
+        elseif op == A.BIN_EQ
+            or op == A.BIN_NE
+            or op == A.BIN_LT
+            or op == A.BIN_GT
+            or op == A.BIN_LE
+            or op == A.BIN_GE
         then
             kind = ST_CMP
         else
@@ -1824,10 +1830,10 @@ function b_stmt(c, b, s: int)
         end
         b_push_stmt(c, b, kind, pl_local(m, tmp), 0, "", 0, 0, cur, rhs, op, 0, 0, 0, file, lo, hi)
         b_store(c, b, target, op_move(m, pl_local(m, tmp)), file, lo, hi)
-    elseif k == KA.EXPR_STMT then
+    elseif k == A.EXPR_STMT then
         local e = P.child_a(p, s)
         local ek = P.kind_of(p, e)
-        if ek == KA.CALL or ek == KA.METHOD_CALL then
+        if ek == A.CALL or ek == A.METHOD_CALL then
             local place = b_expr_to_place(c, b, e)
             b_push_stmt(c, b, ST_USE, 0, 0, "", 0, op_copy(m, place), 0, 0, 0, 0, 0, 0, P.file_of(p, e), P.lo_of(p, e), P.hi_of(p, e))
         else
@@ -1836,9 +1842,9 @@ function b_stmt(c, b, s: int)
                 b_push_stmt(c, b, ST_USE, 0, 0, "", 0, op_copy(m, P.id_at(m.op_place, o)), 0, 0, 0, 0, 0, 0, P.file_of(p, e), P.lo_of(p, e), P.hi_of(p, e))
             end
         end
-    elseif k == KA.IF then
+    elseif k == A.IF then
         b_if_chain(c, b, P.child_a(p, s), P.child_b(p, s))
-    elseif k == KA.WHILE then
+    elseif k == A.WHILE then
         local cond = P.child_a(p, s)
         local body = P.child_b(p, s)
         local header = b_new_block(c, b)
@@ -1865,7 +1871,7 @@ function b_stmt(c, b, s: int)
         table.remove(b.lp_brk, #b.lp_brk)
         table.remove(b.lp_cont, #b.lp_cont)
         b_loop_exit_to(c, b, exit)
-    elseif k == KA.REPEAT then
+    elseif k == A.REPEAT then
         local body = P.child_a(p, s)
         local cond = P.child_b(p, s)
         local body_blk = b_new_block(c, b)
@@ -1895,13 +1901,13 @@ function b_stmt(c, b, s: int)
         table.remove(b.lp_brk, #b.lp_brk)
         table.remove(b.lp_cont, #b.lp_cont)
         b_loop_exit_to(c, b, exit)
-    elseif k == KA.NUM_FOR then
+    elseif k == A.NUM_FOR then
         b_lower_num_for(c, b, s)
-    elseif k == KA.ITER_FOR then
+    elseif k == A.ITER_FOR then
         b_lower_iter_for(c, b, s)
-    elseif k == KA.FUNC_DECL or k == KA.TYPE_DECL then
+    elseif k == A.FUNC_DECL or k == A.TYPE_DECL then
         -- collected by the HIR; nothing to lower
-    elseif k == KA.RETURN then
+    elseif k == A.RETURN then
         local rs = P.child_a(p, s)
         local values = P.child_a(p, rs)
         local value = 0
@@ -1911,7 +1917,7 @@ function b_stmt(c, b, s: int)
         -- drop elaboration for ALL open scopes, outermost first
         b_drop_open_scopes(c, b, -1)
         b_seal(c, b, "return", 0, 0, 0, value)
-    elseif k == KA.RET_STMT then
+    elseif k == A.RET_STMT then
         -- the block's trailing return, RAW (Rust's block() re-wraps
         -- it as a Return; the values hang directly on this node)
         local values = P.child_a(p, s)
@@ -1921,19 +1927,19 @@ function b_stmt(c, b, s: int)
         end
         b_drop_open_scopes(c, b, -1)
         b_seal(c, b, "return", 0, 0, 0, value)
-    elseif k == KA.BREAK then
+    elseif k == A.BREAK then
         local cx = #b.lp_cont
         local target = P.id_at(b.lp_brk, cx)
         local body_scope = P.id_at(b.lp_body_scope, cx)
         b_drop_to_scope(c, b, body_scope)
         b_seal(c, b, "goto", target, 0, 0, 0)
-    elseif k == KA.CONTINUE then
+    elseif k == A.CONTINUE then
         local cx = #b.lp_cont
         local target = P.id_at(b.lp_cont, cx)
         local body_scope = P.id_at(b.lp_body_scope, cx)
         b_drop_to_scope(c, b, body_scope)
         b_seal(c, b, "goto", target, 0, 0, 0)
-    elseif k == KA.DROP then
+    elseif k == A.DROP then
         local n = P.child_a(p, s)
         local pf = place_for(c, b, n)
         if pf.kind ~= 0 then
@@ -2002,7 +2008,7 @@ function b_assign_one(c, b, t: int, v: int)
     local m = c.m
     local p = c.p
     local k = P.kind_of(p, t)
-    if k == KA.VAR then
+    if k == A.VAR then
         local n = P.child_a(p, t)
         local pf = place_for(c, b, n)
         if pf.kind ~= 0 then
@@ -2015,7 +2021,7 @@ function b_assign_one(c, b, t: int, v: int)
             local value = b_expr(c, b, v)
             b_push_stmt(c, b, ST_ASSIGN, place, 0, "", 0, value, 0, 0, 0, 0, 0, 0, P.file_of(p, n), P.lo_of(p, n), P.hi_of(p, n))
         end
-    elseif k == KA.FIELD then
+    elseif k == A.FIELD then
         local base = P.child_a(p, t)
         local fnode = P.child_b(p, t)
         local bp = b_expr_to_place(c, b, base)
@@ -2025,7 +2031,7 @@ function b_assign_one(c, b, t: int, v: int)
         b_push_stmt(c, b, ST_SETFIELD, 0, bp, P.name_text(p, fnode), 0, value,
                     0, 0, 0, 0, 0, 0, P.file_of(p, t), P.lo_of(p, t),
                     P.hi_of(p, t))
-    elseif k == KA.INDEX then
+    elseif k == A.INDEX then
         local base = P.child_a(p, t)
         local index = P.child_b(p, t)
         local bp = b_expr_to_place(c, b, base)
@@ -2041,7 +2047,7 @@ function b_store(c, b, t: int, value: int, file: int, lo: int, hi: int)
     local m = c.m
     local p = c.p
     local k = P.kind_of(p, t)
-    if k == KA.VAR then
+    if k == A.VAR then
         local n = P.child_a(p, t)
         local pf = place_for(c, b, n)
         if pf.kind ~= 0 then
@@ -2053,13 +2059,13 @@ function b_store(c, b, t: int, value: int, file: int, lo: int, hi: int)
             end
             b_push_stmt(c, b, ST_ASSIGN, place, 0, "", 0, value, 0, 0, 0, 0, 0, 0, file, lo, hi)
         end
-    elseif k == KA.FIELD then
+    elseif k == A.FIELD then
         local base = P.child_a(p, t)
         local fnode = P.child_b(p, t)
         local bp = b_expr_to_place(c, b, base)
         b_push_stmt(c, b, ST_SETFIELD, 0, bp, P.name_text(p, fnode), 0, value,
                     0, 0, 0, 0, 0, 0, file, lo, hi)
-    elseif k == KA.INDEX then
+    elseif k == A.INDEX then
         local base = P.child_a(p, t)
         local index = P.child_b(p, t)
         local bp = b_expr_to_place(c, b, base)
@@ -2087,7 +2093,7 @@ function b_short_circuit(c, b, e: int, op: int): int
     local cond = op_copy(m, pl_local(m, out))
     local t_blk
     local e_blk
-    if op == KA.BIN_AND then
+    if op == A.BIN_AND then
         t_blk = rhs_blk
         e_blk = join
     else
@@ -2242,13 +2248,13 @@ function b_lower_num_for(c, b, s: int)
         b_seal(c, b, "goto", header, 0, 0, 0)
         b_switch_to(c, b, header)
         local cmp = slots_temp(c, b, TY.T_BOOL)
-        b_push_stmt(c, b, ST_CMP, pl_local(m, cmp), 0, "", 0, 0, op_copy(m, pl_local(m, ivar)), op_copy(m, pl_local(m, limit_slot)), KA.BIN_LE, 0, 0, 0, P.file_of(p, var), P.lo_of(p, var), P.hi_of(p, var))
+        b_push_stmt(c, b, ST_CMP, pl_local(m, cmp), 0, "", 0, 0, op_copy(m, pl_local(m, ivar)), op_copy(m, pl_local(m, limit_slot)), A.BIN_LE, 0, 0, 0, P.file_of(p, var), P.lo_of(p, var), P.hi_of(p, var))
         b_seal(c, b, "branch", body_blk, op_copy(m, pl_local(m, cmp)), exit, 0)
     elseif step_sign == -1 then
         b_seal(c, b, "goto", header, 0, 0, 0)
         b_switch_to(c, b, header)
         local cmp = slots_temp(c, b, TY.T_BOOL)
-        b_push_stmt(c, b, ST_CMP, pl_local(m, cmp), 0, "", 0, 0, op_copy(m, pl_local(m, ivar)), op_copy(m, pl_local(m, limit_slot)), KA.BIN_GE, 0, 0, 0, P.file_of(p, var), P.lo_of(p, var), P.hi_of(p, var))
+        b_push_stmt(c, b, ST_CMP, pl_local(m, cmp), 0, "", 0, 0, op_copy(m, pl_local(m, ivar)), op_copy(m, pl_local(m, limit_slot)), A.BIN_GE, 0, 0, 0, P.file_of(p, var), P.lo_of(p, var), P.hi_of(p, var))
         b_seal(c, b, "branch", body_blk, op_copy(m, pl_local(m, cmp)), exit, 0)
     elseif step_sign == 0 then
         -- a literal 0 step: int -> the abort before the loop (the
@@ -2279,11 +2285,11 @@ function b_lower_num_for(c, b, s: int)
         b_seal(c, b, "goto", header, 0, 0, 0)
         b_switch_to(c, b, header)
         local pos = slots_temp(c, b, TY.T_BOOL)
-        b_push_stmt(c, b, ST_CMP, pl_local(m, pos), 0, "", 0, 0, op_copy(m, pl_local(m, step_slot)), zero_op, KA.BIN_GT, 0, 0, 0, P.file_of(p, var), P.lo_of(p, var), P.hi_of(p, var))
+        b_push_stmt(c, b, ST_CMP, pl_local(m, pos), 0, "", 0, 0, op_copy(m, pl_local(m, step_slot)), zero_op, A.BIN_GT, 0, 0, 0, P.file_of(p, var), P.lo_of(p, var), P.hi_of(p, var))
         b_seal(c, b, "branch", up_blk, op_copy(m, pl_local(m, pos)), mid_blk, 0)
         b_switch_to(c, b, mid_blk)
         local neg = slots_temp(c, b, TY.T_BOOL)
-        b_push_stmt(c, b, ST_CMP, pl_local(m, neg), 0, "", 0, 0, op_copy(m, pl_local(m, step_slot)), zero_op, KA.BIN_LT, 0, 0, 0, P.file_of(p, var), P.lo_of(p, var), P.hi_of(p, var))
+        b_push_stmt(c, b, ST_CMP, pl_local(m, neg), 0, "", 0, 0, op_copy(m, pl_local(m, step_slot)), zero_op, A.BIN_LT, 0, 0, 0, P.file_of(p, var), P.lo_of(p, var), P.hi_of(p, var))
         b_seal(c, b, "branch", down_blk, op_copy(m, pl_local(m, neg)), rest_blk, 0)
         b_switch_to(c, b, rest_blk)
         if var_is_float then
@@ -2293,11 +2299,11 @@ function b_lower_num_for(c, b, s: int)
         end
         b_switch_to(c, b, up_blk)
         local c1 = slots_temp(c, b, TY.T_BOOL)
-        b_push_stmt(c, b, ST_CMP, pl_local(m, c1), 0, "", 0, 0, op_copy(m, pl_local(m, ivar)), op_copy(m, pl_local(m, limit_slot)), KA.BIN_LE, 0, 0, 0, P.file_of(p, var), P.lo_of(p, var), P.hi_of(p, var))
+        b_push_stmt(c, b, ST_CMP, pl_local(m, c1), 0, "", 0, 0, op_copy(m, pl_local(m, ivar)), op_copy(m, pl_local(m, limit_slot)), A.BIN_LE, 0, 0, 0, P.file_of(p, var), P.lo_of(p, var), P.hi_of(p, var))
         b_seal(c, b, "branch", body_blk, op_copy(m, pl_local(m, c1)), exit, 0)
         b_switch_to(c, b, down_blk)
         local c2 = slots_temp(c, b, TY.T_BOOL)
-        b_push_stmt(c, b, ST_CMP, pl_local(m, c2), 0, "", 0, 0, op_copy(m, pl_local(m, ivar)), op_copy(m, pl_local(m, limit_slot)), KA.BIN_GE, 0, 0, 0, P.file_of(p, var), P.lo_of(p, var), P.hi_of(p, var))
+        b_push_stmt(c, b, ST_CMP, pl_local(m, c2), 0, "", 0, 0, op_copy(m, pl_local(m, ivar)), op_copy(m, pl_local(m, limit_slot)), A.BIN_GE, 0, 0, 0, P.file_of(p, var), P.lo_of(p, var), P.hi_of(p, var))
         b_seal(c, b, "branch", body_blk, op_copy(m, pl_local(m, c2)), exit, 0)
     end
     -- body
@@ -2315,7 +2321,7 @@ function b_lower_num_for(c, b, s: int)
     end
     -- step: i += step
     b_switch_to(c, b, step_blk)
-    b_push_stmt(c, b, ST_BIN, pl_local(m, ivar), 0, "", 0, 0, op_copy(m, pl_local(m, ivar)), op_copy(m, pl_local(m, step_slot)), KA.BIN_ADD, 0, 0, 0, P.file_of(p, var), P.lo_of(p, var), P.hi_of(p, var))
+    b_push_stmt(c, b, ST_BIN, pl_local(m, ivar), 0, "", 0, 0, op_copy(m, pl_local(m, ivar)), op_copy(m, pl_local(m, step_slot)), A.BIN_ADD, 0, 0, 0, P.file_of(p, var), P.lo_of(p, var), P.hi_of(p, var))
     b_seal(c, b, "goto", header, 0, 0, 0)
     table.remove(b.lp_body_scope, #b.lp_body_scope)
     table.remove(b.lp_iterated, #b.lp_iterated)
@@ -2334,10 +2340,10 @@ function b_lower_iter_for(c, b, s: int)
     local iterated = -1
     local items_place = 0
     local ik = P.kind_of(p, iter)
-    if ik == KA.CALL then
+    if ik == A.CALL then
         local func = P.child_a(p, iter)
         local args = P.child_b(p, iter)
-        if P.kind_of(p, func) == KA.VAR then
+        if P.kind_of(p, func) == A.VAR then
             local fname = P.name_text(p, P.child_a(p, func))
             if (fname == "ipairs" or fname == "pairs") and args ~= 0 and P.next_of(p, args) == 0 then
                 local src = args
@@ -2406,7 +2412,7 @@ function b_lower_iter_for(c, b, s: int)
     local ilo = P.lo_of(p, iter)
     local ihi = P.hi_of(p, iter)
     local next_k = slots_temp(c, b, TY.T_INT)
-    b_push_stmt(c, b, ST_BIN, pl_local(m, next_k), 0, "", 0, 0, op_copy(m, pl_local(m, counter)), op_const_int(m, 1), KA.BIN_ADD, 0, 0, 0, ifile, ilo, ihi)
+    b_push_stmt(c, b, ST_BIN, pl_local(m, next_k), 0, "", 0, 0, op_copy(m, pl_local(m, counter)), op_const_int(m, 1), A.BIN_ADD, 0, 0, 0, ifile, ilo, ihi)
     if kvar >= 0 and vvar >= 0 then
         b_push_stmt(c, b, ST_GETINDEX, pl_local(m, vvar), items_place, "",
                     op_copy(m, pl_local(m, next_k)), 0, 0, 0, 0, 0, 0, 0,
@@ -2415,7 +2421,7 @@ function b_lower_iter_for(c, b, s: int)
     end
     if vvar >= 0 then
         local cond = slots_temp(c, b, TY.T_BOOL)
-        b_push_stmt(c, b, ST_CMP, pl_local(m, cond), 0, "", 0, 0, op_copy(m, pl_local(m, vvar)), op_const_nil(m), KA.BIN_NE, 0, 0, 0, ifile, ilo, ihi)
+        b_push_stmt(c, b, ST_CMP, pl_local(m, cond), 0, "", 0, 0, op_copy(m, pl_local(m, vvar)), op_const_nil(m), A.BIN_NE, 0, 0, 0, ifile, ilo, ihi)
         b_seal(c, b, "branch", body_blk, op_copy(m, pl_local(m, cond)), exit, 0)
     else
         b_seal(c, b, "goto", body_blk, 0, 0, 0)

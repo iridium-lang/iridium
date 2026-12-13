@@ -132,7 +132,7 @@ B_COPY = 4
 B_TYPEOF = 5
 B_ITER = 6
 
--- BinOp codes (mir.ir's KA.BIN_* — what st_op carries for ST_BIN
+-- BinOp codes (mir.ir's A.BIN_* — what st_op carries for ST_BIN
 -- and ST_CMP).
 BIN_ADD = 1
 BIN_SUB = 2
