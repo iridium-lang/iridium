@@ -28,10 +28,10 @@
 --     wide), and a non-ASCII escape character reports its first
 --     UTF-8 byte as a Latin-1 code point in the message with the
 --     remaining bytes becoming U+FFFD in the string value.
---   * i64 parsing is done by hand with Rust's from_str_radix
---     overflow rule (v > (MAX - d) / base rejects); floats go through
---     tonumber, whose parse is Rust's f64 FromStr — the same parse
---     the Rust lexer calls.
+--   * i64 parsing goes through tonumber(s, base) — Rust's
+--     from_str_radix parity (overflow -> nil); floats through the
+--     1-arg tonumber, whose parse is Rust's f64 FromStr — the same
+--     parse the Rust lexer calls.
 --   * Rust returns (Vec<Token>, Vec<Diagnostic>); Iridium has no
 --     multiple returns, and this compiler's inference does not
 --     propagate arrays *of records* across record-field boundaries —
@@ -55,9 +55,6 @@ local T = require("./token")
 
 -- U+FFFD, what Rust's from_utf8_lossy yields for every stray byte.
 local FFFD = "\u{FFFD}"
-
--- i64::MAX — the overflow guard's bound.
-local I64_MAX = 9223372036854775807
 
 -- ---------------------------------------------------------------------------
 -- The lexer state
@@ -247,7 +244,8 @@ function is_ident_cp(cp: int): bool
 end
 
 -- Value of a decimal/hex digit code point (the caller guarantees it
--- is one).
+-- is one). Only the \u{...} escape accumulator still uses this —
+-- integer literal parsing goes through tonumber(s, base) now.
 function digit_value(c: int): int
     if c >= 48 and c <= 57 then
         return c - 48
@@ -256,27 +254,6 @@ function digit_value(c: int): int
         return c - 87
     end
     return c - 55
-end
-
--- Rust's `raw.parse::<i64>()` / `i64::from_str_radix(text, 16)`:
--- pure digits, overflow is an error. { ok = false, v = 0 } on
--- overflow; the caller reports the diagnostic.
-function parse_int(text: string, base: int)
-    local v = 0
-    local k = 1
-    local n = #text
-    while k <= n do
-        local c = string.byte(text, k)
-        if c ~= nil then
-            local d = digit_value(c)
-            if v > (I64_MAX - d) // base then
-                return { ok = false, v = 0 }
-            end
-            v = v * base + d
-        end
-        k += 1
-    end
-    return { ok = true, v = v }
 end
 
 -- Remove `_` separators from a literal's digits.
@@ -830,9 +807,9 @@ function lex_number(lx)
             push_diag(lx, diag.MALFORMED_NUMBER, "`0x` with no hex digits is not a number", lo, hi, "add digits after `0x`", "")
             return tok(T.INT, lo, hi, 0, 0.0, "")
         end
-        local r = parse_int(text, 16)
-        if r.ok then
-            return tok(T.INT, lo, hi, r.v, 0.0, "")
+        local v = tonumber(text, 16)
+        if v ~= nil then
+            return tok(T.INT, lo, hi, v, 0.0, "")
         end
         push_diag(lx, diag.MALFORMED_NUMBER, "this hex number does not fit in an int", lo, hi, "too many digits", "")
         return tok(T.INT, lo, hi, 0, 0.0, "")
@@ -879,10 +856,10 @@ function lex_number(lx)
             "a dot must be followed by digits",
             "write `12.0` (a float) or `12` (an int)"
         )
-        local r = parse_int(strip_us(string.sub(lx.src, start, lx.i - 2)), 10)
+        local r = tonumber(strip_us(string.sub(lx.src, start, lx.i - 2)), 10)
         local v = 0
-        if r.ok then
-            v = r.v
+        if r ~= nil then
+            v = r
         end
         return tok(T.FLOAT, lo, hi, 0, math.floor(v), "")
     end
@@ -926,9 +903,9 @@ function lex_number(lx)
         push_diag(lx, diag.MALFORMED_NUMBER, "this float is not valid", lo, hi, "malformed", "")
         return tok(T.FLOAT, lo, hi, 0, 0.0, "")
     end
-    local r = parse_int(raw, 10)
-    if r.ok then
-        return tok(T.INT, lo, hi, r.v, 0.0, "")
+    local v = tonumber(raw, 10)
+    if v ~= nil then
+        return tok(T.INT, lo, hi, v, 0.0, "")
     end
     push_diag(
         lx,
