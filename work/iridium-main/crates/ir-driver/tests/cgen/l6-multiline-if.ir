@@ -1,0 +1,22 @@
+-- F0-1: multi-line if conditions — operator-leading continuation
+-- lines, `then` on its own line, both arms, and a `then`-own-line
+-- after a continuation chain.
+local a = 3
+local b = 7
+if a > 0
+    and b > 0
+    or b == 7
+then
+    print("both", a + b)
+end
+if a == 3
+then
+    print("solo")
+end
+local pick = 0
+if a < b
+    and a ~= 4
+then
+    pick = 1
+end
+print(pick)

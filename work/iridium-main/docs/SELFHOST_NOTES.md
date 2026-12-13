@@ -2949,3 +2949,63 @@ moving on, keep in-flight work backed up under scripts/backup/
 every commit. The pushed remote is the source of truth; the
 b76bc0c zip (iridium-f0-2.zip) predates the f0.rs restore by
 necessity — iridium-f0-3.zip contains the complete file.
+
+## Stage 6 F0: the port — the .ir front end implements F0, the window closes
+
+The port commit (on f0-work, after cda2944) ports all three features
+to compiler/*.ir and registers the corpus:
+
+- **parser.ir (F0-1)**: the `in_cond` flag on the parser record, the
+  two look-ahead helpers (operator-leading continuation incl. `is`,
+  `then` on its own line), `parse_cond`/`skip_newlines_before_then`
+  in both if arms, and the save/restore wrapper around
+  `parse_fnbody_inner`. Same scope as Rust: if/elseif only; the
+  missing-then diagnostic text unchanged.
+- **analyze.ir + cgen.ir (F0-2)**: the tonumber arm's 2-arg int?
+  typing with the "takes 1 or 2 arguments" arity error (the same
+  message bytes as Rust), and the 2-arg emission — irrt_tonumber2(
+  buf, buf + 1, &t) selected ONLY when argc is 2 (the Val stride is
+  16 bytes; buf + 1 is the C-level advance).
+- **modules.ir (F0-3)**: the flat renamer replaced by the scoped one
+  — sc_find/sc_shadowed/sc_resolve (shadows, then exports, then
+  locals), sc_push_scope/sc_pop_scope/sc_declare over flat parallel
+  arrays (sh_names + sh_bounds; a pop is a truncate), alloc_local_name
+  with the numeric fallback, rw_expr/rw_block/rw_stmt (the sugar's
+  self-shadow before the init walk, the loop var scopes, the FuncDecl
+  base rename through the resolver, DROP renamed), and require_site's
+  two new passes (maps + occupied, then the scoped walk with
+  top-level Local initializers resolved against the maps directly).
+- **The corpus**: three l6 cases (l6-multiline-if, l6-tonumber-base,
+  l6-modlocals + its modf0.ir module) and the l6- filter arms in
+  stage5c/stage5f. The is-continuation is pinned by the Rust parser
+  unit tests (the corpus case keeps to enum-free shapes); adoption
+  exercises it at full scale.
+- **The gate**: scripts/f0-forbidden.sh — `then` on its own line,
+  operator-leading continuation lines (and/or/is + whitespace,
+  comparisons, ..), and a word-bounded tonumber( with a comma.
+  Namespacing has no syntax to forbid (documented inside the
+  script). The ONE ci.yml quick-tests addition the user makes by
+  hand:
+    - name: F0 forbidden-syntax gate (port window)
+      run: sh scripts/f0-forbidden.sh
+
+**Trap met while porting**: the first modules.ir draft used an
+operator-leading `and` continuation inside a `local` initializer —
+legal NOWHERE (F0-1 is if/elseif-conditions only), and the .ir front
+end correctly rejected it while bootstrapping the check-driver. The
+gate's first real catch was its own author; rewritten as nested ifs.
+(Also caught two gate false-positive classes: `or` matching
+`order` — now whitespace-bounded — and the emitted-C text
+`irrt_tonumber(` — now word-bounded. A comment in analyze.ir was
+reworded to not carry the gated shape.)
+
+**Verified locally at this commit**: the three tree-tier smokes
+through the ported check-driver (a multi-line-if program checks
+clean; the tonumber-base program checks clean and types the result
+int?; a namesp module program with funnels, the sugar, the
+collision fallback and a shadowing param checks clean while the Rust
+oracle runs it correctly), the f0-forbidden gate passes (compiler/
+is F0-free by grep), cargo build. **The module batteries and the
+corpus run against this head next** (their results recorded in the
+follow-up); the fixpoint and the full corpus agreement remain CI's
+to verify.

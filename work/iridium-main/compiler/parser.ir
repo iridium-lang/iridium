@@ -108,6 +108,11 @@ function new_parser(file: int, src: string)
         ntok = ntok,
         pos = 1,
         chunk = 0,
+        -- F0 (multi-line if conditions): condition mode — inside an
+        -- if/elseif condition a newline followed by a binary operator
+        -- (or `is`) continues the condition. Cleared inside function
+        -- bodies; never set anywhere else.
+        in_cond = false,
         -- token stores (from the lexer result)
         tk_kinds = res.kinds,
         tk_los = res.los,
@@ -823,6 +828,35 @@ end
 -- ---------------------------------------------------------------------------
 
 -- Name: text payload, the identifier token's span.
+-- F0 (multi-line if conditions): is the first non-newline token
+-- ahead an infix continuation point (a binary operator, or `is`
+-- before a type name)? Condition mode uses this to decide whether a
+-- newline continues the condition.
+function newline_continues_cond(p): bool
+    local k = 1
+    while peek_kind(p, k) == T.NEWLINE do
+        k += 1
+    end
+    local nk = peek_kind(p, k)
+    if infix_prec(nk) > 0 then
+        return true
+    end
+    if nk == T.IDENT and tk_sval(p, p.pos + k) == "is" and peek_kind(p, k + 1) == T.IDENT then
+        return true
+    end
+    return false
+end
+
+-- F0: is the first non-newline token ahead `then`? (then may sit on
+-- its own line after a condition)
+function newline_then_then(p): bool
+    local k = 1
+    while peek_kind(p, k) == T.NEWLINE do
+        k += 1
+    end
+    return peek_kind(p, k) == T.THEN
+end
+
 function new_name(p, text: string, lo: int, hi: int): int
     local id = new_node(p, A.NAME, lo, hi)
     set_sval(p, id, text)
@@ -1223,10 +1257,11 @@ function parse_if(p): int
     local start_hi = cur_hi(p)
     bump(p)
     local arms: int[] = { }
-    local cond = parse_expr(p)
+    local cond = parse_cond(p)
     if cond == 0 then
         return 0
     end
+    skip_newlines_before_then(p)
     if expect(p, T.THEN, "`then` after the if condition") == 0 then
         resync(p, { T.END, T.ELSE, T.ELSEIF })
     end
@@ -1238,10 +1273,11 @@ function parse_if(p): int
         local k = cur_kind(p)
         if k == T.ELSEIF then
             bump(p)
-            local c = parse_expr(p)
+            local c = parse_cond(p)
             if c == 0 then
                 return 0
             end
+            skip_newlines_before_then(p)
             if expect(p, T.THEN, "`then` after the elseif condition") == 0 then
                 resync(p, { T.END, T.ELSE, T.ELSEIF })
             end
@@ -1394,7 +1430,20 @@ end
 
 -- `( params ) [: type] block end`. (allow_self is unused in Rust too;
 -- implicit-self insertion happens in HIR.)
+-- A function body inside a condition (F0) owns its line ends:
+-- condition mode is cleared for the body and restored after, so the
+-- body's statements keep the one-statement-per-line rule and the
+-- surrounding condition continues across lines once the literal
+-- closes.
 function parse_fnbody(p): int
+    local saved_cond = p.in_cond
+    p.in_cond = false
+    local body = parse_fnbody_inner(p)
+    p.in_cond = saved_cond
+    return body
+end
+
+function parse_fnbody_inner(p): int
     local params: int[] = { }
     expect(p, T.LPAREN, "`(` to start the parameter list")
     local going = true
@@ -1570,6 +1619,27 @@ function parse_expr(p): int
     return parse_prec(p, 0)
 end
 
+-- F0 (multi-line if conditions): parse an if/elseif condition with
+-- condition mode on; restored after (a function literal inside the
+-- condition saves and restores its own state — see parse_fnbody).
+function parse_cond(p): int
+    local saved = p.in_cond
+    p.in_cond = true
+    local e = parse_expr(p)
+    p.in_cond = saved
+    return e
+end
+
+-- F0: after a condition, allow `then` on its own line. The newlines
+-- are consumed only when `then` really follows — a genuinely missing
+-- `then` still reports the same token as before (the pinned
+-- diagnostics do not move).
+function skip_newlines_before_then(p)
+    if newline_then_then(p) then
+        skip_newlines(p)
+    end
+end
+
 -- Pratt precedence climbing. 0 = syntax error (reported).
 function parse_prec(p, min_prec: int): int
     skip_newlines(p)
@@ -1579,6 +1649,16 @@ function parse_prec(p, min_prec: int): int
     end
     local going = true
     while going do
+        -- F0 (multi-line if conditions): in condition mode, a
+        -- newline whose next non-newline token is a binary operator
+        -- (or `is`) continues the condition — operator-leading
+        -- continuation lines. Any other newline ends the expression
+        -- exactly as before.
+        if p.in_cond and cur_kind(p) == T.NEWLINE then
+            if newline_continues_cond(p) then
+                skip_newlines(p)
+            end
+        end
         local op = cur_kind(p)
         -- `is` operator: a type name on the right
         if op == T.IDENT and tk_sval(p, p.pos) == "is" and peek_kind(p, 1) == T.IDENT then

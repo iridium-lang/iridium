@@ -1445,7 +1445,15 @@ function emit_call(g, mf: int, row: int)
             local buf = call_argv(g, mf, ops, true)
             local t = tvar(g, "t")
             table.insert(g.out.body, "    Val " .. t .. " = {0};")
-            table.insert(g.out.body, "    irrt_tonumber(" .. buf .. ", &" .. t .. ");")
+            if #ops == 2 then
+                -- F0 (SPEC 2.4): the 2-arg entry is selected ONLY
+                -- when argc is 2 — argv[1] (the base Val) rides
+                -- along at the 16-byte Val stride. 1-arg calls keep
+                -- emitting the unchanged irrt_tonumber.
+                table.insert(g.out.body, "    irrt_tonumber2(" .. buf .. ", " .. buf .. " + 1, &" .. t .. ");")
+            else
+                table.insert(g.out.body, "    irrt_tonumber(" .. buf .. ", &" .. t .. ");")
+            end
             place_write(g, mf, place, "&" .. t)
             return
         end

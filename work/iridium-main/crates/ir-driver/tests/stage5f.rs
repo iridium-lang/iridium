@@ -48,7 +48,7 @@
 //!   binary sizes — printed to the test's stderr (`-- --nocapture`
 //!   or the CI log), the Stage 4 reporting habit.
 //!
-//! The ungated leg is the bootstrap plus the 33-case layer corpus;
+//! The ungated leg is the bootstrap plus the layer corpus;
 //! the whole UI walk (run-pass, panics, memory, both module trees,
 //! the examples) rides behind STAGE5_FULL=1 like every full-mode leg
 //! before it. The layout is the documented milestone shape
@@ -267,7 +267,7 @@ fn make_home() -> PathBuf {
     dir
 }
 
-/// The l1-l5 layer corpus, sorted (the same 33 cases the 5c gauntlet
+/// The l1-l5 layer corpus, sorted (the same cases the 5c gauntlet
 /// runs; every case checks clean).
 fn l_cases(home: &Path) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = std::fs::read_dir(home.join("corpus"))
@@ -280,11 +280,12 @@ fn l_cases(home: &Path) -> Vec<PathBuf> {
                     || n.starts_with("l2-")
                     || n.starts_with("l3-")
                     || n.starts_with("l4-")
-                    || n.starts_with("l5-"))
+                    || n.starts_with("l5-")
+                    || n.starts_with("l6-"))
         })
         .collect();
     v.sort();
-    assert!(!v.is_empty(), "no l1-*/l5-* corpus cases found");
+    assert!(!v.is_empty(), "no l1-*/l5-*/l6-* corpus cases found");
     v
 }
 
@@ -568,7 +569,7 @@ fn run_bootstrap(home: &Path) -> Fix {
 // the corpus legs
 // ---------------------------------------------------------------------------
 
-/// The ungated leg: the 33-case layer corpus through all three
+/// The ungated leg: the layer corpus through all three
 /// drivers — byte-identical emission from D1, D2 and D3 (the fixpoint
 /// generalized), then D3's text compiled, run, and diffed against the
 /// tree and native oracles (the 5c walk rule).
@@ -740,7 +741,7 @@ fn walk_case_5f(f: &Fix, src: &Path, tag: &str) {
 
 /// The bootstrap: stage1 -> stage2 -> stage3 with the fixpoint, the
 /// strict-flags pass, wrapper fidelity, the timing report — then the
-/// 33-case layer corpus through all three drivers (emission parity +
+/// layer corpus through all three drivers (emission parity +
 /// the four-way behavioral diff). Runs in CI on every push.
 #[test]
 fn bootstrap_fixpoint_and_corpus_agreement() {

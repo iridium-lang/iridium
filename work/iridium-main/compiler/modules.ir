@@ -268,7 +268,29 @@ end
 -- ---------------------------------------------------------------------------
 
 -- The first rename whose old name matches, or "" (Rust's find).
-function rename_of(olds: string[], news: string[], name: string): string
+-- ---------------------------------------------------------------------------
+-- The scoped renamer (F0-3)
+--
+-- One pass over an inlined module's chunk with a shadow stack:
+--
+--   * inner scopes (function bodies with their parameters, loop
+--     variables, nested `local`s) SHADOW both rename maps — nested
+--     locals, params and loop variables win, which the pre-F0 flat
+--     renamer got wrong (it renamed param references too);
+--   * exports win over locals at module level (the documented
+--     pre-F0 rename quirk, preserved: a module local named like an
+--     export has its references renamed to the export's global);
+--   * module top-level locals rename to mod<n>_L_<name>, so the
+--     merged chunk's top level has one namespace per module.
+--
+-- The context record carries the two maps (parallel arrays — the
+-- arena has no keyed maps) and the shadow stack: sh_names holds the
+-- declared names of every live inner scope in declaration order,
+-- sh_bounds the sh_names length at each push (a pop is a truncate).
+-- ---------------------------------------------------------------------------
+
+-- Parallel-array lookup: the new name for `name`, or "" when absent.
+function sc_find(olds: string[], news: string[], name: string): string
     local i = 1
     local n = #olds
     while i <= n do
@@ -280,140 +302,309 @@ function rename_of(olds: string[], news: string[], name: string): string
     return ""
 end
 
-function rename_expr(p, e: int, olds: string[], news: string[])
-    local k = P.kind_of(p, e)
-    if k == A.VAR then
-        local nm = P.child_a(p, e)
-        local new = rename_of(olds, news, P.name_text(p, nm))
-        if new ~= "" then
-            P.set_sval(p, nm, new)
+-- Does any live inner scope declare `name`?
+function sc_shadowed(ctx, name: string): bool
+    local i = 1
+    local n = #ctx.sh_names
+    while i <= n do
+        if sd_at(ctx.sh_names, i) == name then
+            return true
         end
-    elseif k == A.FIELD then
-        rename_expr(p, P.child_a(p, e), olds, news)
-    elseif k == A.INDEX then
-        rename_expr(p, P.child_a(p, e), olds, news)
-        rename_expr(p, P.child_b(p, e), olds, news)
-    elseif k == A.CALL then
-        rename_expr(p, P.child_a(p, e), olds, news)
-        local a = P.child_b(p, e)
-        while a ~= 0 do
-            rename_expr(p, a, olds, news)
-            a = P.next_of(p, a)
-        end
-    elseif k == A.METHOD_CALL then
-        rename_expr(p, P.child_a(p, e), olds, news)
-        local a = P.child_c(p, e)
-        while a ~= 0 do
-            rename_expr(p, a, olds, news)
-            a = P.next_of(p, a)
-        end
-    elseif k == A.BIN then
-        rename_expr(p, P.child_a(p, e), olds, news)
-        rename_expr(p, P.child_b(p, e), olds, news)
-    elseif k == A.UN then
-        rename_expr(p, P.child_a(p, e), olds, news)
-    elseif k == A.TABLE then
-        local f = P.child_a(p, e)
-        while f ~= 0 do
-            local fk = P.kind_of(p, f)
-            if fk == A.TABLE_NAMED then
-                rename_expr(p, P.child_b(p, f), olds, news)
-            elseif fk == A.TABLE_INDEXED then
-                rename_expr(p, P.child_a(p, f), olds, news)
-                rename_expr(p, P.child_b(p, f), olds, news)
-            elseif fk == A.TABLE_POS then
-                rename_expr(p, P.child_a(p, f), olds, news)
-            end
-            f = P.next_of(p, f)
-        end
-    elseif k == A.FUNCTION then
-        rename_block(p, P.child_c(p, e), olds, news)
-    elseif k == A.IS then
-        rename_expr(p, P.child_a(p, e), olds, news)
+        i += 1
+    end
+    return false
+end
+
+-- The replacement for one name occurrence, or "" to keep it: inner
+-- scopes first (a nested binding is never renamed), then exports
+-- (exports-first — the pre-F0 quirk), then module top-level locals.
+function sc_resolve(ctx, name: string): string
+    if sc_shadowed(ctx, name) then
+        return ""
+    end
+    local new = sc_find(ctx.exp_olds, ctx.exp_news, name)
+    if new ~= "" then
+        return new
+    end
+    return sc_find(ctx.loc_olds, ctx.loc_news, name)
+end
+
+function sc_push_scope(ctx)
+    table.insert(ctx.sh_bounds, #ctx.sh_names)
+end
+
+function sc_pop_scope(ctx)
+    local b = id_at(ctx.sh_bounds, #ctx.sh_bounds)
+    table.remove(ctx.sh_bounds, #ctx.sh_bounds)
+    while #ctx.sh_names > b do
+        table.remove(ctx.sh_names, #ctx.sh_names)
     end
 end
 
-function rename_block(p, block: int, olds: string[], news: string[])
+function sc_declare(ctx, name: string)
+    table.insert(ctx.sh_names, name)
+end
+
+-- F0-3: is `name` in the occupied set? (parallel-array contains)
+function occ_has(occ: string[], name: string): bool
+    local i = 1
+    local n = #occ
+    while i <= n do
+        if sd_at(occ, i) == name then
+            return true
+        end
+        i += 1
+    end
+    return false
+end
+
+-- F0-3: allocate mod<n>_L_<name>, appending 2, 3, ... while the name
+-- is taken (the collision fallback). occ holds everything the
+-- inlined chunk will contain: export renames, raw export names, raw
+-- local names and the local renames already allocated.
+function alloc_local_name(prefix: string, name: string, occ: string[]): string
+    local base = prefix .. "L_" .. name
+    if not occ_has(occ, base) then
+        table.insert(occ, base)
+        return base
+    end
+    local k = 2
+    local found = ""
+    while found == "" do
+        local cand = base .. tostring(k)
+        if not occ_has(occ, cand) then
+            found = cand
+        end
+        k += 1
+    end
+    table.insert(occ, found)
+    return found
+end
+
+-- Rewrite every reference in a NESTED block (an if arm, loop or
+-- function body): pushes one scope for the block's own `local`s.
+function rw_block(ctx, block: int)
+    local p = ctx.p
+    sc_push_scope(ctx)
     local s = P.child_a(p, block)
     while s ~= 0 do
-        rename_stmt(p, s, olds, news)
+        rw_stmt(ctx, s)
         s = P.next_of(p, s)
     end
     local ret = P.child_b(p, block)
     if ret ~= 0 then
         local v = P.child_a(p, ret)
         while v ~= 0 do
-            rename_expr(p, v, olds, news)
+            rw_expr(ctx, v)
             v = P.next_of(p, v)
         end
     end
+    sc_pop_scope(ctx)
 end
 
-function rename_stmt(p, s: int, olds: string[], news: string[])
+-- Count a linked list (arity checks for the `local function` sugar).
+function list_len(p, head: int): int
+    local n = 0
+    local s = head
+    while s ~= 0 do
+        n += 1
+        s = P.next_of(p, s)
+    end
+    return n
+end
+
+-- Rewrite one statement of a NESTED block (top-level statements are
+-- handled by require_site itself: their `local`s are module locals,
+-- allocated in pass 1).
+function rw_stmt(ctx, s: int)
+    local p = ctx.p
     local k = P.kind_of(p, s)
     if k == A.LOCAL then
-        -- declared names shadow renames, but the simplification Rust
-        -- documents holds: rename the inits, never the declared names
-        local e = P.child_b(p, s)
+        -- `local f = function ... end` (one AST with the
+        -- `local function` sugar): f is in scope inside its own
+        -- body, so the shadow is recorded before the initializer is
+        -- walked (recursion renames correctly)
+        local names = P.child_a(p, s)
+        local inits = P.child_b(p, s)
+        local sugar = false
+        if list_len(p, names) == 1 then
+            if list_len(p, inits) == 1 then
+                if P.kind_of(p, inits) == A.FUNCTION then
+                    sugar = true
+                end
+            end
+        end
+        if sugar then
+            sc_declare(ctx, P.name_text(p, P.child_a(p, names)))
+        end
+        local e = inits
         while e ~= 0 do
-            rename_expr(p, e, olds, news)
+            rw_expr(ctx, e)
             e = P.next_of(p, e)
+        end
+        if not sugar then
+            local nt = names
+            while nt ~= 0 do
+                sc_declare(ctx, P.name_text(p, P.child_a(p, nt)))
+                nt = P.next_of(p, nt)
+            end
         end
     elseif k == A.ASSIGN then
         local t = P.child_a(p, s)
         while t ~= 0 do
-            rename_expr(p, t, olds, news)
+            rw_expr(ctx, t)
             t = P.next_of(p, t)
         end
         local v = P.child_b(p, s)
         while v ~= 0 do
-            rename_expr(p, v, olds, news)
+            rw_expr(ctx, v)
             v = P.next_of(p, v)
         end
     elseif k == A.COMPOUND then
-        rename_expr(p, P.child_a(p, s), olds, news)
-        rename_expr(p, P.child_b(p, s), olds, news)
+        rw_expr(ctx, P.child_a(p, s))
+        rw_expr(ctx, P.child_b(p, s))
     elseif k == A.EXPR_STMT then
-        rename_expr(p, P.child_a(p, s), olds, news)
+        rw_expr(ctx, P.child_a(p, s))
     elseif k == A.IF then
         local arm = P.child_a(p, s)
         while arm ~= 0 do
-            rename_expr(p, P.child_a(p, arm), olds, news)
-            rename_block(p, P.child_b(p, arm), olds, news)
+            rw_expr(ctx, P.child_a(p, arm))
+            rw_block(ctx, P.child_b(p, arm))
             arm = P.next_of(p, arm)
         end
         local els = P.child_b(p, s)
         if els ~= 0 then
-            rename_block(p, els, olds, news)
+            rw_block(ctx, els)
         end
     elseif k == A.WHILE then
-        rename_expr(p, P.child_a(p, s), olds, news)
-        rename_block(p, P.child_b(p, s), olds, news)
+        rw_expr(ctx, P.child_a(p, s))
+        rw_block(ctx, P.child_b(p, s))
     elseif k == A.REPEAT then
-        rename_block(p, P.child_a(p, s), olds, news)
-        rename_expr(p, P.child_b(p, s), olds, news)
+        -- like the analyzer: the body's scope closes before the
+        -- condition is checked (repeat-until does not see body
+        -- locals here, unlike Lua)
+        rw_block(ctx, P.child_a(p, s))
+        rw_expr(ctx, P.child_b(p, s))
     elseif k == A.NUM_FOR then
-        rename_expr(p, P.child_b(p, s), olds, news)
-        rename_expr(p, P.child_c(p, s), olds, news)
+        rw_expr(ctx, P.child_b(p, s))
+        rw_expr(ctx, P.child_c(p, s))
         local st = P.child_d(p, s)
         if st ~= 0 then
-            rename_expr(p, st, olds, news)
+            rw_expr(ctx, st)
         end
-        rename_block(p, P.child_e(p, s), olds, news)
+        -- the loop variable shadows inside the body only
+        sc_push_scope(ctx)
+        sc_declare(ctx, P.name_text(p, P.child_a(p, s)))
+        rw_block(ctx, P.child_e(p, s))
+        sc_pop_scope(ctx)
     elseif k == A.ITER_FOR then
-        rename_expr(p, P.child_b(p, s), olds, news)
-        rename_block(p, P.child_c(p, s), olds, news)
+        rw_expr(ctx, P.child_b(p, s))
+        sc_push_scope(ctx)
+        local nm = P.child_a(p, s)
+        while nm ~= 0 do
+            sc_declare(ctx, P.name_text(p, nm))
+            nm = P.next_of(p, nm)
+        end
+        rw_block(ctx, P.child_c(p, s))
+        sc_pop_scope(ctx)
     elseif k == A.FUNC_DECL then
-        rename_block(p, P.child_c(p, P.child_b(p, s)), olds, news)
+        -- the base name is a reference (an export, a module local,
+        -- or an outer name); dotted path entries and method names
+        -- are field names, never renamed
+        local target = P.child_a(p, s)
+        local base_nm = P.child_a(p, target)
+        local new = sc_resolve(ctx, P.name_text(p, base_nm))
+        if new ~= "" then
+            P.set_sval(p, base_nm, new)
+        end
+        -- parameters shadow the module's names inside the body
+        local body = P.child_b(p, s)
+        sc_push_scope(ctx)
+        local prm = P.child_a(p, body)
+        while prm ~= 0 do
+            sc_declare(ctx, P.name_text(p, P.child_a(p, prm)))
+            prm = P.next_of(p, prm)
+        end
+        rw_block(ctx, P.child_c(p, body))
+        sc_pop_scope(ctx)
     elseif k == A.RETURN then
         local rs = P.child_a(p, s)
         local v = P.child_a(p, rs)
         while v ~= 0 do
-            rename_expr(p, v, olds, news)
+            rw_expr(ctx, v)
             v = P.next_of(p, v)
         end
+    elseif k == A.DROP then
+        -- drop of a module local must drop the RENAMED binding
+        local nm = P.child_a(p, s)
+        local new = sc_resolve(ctx, P.name_text(p, nm))
+        if new ~= "" then
+            P.set_sval(p, nm, new)
+        end
     end
-    -- BREAK / CONTINUE / TYPE_DECL / DROP: nothing
+    -- BREAK / CONTINUE / TYPE_DECL: nothing
+end
+
+function rw_expr(ctx, e: int)
+    local p = ctx.p
+    local k = P.kind_of(p, e)
+    if k == A.VAR then
+        local nm = P.child_a(p, e)
+        local new = sc_resolve(ctx, P.name_text(p, nm))
+        if new ~= "" then
+            P.set_sval(p, nm, new)
+        end
+    elseif k == A.FIELD then
+        rw_expr(ctx, P.child_a(p, e))
+    elseif k == A.INDEX then
+        rw_expr(ctx, P.child_a(p, e))
+        rw_expr(ctx, P.child_b(p, e))
+    elseif k == A.CALL then
+        rw_expr(ctx, P.child_a(p, e))
+        local a = P.child_b(p, e)
+        while a ~= 0 do
+            rw_expr(ctx, a)
+            a = P.next_of(p, a)
+        end
+    elseif k == A.METHOD_CALL then
+        rw_expr(ctx, P.child_a(p, e))
+        local a = P.child_c(p, e)
+        while a ~= 0 do
+            rw_expr(ctx, a)
+            a = P.next_of(p, a)
+        end
+    elseif k == A.BIN then
+        rw_expr(ctx, P.child_a(p, e))
+        rw_expr(ctx, P.child_b(p, e))
+    elseif k == A.UN then
+        rw_expr(ctx, P.child_a(p, e))
+    elseif k == A.TABLE then
+        local f = P.child_a(p, e)
+        while f ~= 0 do
+            local fk = P.kind_of(p, f)
+            if fk == A.TABLE_NAMED then
+                rw_expr(ctx, P.child_b(p, f))
+            elseif fk == A.TABLE_INDEXED then
+                rw_expr(ctx, P.child_a(p, f))
+                rw_expr(ctx, P.child_b(p, f))
+            elseif fk == A.TABLE_POS then
+                rw_expr(ctx, P.child_a(p, f))
+            end
+            f = P.next_of(p, f)
+        end
+    elseif k == A.FUNCTION then
+        -- a function literal's parameters shadow inside its body
+        sc_push_scope(ctx)
+        local prm = P.child_a(p, e)
+        while prm ~= 0 do
+            sc_declare(ctx, P.name_text(p, P.child_a(p, prm)))
+            prm = P.next_of(p, prm)
+        end
+        rw_block(ctx, P.child_c(p, e))
+        sc_pop_scope(ctx)
+    elseif k == A.IS then
+        rw_expr(ctx, P.child_a(p, e))
+    end
 end
 
 -- ---------------------------------------------------------------------------
@@ -846,42 +1037,101 @@ function require_site(l, mp, call: int, func_node: int, path_str: string)
     end
     sort_exports(exp_names, exp_los, exp_his)
 
-    -- rename: pass 1 rewrites the top-level declaring names and
-    -- collects the pairs; pass 2 renames every reference
-    local olds: string[] = { }
-    local news: string[] = { }
+    -- rename (F0-3): exports keep the pre-F0 names mod<n>_<name>
+    -- (position-insensitive, exports-first — the documented quirk);
+    -- top-level locals get their OWN namespace, mod<n>_L_<name>.
+    -- Both maps are position-insensitive to the reference walk: the
+    -- analyzer pre-declares every chunk-level local into the top
+    -- scope, so a use above the declaration resolved to the SAME
+    -- binding pre-F0, and renaming every reference keeps that
+    -- resolution identical.
+    local exp_olds: string[] = { }
+    local exp_news: string[] = { }
+    local occ: string[] = { }
+    local i = 1
+    local en = #exp_names
+    while i <= en do
+        local nm = sd_at(exp_names, i)
+        table.insert(exp_olds, nm)
+        table.insert(exp_news, prefix .. nm)
+        -- the raw export name and its rename both stay in the chunk
+        table.insert(occ, nm)
+        table.insert(occ, prefix .. nm)
+        i += 1
+    end
+    -- every top-level raw local name stays somewhere in the chunk
+    -- (exports-first locals keep theirs verbatim), so all of them
+    -- are occupied too
     s = P.child_a(mp2, P.child_a(mp2, mp2.chunk))
     while s ~= 0 do
-        local k = P.kind_of(mp2, s)
-        if k == A.ASSIGN then
-            local t = P.child_a(mp2, s)
-            while t ~= 0 do
-                if P.kind_of(mp2, t) == A.VAR then
-                    local nm = P.child_a(mp2, t)
-                    local name = P.name_text(mp2, nm)
-                    local new = prefix .. name
-                    table.insert(olds, name)
-                    table.insert(news, new)
-                    P.set_sval(mp2, nm, new)
-                end
-                t = P.next_of(mp2, t)
-            end
-        elseif k == A.FUNC_DECL then
-            local target = P.child_a(mp2, s)
-            if P.child_b(mp2, target) == 0 and P.child_c(mp2, target) == 0 then
-                local nm = P.child_a(mp2, target)
-                local name = P.name_text(mp2, nm)
-                local new = prefix .. name
-                table.insert(olds, name)
-                table.insert(news, new)
-                P.set_sval(mp2, nm, new)
+        if P.kind_of(mp2, s) == A.LOCAL then
+            local nt = P.child_a(mp2, s)
+            while nt ~= 0 do
+                table.insert(occ, P.name_text(mp2, P.child_a(mp2, nt)))
+                nt = P.next_of(mp2, nt)
             end
         end
         s = P.next_of(mp2, s)
     end
+    -- pass 1: allocate each top-level local's mod<n>_L_<name>
+    -- (exports-first: a local named like an export is skipped) and
+    -- rewrite the declaration names in place. One binding per name:
+    -- the analyzer's pre-pass declares a chunk-level local name
+    -- once (a second `local x` reuses the binding), so repeated
+    -- names reuse the first allocation.
+    local loc_olds: string[] = { }
+    local loc_news: string[] = { }
     s = P.child_a(mp2, P.child_a(mp2, mp2.chunk))
     while s ~= 0 do
-        rename_stmt(mp2, s, olds, news)
+        if P.kind_of(mp2, s) == A.LOCAL then
+            local nt = P.child_a(mp2, s)
+            while nt ~= 0 do
+                local nm = P.child_a(mp2, nt)
+                local name = P.name_text(mp2, nm)
+                if sc_find(exp_olds, exp_news, name) == "" then
+                    local existing = sc_find(loc_olds, loc_news, name)
+                    if existing ~= "" then
+                        P.set_sval(mp2, nm, existing)
+                    else
+                        local new = alloc_local_name(prefix, name, occ)
+                        table.insert(loc_olds, name)
+                        table.insert(loc_news, new)
+                        P.set_sval(mp2, nm, new)
+                    end
+                end
+                nt = P.next_of(mp2, nt)
+            end
+        end
+        s = P.next_of(mp2, s)
+    end
+    -- pass 2: every reference through the scoped resolver (the
+    -- shadow stack: nested locals, params and loop variables win).
+    -- A top-level local's initializer is NOT inside a nested scope:
+    -- its references resolve against the two maps directly (the
+    -- `local function` sugar's own name is in the locals map, so
+    -- its body's self-references rename correctly — recursion).
+    local sh_names: string[] = { }
+    local sh_bounds: int[] = { }
+    local sctx = {
+        p = mp2,
+        exp_olds = exp_olds,
+        exp_news = exp_news,
+        loc_olds = loc_olds,
+        loc_news = loc_news,
+        sh_names = sh_names,
+        sh_bounds = sh_bounds,
+    }
+    s = P.child_a(mp2, P.child_a(mp2, mp2.chunk))
+    while s ~= 0 do
+        if P.kind_of(mp2, s) == A.LOCAL then
+            local e = P.child_b(mp2, s)
+            while e ~= 0 do
+                rw_expr(sctx, e)
+                e = P.next_of(mp2, e)
+            end
+        else
+            rw_stmt(sctx, s)
+        end
         s = P.next_of(mp2, s)
     end
 

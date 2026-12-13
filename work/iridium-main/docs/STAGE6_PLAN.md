@@ -1,10 +1,10 @@
 # STAGE6_PLAN — language growth through the bootstrap (Part A: the plan, no code)
 
-> **STATUS: P0 + P0b EXECUTED; F0's RUST SIDE EXECUTED (three
-> commits on f0-work — multi-line if conditions, tonumber(s, base),
-> module-local namespacing — plus this record; the .ir PORT is the
-> next commit and closes the expected-red window listed in (i));
-> F1 and beyond still PROPOSALS.**
+> **STATUS: P0 + P0b EXECUTED; F0 EXECUTED through the port (the
+> Rust side in three commits; the .ir port + corpus + gate in the
+> fourth — compiler/*.ir still F0-FREE until the adoption commit;
+> the (i) expected-red window is closed by the port); F1 and beyond
+> still PROPOSALS.**
 > Stage 5 is verified on
 > CI (run 3 green end to end, tag `selfhost-stage5-done`): the fixpoint
 > holds (stage2.c == stage3.c, 10,125,219 bytes / 359,577 lines), the

@@ -168,11 +168,12 @@ impl CgenHome {
                         || n.starts_with("l2-")
                         || n.starts_with("l3-")
                         || n.starts_with("l4-")
-                        || n.starts_with("l5-"))
+                        || n.starts_with("l5-")
+                        || n.starts_with("l6-"))
             })
             .collect();
         v.sort();
-        assert!(!v.is_empty(), "no l1-*/l2-*/l3-*/l4-*/l5-* corpus cases found");
+        assert!(!v.is_empty(), "no l1-*/l2-*/l3-*/l4-*/l5-*/l6-* corpus cases found");
         v
     }
 

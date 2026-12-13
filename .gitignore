@@ -1,7 +1,7 @@
 skills/
 node_modules/
 tool-results/
-scripts/
+/scripts/
 download/
 work/cargo/
 work/rustup/

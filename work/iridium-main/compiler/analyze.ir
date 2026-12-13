@@ -3614,8 +3614,17 @@ function check_builtin_call(an, p, b: int, call: int, name_node: int): int
             got += 1
             arg = P.next_of(p, arg)
         end
+        if got == 2 then
+            -- F0 (SPEC 2.4): the tonumber base form — int? on
+            -- int? on every path. Strings only: any other first
+            -- argument, a non-int base, a base outside 2..=36, or a
+            -- parse failure is nil at runtime (errors are values
+            -- here, not checks).
+            return TY.ty_opt(an.t, TY.T_INT)
+        end
         if got ~= 1 then
-            arity_err(an, "tonumber", 1, got, P.file_of(p, call), P.lo_of(p, call), P.hi_of(p, call))
+            -- the fixed arity of both forms is 1-2
+            push_diag(an, "IR0303", "`tonumber` takes 1 or 2 arguments, but " .. tostring(got) .. " were given", P.file_of(p, call), P.lo_of(p, call), P.hi_of(p, call), "", 0, 0, 0, "", 0, 0, 0, "", "", "", "")
         end
         -- runtime is identity on numbers; strings parse to float
         local t = TY.T_UNKNOWN

@@ -1,0 +1,10 @@
+-- F0-3: module-local namespacing — the using chunk's own T must not
+-- collide with the module's; the parameter shadow wins over the
+-- export; the funnels observe the module's locals.
+local T = { tag = "main" }
+local m = require("./modf0")
+print(T.tag)
+print(m.combined)
+print(m.fact5)
+print(m.shadow_param("param"))
+print(m.S)

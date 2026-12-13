@@ -1,3 +1,25 @@
+## [Unreleased] — Stage 6, F0 (the port): the .ir front end implements the hygiene slice; the expected-red window closes
+
+compiler/*.ir now implements what the Rust commits landed — and
+still does not USE any of it (the adoption commit comes later, after
+CI certifies this head): parser.ir's condition mode (multi-line if
+conditions, `then` on its own line, the flag saved across function
+bodies), analyze.ir's tonumber base-form typing + cgen.ir's 2-arg
+irrt_tonumber2(buf, buf + 1, &t) emission, and modules.ir's scoped
+rename pass (mod<n>_L_<name> locals, exports-first, the shadow
+stack, the sugar, drop, the collision fallback). Three l6 corpus
+cases (+ modf0.ir) register the features in the corpus legs; the
+l6- filter arms land in stage5c/stage5f. scripts/f0-forbidden.sh is
+the forbidden-syntax gate for the port window (deleted at adoption);
+its first catch was the port's own first draft (an `and`
+continuation in a `local` initializer — legal nowhere). Namespacing
+has no syntax to forbid; adoption re-audits module locals.
+
+**Verified locally**: the tree-tier smokes through the ported
+check-driver (all three features), the gate, cargo build, the f0
+Rust tests. **The module batteries run against this head; the
+fixpoint, the strict gate and the corpus agreement are CI's.**
+
 ## [Unreleased] — Stage 6, F0 (Rust side): the hygiene slice — multi-line if conditions, tonumber(s, base), module-local namespacing
 
 Three features, three commits on `f0-work` (the plan's (c) F0
