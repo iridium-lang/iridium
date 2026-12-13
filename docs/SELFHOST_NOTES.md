@@ -3089,3 +3089,52 @@ parse_int + I64_MAX + nine boolean temps + the 36-line gate
 
 Zips per push point: iridium-f0-adopt-1/2/3.zip in the download dir,
 plus this record's iridium-f0-adopt-4.zip.
+
+---
+
+## F1 (the or-fallback + and-chain narrowing): the Rust side and the port
+
+SPEC 2.5's own lift, landed as the plan's three-commit protocol
+prescribes (the Rust commit 761cd23, this port head; the adoption
+commits follow on f1-adopt only after this head's CI is green —
+watch bootstrap first, then quick-tests; build and stage5-runtime
+cover the rest).
+
+The port's shape: ty.ir's binop_result_ty Or arm + analyze.ir's
+check_bin (the rhs frame) + mark_or_moves (the same three
+moving-context sites) + mir.ir's b_short_circuit — the temp boxing
+that the l6 cgen pipeline smoke caught on its first run (the C
+side returned 0 for every nil-lhs fallback: the C backend's scalar
+slots drop the nil tag exactly like the native tier's did — int 0
+is truthy, the tag is the only falsy marker; lower.rs's twin, arm
+for arm).
+
+Verified locally per head (the standing policy — everything the
+sandbox's 10-minute-per-call ceiling allows): cargo build; ir check
+on the changed sources and the or-heavy lexer (clean); the
+check-driver smokes — the fallback and the chain typecheck clean
+through the .ir front end, the move pin fires IR0382 with the
+Rust's exact text; the two l6 cases through the .ir cgen pipeline
+under strict cc (-Wall -Wextra -Werror -pedantic), their compiled C
+matching the Rust tree tier's output byte for byte;
+stage4_milestone 6/6 (374 s — analyzer-on-itself, the 4b typing
+battery, the corpus and modules legs, the divergence detector);
+f1 8/8 on the Rust side; the f1-forbidden gate clean. Awaits CI:
+quick-tests (the batteries + the ui corpus), stage5-runtime,
+build, and bootstrap FIRST — the stage5f fixpoint re-verifies on
+the NEW bytes (stage2.c moves because the .ir front end's own
+source moved; stage2.c == stage3.c must hold), then the strict
+pass, the corpus agreement with the two new l6 cases, and the
+seed self-sufficiency step.
+
+The estimate discipline (the 50% rule as a hard stop this time):
+the scoped estimate — Rust ~200 / port ~280 / tests ~500 — was
+given BEFORE the first commit, with the F0 ×1.9 re-anchor examined
+and rejected (F0's overrun was tonumber's eight surfaces + the
+shadow-stack design — surfaces F1 does not touch). Actuals: Rust
+132 non-test / tests 408 / docs 52; the port 95 changed .ir lines
++ 55 corpus + 30 gate. Nothing crossed a band; no stop was
+triggered.
+
+Zips per push point: iridium-f1-work-1.zip (the Rust commit),
+iridium-f1-work-2.zip (this port head).

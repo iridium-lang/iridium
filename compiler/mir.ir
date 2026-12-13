@@ -2084,7 +2084,27 @@ function b_short_circuit(c, b, e: int, op: int): int
     local file = P.file_of(p, e)
     local lo = P.lo_of(p, e)
     local hi = P.hi_of(p, e)
-    local out = slots_temp(c, b, ty_of_node(c, b, e))
+    -- F1 or-fallback: the temp holds the LHS's value transiently —
+    -- for `x or default` (x: T?) that value may be nil, and the truthy
+    -- test that routes the branch is a TAG read. An unboxed scalar
+    -- temp (slot kind Int/Float/Bool) drops the tag on the first
+    -- Assign — a nil lhs would re-box as the scalar zero (int 0 is
+    -- truthy!) and skip the default. Box the temp (allocate it as
+    -- `T?`) exactly when the fallback shape is present — lhs
+    -- nil-able, result non-opt. Bool `or`/`and` temps and same-ty
+    -- value ors keep the pre-F1 unboxed slots, so their emission is
+    -- byte-identical (lower.rs's short_circuit twins this arm for
+    -- arm; the corpus agreement pins the two front ends together).
+    local out_ty = ty_of_node(c, b, e)
+    if op == A.BIN_OR then
+        local lt = ty_of_node(c, b, lhs)
+        if TY.ty_kind_of(c.an.t, lt) == TY.K_OPT
+            and TY.ty_kind_of(c.an.t, out_ty) ~= TY.K_OPT
+        then
+            out_ty = TY.ty_opt(c.an.t, out_ty)
+        end
+    end
+    local out = slots_temp(c, b, out_ty)
     local l = b_expr(c, b, lhs)
     b_push_stmt(c, b, ST_ASSIGN, pl_local(m, out), 0, "", 0, l, 0, 0, 0, 0, 0, 0, file, lo, hi)
     local cur = b.cur_blk

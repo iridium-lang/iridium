@@ -3185,7 +3185,23 @@ function check_bin(an, p, e: int): int
     local lhs = P.child_a(p, e)
     local rhs = P.child_b(p, e)
     check_expr(an, p, lhs)
+    -- F1 (SPEC 2.5): the and-chain's earlier nil-tests narrow the
+    -- RIGHT operand's own typing — `x ~= nil and x.f` needs x as T
+    -- inside the rhs. The guarded body already narrows (the 5c chain
+    -- arm); this is the same frame pushed around the rhs instead.
+    -- `or` never narrows: its rhs runs only when the lhs was falsy.
+    local held = 0
+    if op == A.BIN_AND then
+        local n = narrow_from_cond(an, p, lhs, 0)
+        if n ~= nil then
+            table.insert(an.narrow, n)
+            held = 1
+        end
+    end
     check_expr(an, p, rhs)
+    if held == 1 then
+        table.remove(an.narrow, #an.narrow)
+    end
     local lt = expr_ty(an, p, lhs)
     if lt == 0 then
         lt = TY.T_UNKNOWN
@@ -4638,6 +4654,34 @@ function moveck_fn(an, p, fid: int)
     moveck_block(an, p, P.id_at(an.fn_body, fid))
 end
 
+-- F1 or-fallback move pin (SPEC 2.5): the nil check READS x (a tag
+-- read, never a move); the SELECTED value follows the normal move
+-- rules. Statically either operand may be the selected one and the
+-- checker cannot prove which, so an `or` consumed by a moving
+-- context (local init, assignment value, consume-mode call arg)
+-- marks every OWNING-type Var leaf of the tree moved-from — using
+-- either operand afterwards is use-after-move until the binding is
+-- re-assigned. Copy-type leaves keep the copy rule. Pre-F1,
+-- `z = a or b` marked NOTHING even for owning a/b (an unsound
+-- hole); F1 closes it for every or in a moving context. (Covers the
+-- plain-Var case too, so the Var-only loops it replaces keep their
+-- behavior.)
+function mark_or_moves(an, p, e: int)
+    local k = P.kind_of(p, e)
+    if k == A.BIN and P.ival_of(p, e) == A.BIN_OR then
+        mark_or_moves(an, p, P.child_a(p, e))
+        mark_or_moves(an, p, P.child_b(p, e))
+    elseif k == A.VAR then
+        local nm = P.child_a(p, e)
+        local res = lookup(an, P.name_text(p, nm))
+        if res ~= nil then
+            if res_is_owning(an, res) then
+                mark_moved(an, P.name_text(p, nm), P.file_of(p, nm), P.lo_of(p, nm), P.hi_of(p, nm))
+            end
+        end
+    end
+end
+
 function moveck_block(an, p, block: int)
     local stmt = P.child_a(p, block)
     while stmt ~= 0 do
@@ -4654,18 +4698,13 @@ function moveck_stmt(an, p, stmt: int)
             moveck_expr_reads(an, p, e)
             e = P.next_of(p, e)
         end
-        -- owning-type init moves the source var (the Var's own span)
+        -- owning-type init moves the source var (the Var's own span);
+        -- F1: an or-fallback init moves its selected operand — every
+        -- owning Var leaf of the or is marked (either operand may be
+        -- the selected one)
         e = P.child_b(p, stmt)
         while e ~= 0 do
-            if P.kind_of(p, e) == A.VAR then
-                local nm = P.child_a(p, e)
-                local res = lookup(an, P.name_text(p, nm))
-                if res ~= nil then
-                    if res_is_owning(an, res) then
-                        mark_moved(an, P.name_text(p, nm), P.file_of(p, nm), P.lo_of(p, nm), P.hi_of(p, nm))
-                    end
-                end
-            end
+            mark_or_moves(an, p, e)
             e = P.next_of(p, e)
         end
         -- the declared names revive (`local x = x` unmarks the source)
@@ -4683,15 +4722,9 @@ function moveck_stmt(an, p, stmt: int)
         end
         v = P.child_b(p, stmt)
         while v ~= 0 do
-            if P.kind_of(p, v) == A.VAR then
-                local nm = P.child_a(p, v)
-                local res = lookup(an, P.name_text(p, nm))
-                if res ~= nil then
-                    if res_is_owning(an, res) then
-                        mark_moved(an, P.name_text(p, nm), P.file_of(p, nm), P.lo_of(p, nm), P.hi_of(p, nm))
-                    end
-                end
-            end
+            -- F1: or-fallback values move their selected operand
+            -- (mark_or_moves covers the plain-Var case too)
+            mark_or_moves(an, p, v)
             v = P.next_of(p, v)
         end
         -- a Var target revives; every target's nested reads count
@@ -4800,15 +4833,10 @@ function moveck_expr_reads(an, p, e: int)
             while a ~= 0 do
                 if i <= n then
                     if P.id_at(modes, i) == MODE_CONSUME then
-                        if P.kind_of(p, a) == A.VAR then
-                            local nm = P.child_a(p, a)
-                            local res = lookup(an, P.name_text(p, nm))
-                            if res ~= nil then
-                                if res_is_owning(an, res) then
-                                    mark_moved(an, P.name_text(p, nm), P.file_of(p, nm), P.lo_of(p, nm), P.hi_of(p, nm))
-                                end
-                            end
-                        end
+                        -- F1: an or-fallback argument moves its selected
+                        -- operand (mark_or_moves covers the plain-Var
+                        -- case too)
+                        mark_or_moves(an, p, a)
                     end
                 end
                 i += 1

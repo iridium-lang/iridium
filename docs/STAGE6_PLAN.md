@@ -4,9 +4,11 @@
 > side in three commits, the port in the fourth, the adoption commits
 > on f0-adopt — compiler/*.ir now USES all three features, the
 > forbidden-syntax gate is deleted, and the fixpoint is re-verified
-> on CI at the adoption head); F1 EXECUTED on the Rust side (the
+> on CI at the adoption head); F1 EXECUTED AND PORTED (the
 > or-fallback + and-chain narrowing — SPEC §2.5's own lift; the
-> record is (k)); F2 and beyond still PROPOSALS.**
+> Rust commit and the port head; the record is (k); the adoption
+> commits await the port head's CI); F2 and beyond still
+> PROPOSALS.**
 > Stage 5 is verified on
 > CI (run 3 green end to end, tag `selfhost-stage5-done`): the fixpoint
 > holds (stage2.c == stage3.c, 10,125,219 bytes / 359,577 lines), the
@@ -634,3 +636,53 @@ bash invocations (nothing uncommitted survives a batch boundary);
 helper scripts under an untracked .scratch/; the push token in an
 untracked file outside the repo — pickaxe-verified it never entered
 history.
+
+## (k) The F1 execution record (the Rust side and the port; the adoption follows on f1-adopt)
+
+**The estimate, disclosed before the first commit:** the plan priced
+F1 at Rust ~300 / .ir ~350 / tests ~400. The scoped estimate given
+before the Rust commit: Rust ~200 / port ~280 / tests ~500 — the F0
+×1.9 re-anchor was examined and rejected as the guide (F0's overrun
+came from tonumber's eight-surface wiring and F0-3's
+user-specified shadow-stack design; F1 touches none of those
+surfaces — no parser, no std, no runtime.c, no ir-rt). **Actuals
+(the 50% rule, measured after each commit):** the Rust commit landed
+at **132 non-test lines** (3 files: the Or typing arm, the
+check_expr rhs-narrowing, mark_or_moves, the lower.rs boxed-temp
+fix), tests **408**, docs 52 — all inside the plan+50% bands
+(450/600). The port landed at **95 changed .ir lines across 3 files**
++ 55 corpus + 30 gate — inside the 525 band by a wide margin. No
+stop was triggered.
+
+- **The Rust commit** (`761cd23` on f1-work): binop_result_ty's Or
+  arm — the (T?, T) -> T fallback, Unknowns routed to unify,
+  (T?, T?) kept T? so `x or y or 0` composes; the and-chain's rhs
+  narrowing (the guard frame pushed around the rhs in check_expr's
+  Bin arm); mark_or_moves — every owning Var leaf of an or in a
+  moving context (local init, assignment value, consume-mode call
+  arg) marked, closing the pre-F1 `z = a or b` no-marking hole; and
+  the native-tier repr fix the three-tier battery caught on its
+  first run (tree/MIR agreed, native returned 0 for every nil-lhs
+  fallback): the or-temp allocated as `T?` (boxed) exactly when the
+  fallback shape is present — an unboxed scalar temp drops the nil
+  tag, and int 0 is truthy, so the tag is the only falsy marker.
+  tests/f1.rs: 8 tests (two three-tier batteries + six ir check
+  pins — the mismatch rejection, use-after-move on
+  lhs/rhs/array/call-arg, the already-moved-lhs read).
+- **The port commit** (this head): ty.ir's binop_result_ty Or arm,
+  analyze.ir's check_bin rhs-narrowing + mark_or_moves (the same
+  three moving-context sites), mir.ir's b_short_circuit boxed-temp
+  arm (lower.rs's twin — the C backend's scalar slots have the same
+  repr gap the native tier had, caught by the l6 cgen pipeline
+  smoke's first run), two l6 corpus cases (l6-or-fallback.ir,
+  l6-and-chain.ir — the existing l6- filter arms pick them up as
+  data; no stage5c/stage5f test-code change), and
+  scripts/f1-forbidden.sh — the port-window gate with F1's honesty
+  clause (F1 adds no syntax; the gate pins the canonical `] or `
+  index-fallback idiom, zero hits on the sources, and documents what
+  text cannot catch). Deleted at adoption, per the protocol.
+- **The move-check interaction, pinned in SPEC §2.5 and both
+  batteries:** the nil check READS x; the selected value follows the
+  normal move rules; both owning operands are statically moved-from
+  after a fallback (either may be the selected one); copy types keep
+  the copy rule.

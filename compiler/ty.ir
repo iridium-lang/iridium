@@ -527,7 +527,24 @@ function binop_result_ty(t, op: int, lt: int, rt: int): int
         end
         return 0
     end
-    if op == A.BIN_AND or op == A.BIN_OR then
+    if op == A.BIN_AND then
+        return ty_unify(t, lt, rt)
+    end
+    if op == A.BIN_OR then
+        -- F1 or-fallback (SPEC 2.5): `x or default` types as T when x
+        -- is T? — the fallback IR0420's help text names. The tiers
+        -- already value-select; only the typing lagged: plain ty_unify
+        -- answers T?, which re-fed IR0420 at the next use. (T?, T) ->
+        -- T here; (T?, T?) keeps T? through ty_unify so `x or y or 0`
+        -- composes to T; Unknown-bearing operands route to ty_unify
+        -- (eq_kind's Unknown tolerance must not lose the Opt);
+        -- bool-only `or` never enters this arm.
+        if lk == K_OPT and rk ~= K_UNKNOWN then
+            local payload = ty_payload(t, lt)
+            if ty_kind_of(t, payload) ~= K_UNKNOWN and ty_eq_kind(t, payload, rt) then
+                return payload
+            end
+        end
         return ty_unify(t, lt, rt)
     end
     return 0

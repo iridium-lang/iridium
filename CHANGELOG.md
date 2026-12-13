@@ -1,3 +1,32 @@
+## [Unreleased] — Stage 6, F1 (the port): the .ir front end implements the fallback and the chain; the expected-red window never opened
+
+compiler/*.ir now implements what the Rust commit landed — and still
+does not USE any of it (scripts/f1-forbidden.sh is the port-window
+gate; F1's honesty clause: the fallback is typing-only, so the gate
+pins the canonical `] or ` index-fallback idiom and documents what
+text cannot catch — deleted at adoption, never wired into ci.yml by
+us). ty.ir's binop_result_ty Or arm (the (T?, T) -> T fallback,
+Unknowns through ty_unify, chains compose); analyze.ir's check_bin
+(the lhs's nil-test frame pushed around the rhs's own typing — the
+and-chain narrowing) + mark_or_moves (every owning Var leaf of an or
+in a moving context marked — the same three sites the Rust commit
+changed); mir.ir's b_short_circuit allocates the or-temp as `T?`
+exactly when the fallback shape is present — the C backend's scalar
+slots drop the nil tag exactly like the native tier's did (int 0 is
+truthy; the tag is the only falsy marker), lower.rs's twin. Two l6
+corpus cases register the features; the existing l6- filter arms
+pick them up as data.
+
+**Verified locally**: the check-driver smokes (the fallback and the
+chain clean through the .ir front end; the move pin fires IR0382
+with the Rust's text), the two l6 cases through the .ir cgen
+pipeline under strict cc with the compiled C matching the Rust tree
+tier byte for byte, stage4_milestone 6/6 (374 s), f1 8/8, ir check
+clean on the changed sources, the gate clean. **Awaits CI**: the
+fixpoint on the new bytes (bootstrap first), quick-tests,
+stage5-runtime, build. The adoption commits follow on f1-adopt only
+after this head is green.
+
 ## [Unreleased] — Stage 6, F1 (Rust side): or-fallback + and-chain narrowing (SPEC §2.5)
 
 `x or default` types as `T` when `x` is `T?` (binop_result_ty's Or
