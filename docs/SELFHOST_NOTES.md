@@ -3138,3 +3138,100 @@ triggered.
 
 Zips per push point: iridium-f1-work-1.zip (the Rust commit),
 iridium-f1-work-2.zip (this port head).
+
+---
+
+## F1 (the port's CI follow-up): the red run, the empty stdout, and the 512 MiB reservation
+
+The user reported the port head's CI run red. The sandbox had
+recycled (the toolchain gone again — rustup reinstall, the first
+rebuild green), so the whole quick suite was re-run locally, CI's
+own shape: every test target in sequence. Exactly ONE red, and not
+one of the batteries' own assertions — `diff_4a_modules_battery`,
+"modbat/simple: tree driver output has no types header:" with
+NOTHING after the colon. The tree-tier `ir run` child of the
+differential harness had produced an empty stdout.
+
+The shape of the failure said nondeterminism, and every
+deterministic angle came back clean: the same invocation by hand
+25 times — green every time; the battery in isolation — green
+(123 s); a second full-suite run — green (30/30, 1,827 s). The
+empty output fired only inside the two-thread suite load. The
+harness's panic printed only the stdout (empty); the exit code and
+stderr were captured and discarded — so the first move was to
+instrument compare_one_tier to panic with all three (a harness
+improvement kept in the tree: this failure class is now
+self-describing).
+
+The mechanism, caught by forced reproduction (`ulimit -v` below
+the reservation): the CLI's run path spawned its interpreter
+thread with a blanket 512 MiB stack, and `.expect("spawn runner
+thread")` on it. The kernel's heuristic overcommit (mode 0) can
+DENY a mapping that pushes Committed_AS past ~89% of RAM — and
+pthread_create surfaced it as EAGAIN: the CLI died as a bare Rust
+panic, exit 101, "spawn runner thread: Os { code: 11, kind:
+WouldBlock }" on stderr, nothing on stdout. The sandbox: 4 GiB RAM,
+no swap, CommitLimit ~2.02 GiB; each child +512 MiB of commit for
+its whole life. Two concurrent children plus the native builds
+cross the line; which child loses the race is scheduler dice —
+modbat/simple lost it once in the original run and won it in the
+rerun. The CI runner (7 GiB, same overcommit mode, the same suite
+running the same children) sits on the same cliff — that is the red
+the user saw.
+
+The fix (main.rs, three layers, plus the harness's new panic):
+
+- **Sized, not blanket**: the run thread's stack is
+  `run_stack_bytes(max_depth)` — 96 KiB per call level + a 64 MiB
+  floor, capped at the historical 512 MiB. Per level ~61 KiB is
+  MEASURED on a debug-build `count` chain (the old 512 MiB held
+  8,000 levels, overflowed at 9,000 — several interpreter frames
+  ride per language call, so the "few KB" in MAX_CALL_DEPTH's doc
+  is per interpreter frame, not per level); 96 KiB is a 1.56x
+  margin. The default budget (512) reserves 112 MiB — 4.6x down
+  from the blanket — and `--max-depth 16384` (the front end's own
+  runs) still gets the full 512 MiB.
+- **Borrowed, so retried**: the spawn moved to `thread::scope` +
+  `Builder::spawn_scoped` — ir-mir's own runner pattern, so the
+  analysis is borrowed, not moved. A denied reservation is
+  retried with a fresh closure (0/200/800/3000 ms — EAGAIN is
+  transient, the sibling drivers release within seconds); a final
+  failure is a clean CLI error ("error: cannot reserve the N MiB
+  interpreter stack ... retry when it is less loaded", exit 1).
+  A moved closure cannot be retried (spawn consumes it, Analysis
+  is not Clone) — the scoped form is what makes the retry legal.
+- **The harness's panic** now carries the child's exit code,
+  stderr and stdout — an empty-output failure self-describes
+  instead of a bare colon.
+- Pins: the bin unit test (`sized_to_the_budget_with_a_deep_cap`:
+  512 → 112 MiB, 16384 → 512 MiB, 0 → 64 MiB) and the tools.rs
+  CLI test (`run_stack_is_sized_to_the_depth_budget`: count(400)
+  under the default budget, count(3000) under a raised one — the
+  deep headroom holds on the sized stack; the 3000-run is the one
+  that caught the first sizing attempt's 32 KiB/call being 2x too
+  small — the test earned its keep before landing).
+
+Verified end to end: the old-panic scenario (640 MiB of address
+space — the exact ulimit that produced the original bare panic)
+now runs GREEN, the 112 MiB reservation fitting where the 512 MiB
+one was denied; a hard denial (ulimit below the reservation)
+retries for ~4 s then exits 1 with the clean error; f1 8/8, f0,
+stage5, tools 5/5, the bin unit tests, and the full stage4 suite
+(30/30) green on the fixed binary. The flake window is closed by
+arithmetic: two default-budget children now hold 224 MiB of
+reservations where they held ~1 GiB before — ~3x below the
+sandbox's commit limit, deeper below the runner's.
+
+The MIR runner's own 256 MiB `spawn_scoped` (ir-mir's
+`run_on_thread`) keeps its size and its panic: its reservation is
+budget-proportional already, the tree-tier fix removed the dominant
+512 MiB blanket from every battery window it ran in, and its
+failure prints its own io error through the expect — visible, if
+never yet seen. The native tier reserves nothing (no big-stack
+thread on the build path).
+
+What CI should do with the port head now: nothing but re-run it —
+the batteries' children reserve 112 MiB each (the deep self-runs'
+16384-budget children keep the historical 512 MiB, sequential
+inside stage5f), and the retry covers any residual window. The
+adoption commits on f1-adopt still wait on this head going green.

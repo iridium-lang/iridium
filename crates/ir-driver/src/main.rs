@@ -9,8 +9,9 @@
 //!   ir version | --version
 //!
 //! Exit codes: 0 success; 1 compile errors; 101 runtime panic (rustc
-//! convention). Programs run on a 512 MB stack thread so deep-but-legal
-//! recursion inside the tree-walking interpreter works.
+//! convention). Programs run on a stack sized to the call-depth
+//! budget (see [`run_stack_bytes`]) so deep-but-legal recursion inside
+//! the tree-walking interpreter works.
 
 use std::process::ExitCode;
 
@@ -29,6 +30,27 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// The run thread's stack, sized to the interpreter's call-depth
+/// budget. A call level of the AST-walking evaluator costs ~61 KiB
+/// of native stack measured on a debug-build call chain (512 MiB
+/// held 8,000 `count` levels and overflowed at 9,000 — several
+/// interpreter frames ride per language call); 96 KiB per level is
+/// a 1.56x margin over that. The 64 MiB floor covers the expression
+/// nesting and the non-recursive machinery; the cap keeps the raised
+/// budgets at the historical 512 MiB (the front end's own runs pass
+/// `--max-depth 16384`). Sizing matters because the reservation is
+/// charged to the kernel's heuristic commit limit for the whole run:
+/// the differential harnesses start many `ir` children side by side,
+/// and the old blanket 512 MiB reservation could be DENIED under the
+/// siblings' load (EAGAIN from pthread_create), which aborted the
+/// CLI as a bare Rust panic with an empty stdout.
+fn run_stack_bytes(max_depth: usize) -> usize {
+    const PER_CALL: u64 = 96 * 1024;
+    const FLOOR: u64 = 64 * 1024 * 1024;
+    const CAP: u64 = 512 * 1024 * 1024;
+    (max_depth as u64 * PER_CALL + FLOOR).min(CAP) as usize
 }
 
 const USAGE: &str = "\
@@ -475,44 +497,76 @@ impl Cli {
             }
         }
 
-        // run on a big-stack thread; the analysis moves into it
+        // run on a dedicated thread whose stack is sized to the
+        // call-depth budget (see `run_stack_bytes`); the analysis is
+        // borrowed into it, so a denied reservation can be retried
+        // with a fresh closure instead of aborting
         let backend = self.backend;
         let prog_args = self.prog_args.clone();
         let max_steps = self.max_steps.unwrap_or(ir_interp::MAX_STEPS);
         let max_depth = self.max_depth.unwrap_or(ir_interp::MAX_CALL_DEPTH);
-        let out = std::thread::Builder::new()
-            .stack_size(512 * 1024 * 1024)
-            .spawn(move || {
-                let print = |line: &str| {
-                    // a closed pipe (e.g. `ir run x.ir | head`) is not a
-                    // crash: stop printing and let the run finish
-                    use std::io::Write;
-                    let mut o = std::io::stdout();
-                    if writeln!(o, "{line}").is_err() {
-                        return;
-                    }
-                };
-                match backend {
-                    Backend::Tree => ir_interp::run_full(&analysis, file, &prog_args, max_steps, max_depth, print),
-                    Backend::Mir => {
-                        let mir = ir_mir::lower::lower_program(&analysis);
-                        // the forwarding closure only borrows `print`
-                        // (itself non-capturing), so it is Send and the
-                        // MIR runner can stream lines per line from its
-                        // interpreter thread
-                        let mut fwd = |l: &str| print(l);
-                        match ir_mir::interp::run_full(&mir, &analysis, &prog_args, max_steps, max_depth, &mut fwd) {
-                            ir_mir::interp::Outcome::Ok => ir_interp::Outcome::Ok,
-                            ir_mir::interp::Outcome::Panic(d) => ir_interp::Outcome::Panic(d),
-                            ir_mir::interp::Outcome::Exit(c) => ir_interp::Outcome::Exit(c),
+        let stack = run_stack_bytes(max_depth);
+        let run_t = std::time::Instant::now();
+        let out = std::thread::scope(|scope| {
+            // The kernel's heuristic overcommit can DENY the stack
+            // reservation while sibling `ir` processes hold their own
+            // sized stacks (EAGAIN from pthread_create) — the
+            // differential harnesses start tree/mir/native children
+            // side by side, so the pressure is transient: retry the
+            // reservation briefly before giving up with a clean CLI
+            // error (a bare Rust panic here surfaces to the harness
+            // as an empty driver stdout — no diagnostic at all).
+            let mut last = String::new();
+            for delay_ms in [0u64, 200, 800, 3000] {
+                if delay_ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                }
+                let builder = std::thread::Builder::new().stack_size(stack);
+                match builder.spawn_scoped(scope, || {
+                    let print = |line: &str| {
+                        // a closed pipe (e.g. `ir run x.ir | head`) is not a
+                        // crash: stop printing and let the run finish
+                        use std::io::Write;
+                        let mut o = std::io::stdout();
+                        if writeln!(o, "{line}").is_err() {
+                            return;
+                        }
+                    };
+                    match backend {
+                        Backend::Tree => ir_interp::run_full(&analysis, file, &prog_args, max_steps, max_depth, print),
+                        Backend::Mir => {
+                            let mir = ir_mir::lower::lower_program(&analysis);
+                            // the forwarding closure only borrows `print`
+                            // (itself non-capturing), so it is Send and the
+                            // MIR runner can stream lines per line from its
+                            // interpreter thread
+                            let mut fwd = |l: &str| print(l);
+                            match ir_mir::interp::run_full(&mir, &analysis, &prog_args, max_steps, max_depth, &mut fwd) {
+                                ir_mir::interp::Outcome::Ok => ir_interp::Outcome::Ok,
+                                ir_mir::interp::Outcome::Panic(d) => ir_interp::Outcome::Panic(d),
+                                ir_mir::interp::Outcome::Exit(c) => ir_interp::Outcome::Exit(c),
+                            }
                         }
                     }
+                }) {
+                    Ok(handle) => return Ok(handle.join().expect("runner thread panicked")),
+                    Err(e) => last = format!("{e}"),
                 }
-            })
-            .expect("spawn runner thread");
-        let run_t = std::time::Instant::now();
+            }
+            Err(format!(
+                "cannot reserve the {} MiB interpreter stack (last try: {last}); the system is out of memory — retry when it is less loaded",
+                stack / (1024 * 1024)
+            ))
+        });
+        let out = match out {
+            Ok(o) => o,
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                return ExitCode::FAILURE;
+            }
+        };
         // both backends report the same Outcome shape
-        match out.join().expect("runner thread") {
+        match out {
             ir_interp::Outcome::Ok => {
                 if self.time {
                     eprintln!("timing: run {run_t:?}... total {:?}", t0.elapsed());
@@ -690,4 +744,24 @@ enum FilePurpose {
     Run,
     /// Phase 5: native compilation via Cranelift + cc.
     Build,
+}
+
+#[cfg(test)]
+mod stack_tests {
+    use super::run_stack_bytes;
+
+    #[test]
+    fn sized_to_the_budget_with_a_deep_cap() {
+        // the default budget (512 levels) reserves 112 MiB — a 4.6x drop
+        // from the old blanket 512 MiB that the kernel's heuristic
+        // overcommit could DENY under sibling drivers' load (EAGAIN
+        // from pthread_create aborted the CLI as a bare panic with an
+        // empty stdout)
+        assert_eq!(run_stack_bytes(512), 112 * 1024 * 1024);
+        // raised budgets keep the historical headroom (the front
+        // end's own runs pass --max-depth 16384)
+        assert_eq!(run_stack_bytes(16384), 512 * 1024 * 1024);
+        // the floor covers the machinery even at a zero budget
+        assert_eq!(run_stack_bytes(0), 64 * 1024 * 1024);
+    }
 }

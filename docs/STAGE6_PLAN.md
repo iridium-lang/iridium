@@ -686,3 +686,35 @@ stop was triggered.
   normal move rules; both owning operands are statically moved-from
   after a fallback (either may be the selected one); copy types keep
   the copy rule.
+
+## (l) The port head's red CI run — the stack reservation, sized and retried
+
+The port commit's CI run failed; the local reproduction of the whole
+quick suite surfaced the same red once — `diff_4a_modules_battery`,
+a tree-tier `ir run` child with an EMPTY stdout. Root cause: the
+CLI's blanket 512 MiB interpreter-stack reservation, denied by the
+kernel's heuristic overcommit while sibling drivers held theirs
+(EAGAIN from pthread_create), aborted the child as a bare Rust panic
+(exit 101, the message on stderr, nothing on stdout) — the harness
+read the empty stdout as a battery failure. Two concurrent
+reservations cross the 4 GiB sandbox's ~2 GiB commit limit; the 7 GiB
+CI runner sits on the same cliff with the suite's children.
+
+The fix (main.rs): the run thread's stack is sized to the call-depth
+budget — 96 KiB per level + a 64 MiB floor, capped at the historical
+512 MiB (~61 KiB per level is measured on a debug-build `count`
+chain: 512 MiB held 8,000 levels, overflowed at 9,000); the default
+budget reserves 112 MiB, the 16384-budget self-runs keep 512 MiB. The
+spawn is scoped (`thread::scope` + `Builder::spawn_scoped`, ir-mir's
+own pattern) so the analysis is borrowed and a denied reservation is
+RETRIED (0/200/800/3000 ms; a moved closure cannot be retried — this
+is the reason for the restructure); a final failure is a clean CLI
+error, exit 1. The stage4 harness's empty-output panic now carries
+the child's exit code and stderr. Pins: the bin unit test for the
+formula, the tools.rs deep-recursion test (count(400) default,
+count(3000) raised — the pin that caught the first sizing attempt
+being 2x too small). Verified: the old-panic ulimit scenario runs
+green on the fixed binary; a hard denial retries then errors
+cleanly; f1/f0/stage5/tools/the bin tests and the full stage4 suite
+(30/30) green. The adoption commits on f1-adopt still wait on the
+re-pushed head going green on CI.

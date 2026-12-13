@@ -489,7 +489,10 @@ fn compare_one_tier(tag: &str, tier: &str, out: &RunOut, o_res: &RunOut, o_typ: 
     let (d_res, d_typ) = match split {
         Some(i) => (&out.stdout[..i], &out.stdout[i..]),
         None => panic!(
-            "{tag}: {tier} driver output has no types header:\n{}",
+            "{tag}: {tier} driver output has no types header:\n\
+             exit code: {}\n--stderr--\n{}\n--stdout--\n{}",
+            out.code,
+            &out.stderr[..out.stderr.len().min(4000)],
             &out.stdout[..out.stdout.len().min(2000)]
         ),
     };

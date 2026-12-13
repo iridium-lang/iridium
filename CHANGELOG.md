@@ -1,3 +1,49 @@
+## [Unreleased] — Stage 6, F1 (the port's CI follow-up): the run thread's stack is sized to the budget, and a denied reservation is retried instead of panicking
+
+The port head's CI run went red; the local reproduction of the whole
+quick suite surfaced exactly one red of its own — the classes of
+failure the batteries never show: a tree-tier `ir run` child of
+`diff_4a_modules_battery` dying with an EMPTY stdout ("modbat/simple:
+tree driver output has no types header") — only under the two-thread
+suite load, never in isolation, never in 25 direct hand-runs of the
+same invocation. Root cause, confirmed by forced reproduction
+(`ulimit -v` under the reservation): the CLI's run path reserved a
+blanket 512 MiB pthread stack per child, and the kernel's heuristic
+overcommit can DENY that reservation while sibling drivers hold
+theirs (EAGAIN from pthread_create) — the CLI then aborted as a bare
+Rust panic (exit 101, "spawn runner thread: Os { code: 11 }" on
+stderr where nobody looked, nothing on stdout). The harness read the
+empty stdout as a battery failure. Two of those reservations cross
+the ~2 GiB commit limit of the 4 GiB sandbox — and the 7 GiB CI
+runner sits on the same cliff edge with the suite's children.
+
+The fix, three layers: (1) the run thread's stack is now SIZED to
+the call-depth budget — 96 KiB per level (a 1.56x margin over the
+~61 KiB a call level actually costs in a debug build, measured: the
+old 512 MiB held 8,000 `count` levels and overflowed at 9,000) plus
+a 64 MiB floor, capped at the historical 512 MiB — so the default
+budget (512) reserves 112 MiB instead of 512 MiB, while the front
+end's own `--max-depth 16384` runs keep the full headroom. (2) The
+spawn moved to `thread::scope` + `Builder::spawn_scoped` (ir-mir's
+own pattern), so the analysis is BORROWED, not moved — a denied
+reservation is retried with a fresh closure (0/200/800/3000 ms; the
+pressure is transient, the sibling drivers release within seconds),
+and a final failure is a clean CLI error — "error: cannot reserve the
+N MiB interpreter stack ... retry when it is less loaded", exit 1 —
+never a bare panic with an empty stdout. (3) The stage4 harness's
+empty-output panic now prints the child's exit code and stderr too,
+so this failure class is diagnosable at first sight.
+
+Verified: the old-panic scenario (640 MiB of address space) now runs
+GREEN — the 112 MiB reservation fits where the 512 MiB one was
+denied; a hard denial retries then exits 1 with the clean error; the
+deep headroom still holds (count(3000) on a raised budget — the
+tools.rs pin); the formula pinned in the bin's unit test (512 →
+112 MiB, 16384 → 512 MiB, 0 → 64 MiB); f1 8/8, f0, stage5, tools
+5/5 and the full stage4 suite green on the fixed binary — the flake
+window (two default-budget children = 224 MiB of reservations vs
+~1 GiB before) sits ~3x below the sandbox's commit limit.
+
 ## [Unreleased] — Stage 6, F1 (the port): the .ir front end implements the fallback and the chain; the expected-red window never opened
 
 compiler/*.ir now implements what the Rust commit landed — and still
