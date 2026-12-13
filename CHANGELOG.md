@@ -1,3 +1,18 @@
+## [Unreleased] — Stage 6, F0 (the adoption): compiler/*.ir starts using the hygiene slice; the forbidden-syntax gate is deleted
+
+Three usage commits on `f0-adopt` (one per feature per the bootstrap
+protocol, each citing the port commit's green CI run): the 16
+crammed/split conditions re-formed as multi-line conditions with the
+boolean temps inlined (parser/analyze/ty/mir); lexer.ir's hand-rolled
+parse_int replaced by tonumber(s, base) at its three call sites (the
+\u{...} accumulator keeps digit_value — saturating, not
+from_str_radix parity); mir.ir's KA kind table renamed to A, the
+natural alias the pre-F0 truncation forced away. scripts/f0-forbidden.sh
+deleted (never wired into ci.yml). stage2.c: 10,245,567 ->
+10,236,629 bytes (-0.087%). The fixpoint re-verified locally AND on
+CI (the 25a99d7 run's bootstrap job: fixpoint, strict gate, corpus
+agreement green).
+
 ## [Unreleased] — Stage 6, F0 (the port): the .ir front end implements the hygiene slice; the expected-red window closes
 
 compiler/*.ir now implements what the Rust commits landed — and

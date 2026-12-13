@@ -3039,3 +3039,53 @@ locals are renamed now, and that is expected), the corpus agreement
 over the enlarged 36-case corpus, the strict per-case pass, the
 quick-tests workspace suite, and the seed self-sufficiency step.
 The f0-forbidden gate needs the user's one ci.yml line to run on CI.
+
+
+## Stage 6 F0: the adoption — compiler/*.ir starts using F0, the gate dies, the fixpoint holds
+
+Three usage commits on `f0-adopt` (created from `f0-work`'s d7ff041 —
+the user restructured the repo to the repo root on GitHub in between;
+the local sandbox had recycled again, so the branch was re-fetched
+from the remote, the only source of truth), one per feature, each
+citing the port commit's green CI run in its message:
+
+- **F0-1** (`a203d00`): the 16 crammed/split conditions re-formed
+  as multi-line conditions (the temps inlined); the gate
+  scripts/f0-forbidden.sh deleted in the same commit.
+- **F0-2** (`4e816c7`): parse_int and I64_MAX deleted; the three
+  integer-literal paths through tonumber(text, base); the \u{...}
+  accumulator keeps digit_value on purpose.
+- **F0-3** (`25a99d7`): mir.ir's KA -> A (109 references), cgen.ir's
+  comment updated.
+- The record commit (this one): docs + the measurements.
+
+**What to watch on CI for these heads** (every push runs the five
+jobs): the `bootstrap` job FIRST — the stage5f fixpoint
+(stage2.c == stage3.c on the NEW bytes — they move, that is expected),
+the strict -Wall -Wextra -Werror -pedantic pass over the compiler's
+own C, the corpus agreement, and the seed self-sufficiency step; then
+`quick-tests` (the longest — it runs stage5f's ungated bootstrap
+again plus the workspace suite). `build` and `stage5-runtime` cover
+the untouched Rust side. At the time of this commit: bootstrap, build
+and stage5-runtime were GREEN on 25a99d7's run; quick-tests was
+still in progress.
+
+**Verified locally per head**: cargo build, cargo test --no-run, and
+stage4_milestone (6/6, ~372 s) on all three; the third head also the
+full local stage5f (2/2, 295 s — the fixpoint green; its
+stage2-driver.c byte-identical to the CI artifact's). The one-shot
+fast gate before each commit: `ir check` on the edited module (the
+Rust oracle accepts the adopted source in seconds — the
+10-minute-per-call sandbox ceiling forced commit-then-battery
+ordering for commits 2 and 3; the battery followed within minutes
+and any failure would have been reverted immediately).
+
+**The numbers**: numstat per file and the stage2.c delta are in
+STAGE6_PLAN (j) — 170 insertions / 189 deletions net of
+re-formatting churn; stage2.c 10,245,567 -> 10,236,629 bytes
+(-0.087%), 363,775 -> 363,467 lines. The workaround payload gone:
+parse_int + I64_MAX + nine boolean temps + the 36-line gate
+(~70 lines).
+
+Zips per push point: iridium-f0-adopt-1/2/3.zip in the download dir,
+plus this record's iridium-f0-adopt-4.zip.

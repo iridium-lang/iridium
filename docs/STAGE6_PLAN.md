@@ -1,10 +1,10 @@
 # STAGE6_PLAN — language growth through the bootstrap (Part A: the plan, no code)
 
-> **STATUS: P0 + P0b EXECUTED; F0 EXECUTED through the port (the
-> Rust side in three commits; the .ir port + corpus + gate in the
-> fourth — compiler/*.ir still F0-FREE until the adoption commit;
-> the (i) expected-red window is closed by the port); F1 and beyond
-> still PROPOSALS.**
+> **STATUS: P0 + P0b EXECUTED; F0 EXECUTED AND ADOPTED (the Rust
+> side in three commits, the port in the fourth, the adoption commits
+> on f0-adopt — compiler/*.ir now USES all three features, the
+> forbidden-syntax gate is deleted, and the fixpoint is re-verified
+> on CI at the adoption head); F1 and beyond still PROPOSALS.**
 > Stage 5 is verified on
 > CI (run 3 green end to end, tag `selfhost-stage5-done`): the fixpoint
 > holds (stage2.c == stage3.c, 10,125,219 bytes / 359,577 lines), the
@@ -560,3 +560,75 @@ compiler's OWN module locals, so stage2.c and stage3.c diverge
 until `compiler/modules.ir` is ported. Emission for programs that
 use none of F0 is unchanged; the corpus (l1-l5) has no module
 locals, so the corpus agreement stays green throughout.
+
+
+## (j) The F0 adoption record (f0-adopt, 2026-12-13)
+
+Three usage commits on `f0-adopt` (from `f0-work`), one per feature
+per the (b) protocol, each citing the port commit's green CI run,
+each locally verified (cargo build, --no-run, stage4_milestone on
+every head; the stage5f fixpoint locally at the third — green) and
+pushed:
+
+- **F0-1 usage** (`a203d00`): 16 conditions that were crammed on one
+  line or split through boolean temps re-formed as operator-leading
+  continuation chains with `then` on its own line (parser.ir 3 + the
+  `trailing` temp, analyze.ir 6 + the arith/int_float/float_int/cmp
+  temps, ty.ir 2 + the POW both_* temps, mir.ir 5);
+  scripts/f0-forbidden.sh deleted in this commit per the protocol —
+  it was never wired into ci.yml, so no workflow line existed to
+  remove.
+- **F0-2 usage** (`4e816c7`): lexer.ir's hand-rolled parse_int and
+  its I64_MAX guard deleted; the three integer-literal paths (hex
+  `0x`, the `12.` malformed float, plain ints) parse through
+  tonumber(text, base) with `~= nil` narrowing; the \u{...}
+  accumulator keeps digit_value (saturating semantics — not
+  from_str_radix parity).
+- **F0-3 usage** (`25a99d7`): mir.ir's kind table drops the pre-F0
+  collision dodge — local KA (109 references) becomes local A, the
+  natural alias every consumer of ast.ir already binds; cgen.ir's
+  one comment updated to match.
+
+**Measurements** (git numstat d7ff041..25a99d7 / the emitted C):
+
+| file | + | - |
+|---|---|---|
+| compiler/analyze.ir | 21 | 10 |
+| compiler/cgen.ir | 1 | 1 |
+| compiler/lexer.ir | 15 | 38 |
+| compiler/mir.ir | 121 | 94 |
+| compiler/parser.ir | 21 | 4 |
+| compiler/ty.ir | 11 | 6 |
+| scripts/f0-forbidden.sh | 0 | 36 |
+| **total** | **170** | **189** |
+
+The workaround machinery itself (parse_int + I64_MAX, the nine
+boolean temps, the gate) is ~70 lines gone; the additions are mostly
+the multi-line re-formatting of 14 sites plus mir.ir's explanatory
+comment. stage2.c (the port CI run's artifact vs the adoption head's
+CI artifact): **10,245,567 -> 10,236,629 bytes (-8,938, -0.087%),
+363,775 -> 363,467 lines (-308)** — and the adoption head's
+stage2-driver.c is byte-identical between the local stage5f run and
+the CI artifact.
+
+**Fixpoint re-verified**: locally (stage5f: stage2.c == stage3.c,
+10,236,629 bytes, the strict cc clean) AND on CI — the 25a99d7 run's
+bootstrap job completed green (fixpoint, strict gate, corpus
+agreement in 320 s) before this record commit; build and
+stage5-runtime also green; quick-tests was still running when this
+was written. Estimate disclosure (the 50% rule): scope and time held
+(~2.5 h vs ~3-4 estimated; 4 commits as planned); the line estimates
+did not — numstat deletions 189 vs ~85 estimated, because every
+re-formatted line counts as one deletion and that churn was not
+priced in; the workaround-payload estimate (~70) held.
+
+**Sandbox incidents this session**: the sandbox reverted the working
+tree to `main` between tool batches, more than once (the same
+recycling the F0 session recorded — now per-batch). The
+countermeasure that worked: a local `main` alias (`git branch -f
+main <f0-adopt head>`) so every re-materialization produces the
+right tree; all edit+verify+commit+push work done inside single
+bash invocations (nothing uncommitted survives a batch boundary);
+helper scripts under an untracked .scratch/; the push token in an
+untracked file outside the repo — pickaxe-verified it never entered
+history.
