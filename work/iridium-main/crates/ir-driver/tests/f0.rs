@@ -1,0 +1,202 @@
+//! F0 integration tests — the hygiene slice, end to end.
+//!
+//! F0-2 owns this file: `tonumber(s, base)` (SPEC §2.4's base form)
+//! through tree, MIR and native. One program prints a battery of
+//! base-form cases (the parse edges, the nil paths, the 1-arg
+//! regression pins); the three tiers must agree byte for byte AND
+//! match the hand-computed expected output. The analyzer typing and
+//! the 2-arg native entry (`irrt_tonumber2`, selected only when argc
+//! is 2) are exercised by the same run: a mistyped case would fail
+//! `ir check`, a wrong entry would diverge from the interpreters.
+//!
+//! Local verification policy (the standing rule): the three-tier
+//! agreement here is the F0-2 Rust-commit test; the .ir front end's
+//! tonumbe-base port is pinned later by the corpus (l6-* cases in the
+//! port commit), and rt/runtime.c's `irrt_tonumber2` — unreachable
+//! from `ir build`, which links the Rust ir-rt — is pinned by the
+//! same corpus through the cc leg.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn ir_binary() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_ir"))
+}
+
+/// Unique scratch dir per test, removed on success.
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new(tag: &str) -> Dir {
+        let p = std::env::temp_dir().join(format!(
+            "irr_f0_{}_{}",
+            tag,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        Dir(p)
+    }
+    fn write(&self, name: &str, content: &str) {
+        std::fs::write(self.0.join(name), content).unwrap();
+    }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct RunOut {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+fn run(cmd: &mut Command) -> RunOut {
+    let out = cmd.output().expect("spawn");
+    RunOut {
+        code: out.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    }
+}
+
+fn run_ir(dir: &Path, args: &[&str]) -> RunOut {
+    let mut c = Command::new(ir_binary());
+    c.args(args).current_dir(dir).env("NO_COLOR", "1");
+    run(&mut c)
+}
+
+/// `ir run` on the tree interpreter.
+fn run_tree(dir: &Path, src: &str) -> RunOut {
+    run_ir(dir, &["run", src])
+}
+
+/// `ir run --backend=mir`.
+fn run_mir(dir: &Path, src: &str) -> RunOut {
+    run_ir(dir, &["run", src, "--backend=mir"])
+}
+
+/// `ir build` + run the exe.
+fn run_native(dir: &Path, src: &str) -> RunOut {
+    let out_name = format!("f0_native_{}", src.replace('.', "_"));
+    let build = run_ir(dir, &["build", src, &format!("--out={out_name}")]);
+    assert!(
+        build.code == 0,
+        "ir build failed for {src}:\n{}{}",
+        build.stdout,
+        build.stderr
+    );
+    let exe = dir.join(&out_name);
+    let mut c = Command::new(&exe);
+    c.current_dir(dir).env("NO_COLOR", "1");
+    let out = run(&mut c);
+    let _ = std::fs::remove_file(&exe);
+    out
+}
+
+/// The tonumber battery: every base-form edge plus the 1-arg
+/// regression pins, one print per line.
+const PROGRAM: &str = r#"-- tonumber(s, base) — the F0 base form (SPEC 2.4)
+-- every case prints one line; nil paths print "nil"
+print(tonumber("42", 10))
+print(tonumber("ff", 16))
+print(tonumber("FF", 16))
+print(tonumber("777", 8))
+print(tonumber("1010", 2))
+print(tonumber("z", 36))
+print(tonumber("zZ", 36))
+print(tonumber("+42", 10))
+print(tonumber("-42", 10))
+print(tonumber("-9223372036854775808", 10))
+print(tonumber("9223372036854775807", 10))
+print(tonumber("+9223372036854775808", 10))
+print(tonumber("9223372036854775808", 10))
+print(tonumber("-9223372036854775809", 10))
+print(tonumber("2", 2))
+print(tonumber(" 1", 10))
+print(tonumber("1 ", 10))
+print(tonumber("", 10))
+print(tonumber("-", 10))
+print(tonumber("0x10", 16))
+print(tonumber("1_0", 10))
+print(tonumber("1.5", 10))
+print(tonumber("hello", 36))
+print(tonumber("42", "10"))
+print(tonumber(42, 10))
+print(tonumber("1", 1))
+print(tonumber("1", 37))
+print(tonumber("1", 0))
+print(tonumber("1", -10))
+-- the 1-arg form is unchanged (F0 must not move it)
+print(tonumber("42"))
+print(tonumber(42))
+print(tonumber("  7 ") == 7.0)
+print(tonumber("nope") == nil)
+print(tonumber(true) == nil)
+-- the base form's result is int?: narrowing keeps int arithmetic
+local v = tonumber("21", 10)
+if v ~= nil then
+    print(v * 2)
+end
+"#;
+
+/// The expected output, hand-computed from the from_str_radix
+/// grammar (the shared parse_int_radix parity battery pins the
+/// parse itself in ir-hir's stdexec tests).
+const EXPECTED: &str = "\
+42
+255
+255
+511
+10
+35
+1295
+42
+-42
+-9223372036854775808
+9223372036854775807
+nil
+nil
+nil
+nil
+nil
+nil
+nil
+nil
+nil
+nil
+nil
+29234652
+nil
+nil
+nil
+nil
+nil
+nil
+42.0
+42
+true
+true
+true
+42
+";
+
+#[test]
+fn tonumber_base_form_three_tiers() {
+    let dir = Dir::new("tonumber2");
+    dir.write("prog.ir", PROGRAM);
+    let tree = run_tree(dir.path(), "prog.ir");
+    let mir = run_mir(dir.path(), "prog.ir");
+    let native = run_native(dir.path(), "prog.ir");
+    for (tier, out) in [("tree", &tree), ("mir", &mir), ("native", &native)] {
+        assert_eq!(out.code, 0, "{tier} failed:\n{}{}", out.stdout, out.stderr);
+        assert_eq!(out.stdout, EXPECTED, "{tier} output mismatch");
+        assert!(out.stderr.is_empty(), "{tier} stderr: {}", out.stderr);
+    }
+}

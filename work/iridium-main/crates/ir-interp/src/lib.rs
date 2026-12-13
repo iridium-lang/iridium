@@ -1306,6 +1306,25 @@ impl<'a, 'p> Vm<'a, 'p> {
             }
             Builtin::ToNumber => {
                 let v = argv.first().cloned().unwrap_or(Value::Nil);
+                if argv.len() == 2 {
+                    // F0 (SPEC §2.4): the base form. Strings only;
+                    // non-int/invalid base or any parse failure is
+                    // nil. The shared parse (from_str_radix parity)
+                    // lives in ir-hir's stdexec.
+                    let base = match argv.get(1) {
+                        Some(Value::Int(b)) => *b,
+                        _ => return Ok(Value::Nil),
+                    };
+                    return match v {
+                        Value::Str(s) => {
+                            match ir_hir::stdexec::parse_int_radix(&s, base) {
+                                Some(i) => Ok(Value::Int(i)),
+                                None => Ok(Value::Nil),
+                            }
+                        }
+                        _ => Ok(Value::Nil),
+                    };
+                }
                 match v {
                     Value::Int(i) => Ok(Value::Int(i)),
                     Value::Float(f) => Ok(Value::Float(f)),

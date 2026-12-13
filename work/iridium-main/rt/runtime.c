@@ -2872,6 +2872,83 @@ void irrt_tonumber(const Val *v, Val *out) {
     *out = rt_val_nil();
 }
 
+/* rt_parse_i64_radix: Rust's i64::from_str_radix grammar — the same
+ * parse the shared parse_int_radix (ir-hir's stdexec) delegates to,
+ * mirrored here byte for byte. NO trim, no "0x" prefix: an optional
+ * '+'/'-' sign, then one or more case-folded alphanumeric digits
+ * valid in base, and nothing else. Overflow is a parse failure,
+ * including the i64::MIN edge: "-9223372036854775808" parses,
+ * "+9223372036854775808" does not. The caller validates 2..=36. */
+static bool rt_parse_i64_radix(const char *s, size_t len, int base, int64_t *out) {
+    size_t i = 0;
+    bool neg = false;
+    if (i < len && (s[i] == '+' || s[i] == '-')) {
+        neg = (s[i] == '-');
+        i++;
+    }
+    if (i == len) {
+        return false; /* empty or sign only */
+    }
+    uint64_t acc = 0;
+    for (; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        int d;
+        if (c >= '0' && c <= '9') {
+            d = (int)(c - '0');
+        } else if (c >= 'a' && c <= 'z') {
+            d = (int)(c - 'a') + 10;
+        } else if (c >= 'A' && c <= 'Z') {
+            d = (int)(c - 'A') + 10;
+        } else {
+            return false;
+        }
+        if (d >= base) {
+            return false;
+        }
+        if (acc > (UINT64_MAX - (uint64_t)d) / (uint64_t)base) {
+            return false; /* acc * base + d would wrap u64 */
+        }
+        acc = acc * (uint64_t)base + (uint64_t)d;
+    }
+    if (!neg) {
+        if (acc > (uint64_t)INT64_MAX) {
+            return false;
+        }
+        *out = (int64_t)acc;
+    } else {
+        if (acc > (uint64_t)INT64_MAX + 1u) {
+            return false;
+        }
+        /* two's-complement negation through unsigned arithmetic so
+         * acc == 2^63 lands exactly on INT64_MIN (gcc's defined
+         * uint64->int64 conversion), never as a signed overflow */
+        *out = (int64_t)(0u - acc);
+    }
+    return true;
+}
+
+/* tonumber(s, base) (F0, SPEC 2.4): the base form. Strings only — a
+ * non-string first argument, a non-int base, a base outside 2..=36,
+ * or a parse failure is nil. The result is int?, true on every path,
+ * on every tier (the Rust twin is ir-rt's irrt_tonumber2, which
+ * calls the shared parse_int_radix). */
+void irrt_tonumber2(const Val *v, const Val *base, Val *out) {
+    if (v->tag == IRR_TAG_STR && base->tag == IRR_TAG_INT) {
+        int64_t b = (int64_t)base->payload;
+        if (b >= 2 && b <= 36) {
+            IrStr *p = (IrStr *)(uintptr_t)v->payload;
+            int64_t n;
+            if (rt_parse_i64_radix(rt_str_bytes(p), p->len, (int)b, &n)) {
+                *out = rt_val_nil();
+                out->tag = IRR_TAG_INT;
+                memcpy(&out->payload, &n, 8);
+                return;
+            }
+        }
+    }
+    *out = rt_val_nil();
+}
+
 void irrt_typeof(const Val *v, Val *out) {
     const char *name = (v->tag == IRR_TAG_MOVED) ? "moved" : rt_type_name(v);
     IrStr *p = rt_str_new(name, strlen(name));

@@ -187,7 +187,7 @@ enum Rt {
     Not, Truthy, Len, Neg,
     Index, SetIndex, GetField, SetField,
     ArrayNew, RecordNew, DeepCopy,
-    Print, ToString, ToNumber, TypeOf, Ipairs,
+    Print, ToString, ToNumber, ToNumber2, TypeOf, Ipairs,
     StdCall,
     // chunk-global store (Phase 8)
     GAlloc, GGet, GSet,
@@ -249,6 +249,7 @@ impl Rt {
             Rt::Print => "irrt_print",
             Rt::ToString => "irrt_tostring",
             Rt::ToNumber => "irrt_tonumber",
+            Rt::ToNumber2 => "irrt_tonumber2",
             Rt::TypeOf => "irrt_typeof",
             Rt::Ipairs => "irrt_ipairs",
             Rt::StdCall => "irrt_std",
@@ -314,6 +315,8 @@ impl Rt {
             Rt::DeepCopy => v(vec![ptr, ptr, I32], vec![]),
             Rt::Print => v(vec![ptr, I64], vec![]),
             Rt::ToString | Rt::ToNumber | Rt::TypeOf => v(vec![ptr, ptr], vec![]),
+            // tonumber(s, base): (v, base, out) — all pointer ABI
+            Rt::ToNumber2 => v(vec![ptr, ptr, ptr], vec![]),
             Rt::Ipairs => v(vec![ptr, ptr, I32], vec![]),
             Rt::StdCall => v(vec![I32, ptr, I64, ptr, I32], vec![]),
             // globals store: galloc(n); gget(i, out, site); gset(i, v)
@@ -1329,8 +1332,19 @@ fn emit_call<M: Module>(
             }
             Builtin::ToNumber => {
                 let out = scratch_addr(ctx, b, 101);
-                let f = ctx.rt_ref(b, Rt::ToNumber);
-                b.ins().call(f, &[buf, out]);
+                if n == 2 {
+                    // F0: the 2-arg entry is selected ONLY when argc
+                    // is 2 — argv[1] (the base Val, 16-byte stride)
+                    // rides along as the second pointer. 1-arg calls
+                    // keep emitting the unchanged irrt_tonumber.
+                    let off = b.ins().iconst(types::I64, 16);
+                    let base = b.ins().iadd(buf, off);
+                    let f = ctx.rt_ref(b, Rt::ToNumber2);
+                    b.ins().call(f, &[buf, base, out]);
+                } else {
+                    let f = ctx.rt_ref(b, Rt::ToNumber);
+                    b.ins().call(f, &[buf, out]);
+                }
                 ctx.write_place(b, place, out);
             }
             Builtin::TypeOf => {

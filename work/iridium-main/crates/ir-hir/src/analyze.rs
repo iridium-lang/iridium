@@ -2040,22 +2040,42 @@ fn check_builtin_call(cx: &mut Cx, b: Builtin, args: &[a::Expr], span: Span, nam
             Ty::Str
         }
         Builtin::ToNumber => {
-            if args.len() != 1 {
-                arity_err(cx, "tonumber", 1, args.len(), span);
-            }
-            // Runtime is identity on numbers: int stays int, float
-            // stays float. Strings parse to a float (SPEC §2.4), so
-            // the declared type is true on every path. The return is
-            // refined by the argument type; anything but a known
-            // number type yields float?.
-            let t = args
-                .first()
-                .and_then(|a| cx.expr_ty(a))
-                .unwrap_or(Ty::Unknown);
-            match t {
-                Ty::Int => Ty::Opt(Box::new(Ty::Int)),
-                Ty::Float => Ty::Opt(Box::new(Ty::Float)),
-                _ => Ty::Opt(Box::new(Ty::Float)),
+            match args.len() {
+                1 => {
+                    // Runtime is identity on numbers: int stays int,
+                    // float stays float. Strings parse to a float
+                    // (SPEC §2.4), so the declared type is true on
+                    // every path. The return is refined by the
+                    // argument type; anything but a known number type
+                    // yields float?.
+                    let t = cx.expr_ty(&args[0]).unwrap_or(Ty::Unknown);
+                    match t {
+                        Ty::Int => Ty::Opt(Box::new(Ty::Int)),
+                        Ty::Float => Ty::Opt(Box::new(Ty::Float)),
+                        _ => Ty::Opt(Box::new(Ty::Float)),
+                    }
+                }
+                2 => {
+                    // F0 (SPEC §2.4): tonumber(s, base) — the base
+                    // form is int? on every path. Strings only: any
+                    // other first argument, a non-int base, a base
+                    // outside 2..=36, or a parse failure is nil at
+                    // runtime (errors are values here, not checks).
+                    Ty::Opt(Box::new(Ty::Int))
+                }
+                got => {
+                    // 0 or 3+: the fixed arity of both forms is 1-2
+                    let d = Diagnostic::error(
+                        code::WRONG_ARG_TYPE,
+                        format!(
+                            "`tonumber` takes 1 or 2 arguments, but {got} {} given",
+                            if got == 1 { "was" } else { "were" }
+                        ),
+                        span,
+                    );
+                    cx.err(d);
+                    Ty::Opt(Box::new(Ty::Float))
+                }
             }
         }
         Builtin::Copy => {

@@ -212,6 +212,7 @@ void irrt_deep_copy(const Val *v, Val *out, uint32_t site);
 void irrt_print(Val *items, size_t n); /* consumes the argument refs */
 void irrt_tostring(const Val *v, Val *out);
 void irrt_tonumber(const Val *v, Val *out);
+void irrt_tonumber2(const Val *v, const Val *base, Val *out);
 void irrt_typeof(const Val *v, Val *out);
 void irrt_ipairs(const Val *v, Val *out, uint32_t site);
 

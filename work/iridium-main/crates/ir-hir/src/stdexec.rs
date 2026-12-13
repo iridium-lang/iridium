@@ -52,6 +52,25 @@ pub fn fmt_float(f: f64) -> String {
     }
 }
 
+/// `tonumber(s, base)` (F0, SPEC §2.4): parse `s` as a base-`base`
+/// integer with EXACTLY `i64::from_str_radix`'s grammar — an
+/// optional `+`/`-` sign, then one or more digits `0-9`/`a-z`/`A-Z`
+/// (case-folded), and nothing else (no whitespace trim, no `0x`
+/// prefix). Returns `None` on every parse error: empty or sign-only
+/// input, a stray character, and overflow — including the `i64::MIN`
+/// edge (`-9223372036854775808` parses; `+9223372036854775808`
+/// overflows). A `base` outside `2..=36` is `None` too
+/// (`from_str_radix` panics there; the language returns nil instead
+/// of panicking). One shared implementation, used by the tree
+/// interpreter, the MIR interpreter and `ir-rt`'s `irrt_tonumber2` —
+/// `rt/runtime.c`'s `rt_parse_i64_radix` mirrors it byte for byte.
+pub fn parse_int_radix(s: &str, base: i64) -> Option<i64> {
+    if !(2..=36).contains(&base) {
+        return None;
+    }
+    i64::from_str_radix(s, base as u32).ok()
+}
+
 /// `{}`-slot formatting (SPEC §13 `string.format`): every `{}` is
 /// replaced by the next argument's display form; `{{`/`}}` escape.
 pub fn format_slots(fmt: &str, args: &[String]) -> Result<String, String> {
@@ -574,5 +593,92 @@ pub fn next_random(span: u64) -> u64 {
     } else {
         // scale without modulo bias for small spans
         ((r >> 11) as f64 / (1u64 << 53) as f64 * span as f64) as u64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_int_radix;
+
+    /// Parity with the real `i64::from_str_radix` over a battery of
+    /// shapes x radixes: the shared helper may never disagree with
+    /// the std implementation it documents (F0's tonumber base form
+    /// is pinned to it on every tier).
+    #[test]
+    fn parse_int_radix_matches_from_str_radix() {
+        let inputs = [
+            "",
+            "+",
+            "-",
+            "0",
+            "1",
+            "+1",
+            "-1",
+            "10",
+            "111",
+            "ff",
+            "FF",
+            "fF",
+            "zZ",
+            "z",
+            " 1",
+            "1 ",
+            "1\t",
+            "0x10",
+            "x10",
+            "1_000",
+            "9223372036854775807",
+            "+9223372036854775807",
+            "-9223372036854775807",
+            "9223372036854775808",
+            "+9223372036854775808",
+            "-9223372036854775808",
+            "9223372036854775809",
+            "-9223372036854775809",
+            "18446744073709551615",
+            "-18446744073709551616",
+            "007",
+            "-007",
+            "++1",
+            "--1",
+            "+-1",
+            "1a",
+            "a1",
+            "123456789abcdefABCDEF",
+            "1000000000000000000000000",
+            "ー1",             // non-ASCII: a char from_str_radix rejects
+            "1ー",
+        ];
+        for base in 2..=36 {
+            for s in &inputs {
+                let want = i64::from_str_radix(s, base).ok();
+                let got = parse_int_radix(s, base as i64);
+                assert_eq!(
+                    got, want,
+                    "parse_int_radix({s:?}, {base}) disagreed with i64::from_str_radix"
+                );
+            }
+        }
+    }
+
+    /// The documented edges, pinned by name (the battery above covers
+    /// them positionally; these make failures self-explaining).
+    #[test]
+    fn parse_int_radix_edges() {
+        assert_eq!(parse_int_radix("-9223372036854775808", 10), Some(i64::MIN));
+        assert_eq!(parse_int_radix("9223372036854775807", 10), Some(i64::MAX));
+        assert_eq!(parse_int_radix("+9223372036854775808", 10), None);
+        assert_eq!(parse_int_radix("ff", 16), Some(255));
+        assert_eq!(parse_int_radix("FF", 16), Some(255));
+        assert_eq!(parse_int_radix("777", 8), Some(511));
+        assert_eq!(parse_int_radix("1010", 2), Some(10));
+        assert_eq!(parse_int_radix("2", 2), None);
+        assert_eq!(parse_int_radix(" 1", 10), None, "no whitespace trim");
+        assert_eq!(parse_int_radix("1 ", 10), None, "no whitespace trim");
+        // radix range: from_str_radix PANICS outside 2..=36; the
+        // language returns nil instead
+        for bad in [0, 1, -2, 37, 64, i64::MIN, i64::MAX] {
+            assert_eq!(parse_int_radix("1", bad), None, "base {bad} must be nil");
+        }
     }
 }

@@ -1508,6 +1508,30 @@ pub extern "C" fn irrt_tonumber(v: *const Val, out: *mut Val) {
     }
 }
 
+/// tonumber(s, base) (F0, SPEC §2.4): the base form. Strings only —
+/// a non-string first argument, a non-int base, a base outside
+/// 2..=36, or a parse failure is nil. The parse itself is the shared
+/// `ir_hir::stdexec::parse_int_radix` (from_str_radix parity,
+/// i64::MIN edge included); the result is int?, true on every path.
+#[no_mangle]
+pub extern "C" fn irrt_tonumber2(v: *const Val, base: *const Val, out: *mut Val) {
+    unsafe {
+        let v = *v;
+        let base = *base;
+        *out = {
+    if v.tag == TAG_STR && base.tag == TAG_INT {
+        let s = str_ref(v.str_ptr());
+        match ir_hir::stdexec::parse_int_radix(s, base.as_int()) {
+            Some(i) => Val::int(i),
+            None => Val::nil(),
+        }
+    } else {
+        Val::nil()
+    }
+        };
+    }
+}
+
 /// type_of(x) — "moved value"→"moved", matching the interpreter's
 /// type_name table.
 #[no_mangle]
