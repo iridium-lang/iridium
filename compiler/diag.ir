@@ -260,14 +260,12 @@ function sort_entries(entries)
         while j >= 2 do
             local a = entries[j - 1]
             local b = entries[j]
-            if a ~= nil then
-                if b ~= nil then
-                    if entry_less(b, a) then
-                        entries[j - 1] = b
-                        entries[j] = a
-                    else
-                        break
-                    end
+            if a ~= nil and b ~= nil then
+                if entry_less(b, a) then
+                    entries[j - 1] = b
+                    entries[j] = a
+                else
+                    break
                 end
             end
             j -= 1

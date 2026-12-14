@@ -262,10 +262,8 @@ function smap_load(sm, name: string, src: string): int
     local n = #sm.names
     while i <= n do
         local nm = sm.names[i]
-        if nm ~= nil then
-            if nm == name then
-                return i - 1
-            end
+        if nm ~= nil and nm == name then
+            return i - 1
         end
         i += 1
     end
@@ -286,30 +284,20 @@ end
 function smap_get(sm, id: int)
     if id >= 0 and id < #sm.names then
         local n = sm.names[id + 1]
-        if n ~= nil then
-            local s = sm.srcs[id + 1]
-            if s ~= nil then
-                local c = sm.cps_list[id + 1]
-                if c ~= nil then
-                    local bs = sm.byte_starts_list[id + 1]
-                    if bs ~= nil then
-                        local cs = sm.cp_starts_list[id + 1]
-                        if cs ~= nil then
-                            local nb = sm.nbytes_list[id + 1]
-                            if nb ~= nil then
-                                return {
-                                    name = n,
-                                    src = s,
-                                    cps = c,
-                                    byte_starts = bs,
-                                    cp_starts = cs,
-                                    nbytes = nb,
-                                }
-                            end
-                        end
-                    end
-                end
-            end
+        local s = sm.srcs[id + 1]
+        local c = sm.cps_list[id + 1]
+        local bs = sm.byte_starts_list[id + 1]
+        local cs = sm.cp_starts_list[id + 1]
+        local nb = sm.nbytes_list[id + 1]
+        if n ~= nil and s ~= nil and c ~= nil and bs ~= nil and cs ~= nil and nb ~= nil then
+            return {
+                name = n,
+                src = s,
+                cps = c,
+                byte_starts = bs,
+                cp_starts = cs,
+                nbytes = nb,
+            }
         end
     end
     return nil

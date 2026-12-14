@@ -259,10 +259,8 @@ function strip_us(s: string): string
     local n = #s
     while k <= n do
         local c = string.byte(s, k)
-        if c ~= nil then
-            if c ~= 95 then
-                out ..= string.sub(s, k, k)
-            end
+        if c ~= nil and c ~= 95 then
+            out ..= string.sub(s, k, k)
         end
         k += 1
     end
@@ -389,10 +387,8 @@ function tokenize(file: int, src: string)
             local keep = false
             if m >= 2 then
                 local prev = lx.kinds[m - 1]
-                if prev ~= nil then
-                    if prev ~= T.NEWLINE then
-                        keep = true
-                    end
+                if prev ~= nil and prev ~= T.NEWLINE then
+                    keep = true
                 end
             end
             if not keep then
@@ -1112,10 +1108,8 @@ function lex_unicode_escape(lx, j: int): string
     local n = #hex
     while k <= n do
         local c = string.byte(hex, k)
-        if c ~= nil then
-            if v <= 1114111 then
-                v = v * 16 + digit_value(c)
-            end
+        if c ~= nil and v <= 1114111 then
+            v = v * 16 + digit_value(c)
         end
         k += 1
     end

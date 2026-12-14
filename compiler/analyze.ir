@@ -2315,10 +2315,8 @@ function stmt_unconditionally_exits(an, p, s: int)
         local e = P.child_a(p, s)
         if P.kind_of(p, e) == A.CALL then
             local res = rt_get_node(an, p, P.child_a(p, e))
-            if res ~= nil then
-                if res.k == RK_STD and res.a == an.std_os_exit then
-                    return true
-                end
+            if res ~= nil and res.k == RK_STD and res.a == an.std_os_exit then
+                return true
             end
         end
     end
@@ -2638,10 +2636,8 @@ function check_iterfor_body(an, p, names_head: int, iter_call: int, body: int)
         while vn ~= 0 do
             if j > 0 then
                 local res = lookup(an, P.name_text(p, vn))
-                if res ~= nil then
-                    if res.k == RK_LOCAL or res.k == RK_GLOBAL then
-                        nf_add(fr, res.k, res_row_of(res), elem)
-                    end
+                if res ~= nil and (res.k == RK_LOCAL or res.k == RK_GLOBAL) then
+                    nf_add(fr, res.k, res_row_of(res), elem)
                 end
             end
             j += 1
@@ -4194,13 +4190,11 @@ function walk_calls_expr(an, p, e: int)
         if k2 == A.VAR then
             local nm = P.child_a(p, func)
             local res = lookup(an, P.name_text(p, nm))
-            if res ~= nil then
-                if res.k == RK_NSFN then
-                    if res.s == "" then
-                        fid = res.a
-                    else
-                        fid = find_ns_func(an, ns_of(res.s), method_of(res.s))
-                    end
+            if res ~= nil and res.k == RK_NSFN then
+                if res.s == "" then
+                    fid = res.a
+                else
+                    fid = find_ns_func(an, ns_of(res.s), method_of(res.s))
                 end
             end
         elseif k2 == A.FIELD then
@@ -4666,10 +4660,8 @@ function mark_or_moves(an, p, e: int)
     elseif k == A.VAR then
         local nm = P.child_a(p, e)
         local res = lookup(an, P.name_text(p, nm))
-        if res ~= nil then
-            if res_is_owning(an, res) then
-                mark_moved(an, P.name_text(p, nm), P.file_of(p, nm), P.lo_of(p, nm), P.hi_of(p, nm))
-            end
+        if res ~= nil and res_is_owning(an, res) then
+            mark_moved(an, P.name_text(p, nm), P.file_of(p, nm), P.lo_of(p, nm), P.hi_of(p, nm))
         end
     end
 end
@@ -4797,14 +4789,11 @@ function moveck_expr_reads(an, p, e: int)
         local nm = P.child_a(p, e)
         local name = P.name_text(p, nm)
         local mv = is_moved(an, name)
-        if mv ~= nil then
-            -- the lookup guard: a name whose binding left scope (an
-            -- inner block's local, moved by a drop inside it) reports
-            -- only the IR0101 the checks already emitted — no cascade
-            local res = lookup(an, name)
-            if res ~= nil then
-                push_diag(an, "IR0382", "`" .. name .. "` was moved and can no longer be used", P.file_of(p, nm), P.lo_of(p, nm), P.hi_of(p, nm), "`" .. name .. "` is used here after the move", mv.file, mv.lo, mv.hi, "moved here (tables are not copied automatically)", 0, 0, 0, "", "if you need both, copy it: `local b = copy(" .. name .. ")`", "", "")
-            end
+        -- the lookup guard: a name whose binding left scope (an
+        -- inner block's local, moved by a drop inside it) reports
+        -- only the IR0101 the checks already emitted — no cascade
+        if mv ~= nil and lookup(an, name) ~= nil then
+            push_diag(an, "IR0382", "`" .. name .. "` was moved and can no longer be used", P.file_of(p, nm), P.lo_of(p, nm), P.hi_of(p, nm), "`" .. name .. "` is used here after the move", mv.file, mv.lo, mv.hi, "moved here (tables are not copied automatically)", 0, 0, 0, "", "if you need both, copy it: `local b = copy(" .. name .. ")`", "", "")
         end
     elseif k == A.FIELD then
         moveck_expr_reads(an, p, P.child_a(p, e))

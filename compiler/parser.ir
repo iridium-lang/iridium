@@ -483,10 +483,8 @@ function has_stop(stops: int[], k: int): bool
     local n = #stops
     while i <= n do
         local s = stops[i]
-        if s ~= nil then
-            if s == k then
-                return true
-            end
+        if s ~= nil and s == k then
+            return true
         end
         i += 1
     end
@@ -2362,10 +2360,8 @@ end
 function stable_lines(p)
     reset_lines(p)
     local c = p.chunk
-    if c ~= nil then
-        if c ~= 0 then
-            dump_stmt(p, c, 0)
-        end
+    if c ~= nil and c ~= 0 then
+        dump_stmt(p, c, 0)
     end
 end
 
