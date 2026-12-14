@@ -318,10 +318,7 @@ end
 -- The file's name, or "<unknown>" (Rust's fallback).
 function smap_name(sm, id: int): string
     if id >= 0 and id < #sm.names then
-        local n = sm.names[id + 1]
-        if n ~= nil then
-            return n
-        end
+        return sm.names[id + 1] or "<unknown>"
     end
     return "<unknown>"
 end
@@ -330,10 +327,7 @@ end
 -- synthesizes spans one past this end (Stage 4).
 function smap_nbytes(sm, id: int): int
     if id >= 0 and id < #sm.names then
-        local nb = sm.nbytes_list[id + 1]
-        if nb ~= nil then
-            return nb
-        end
+        return sm.nbytes_list[id + 1] or 0
     end
     return 0
 end

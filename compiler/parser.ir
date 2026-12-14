@@ -222,35 +222,19 @@ end
 
 -- Slot reads (0 on any hole; ids are dense so this is total).
 function child_a(p, id: int): int
-    local v = p.na[id]
-    if v ~= nil then
-        return v
-    end
-    return 0
+    return p.na[id] or 0
 end
 
 function child_b(p, id: int): int
-    local v = p.nb[id]
-    if v ~= nil then
-        return v
-    end
-    return 0
+    return p.nb[id] or 0
 end
 
 function child_c(p, id: int): int
-    local v = p.nc[id]
-    if v ~= nil then
-        return v
-    end
-    return 0
+    return p.nc[id] or 0
 end
 
 function child_d(p, id: int): int
-    local v = p.nd[id]
-    if v ~= nil then
-        return v
-    end
-    return 0
+    return p.nd[id] or 0
 end
 
 function child_e(p, id: int): int
@@ -411,11 +395,7 @@ function tk_lo(p, idx: int): int
     if i > p.ntok then
         i = p.ntok
     end
-    local v = p.tk_los[i]
-    if v ~= nil then
-        return v
-    end
-    return 0
+    return p.tk_los[i] or 0
 end
 
 function tk_hi(p, idx: int): int
@@ -426,11 +406,7 @@ function tk_hi(p, idx: int): int
     if i > p.ntok then
         i = p.ntok
     end
-    local v = p.tk_his[i]
-    if v ~= nil then
-        return v
-    end
-    return 0
+    return p.tk_his[i] or 0
 end
 
 function cur_lo(p): int
@@ -460,27 +436,15 @@ function prev_hi(p): int
 end
 
 function tk_ival(p, idx: int): int
-    local v = p.tk_ivals[idx]
-    if v ~= nil then
-        return v
-    end
-    return 0
+    return p.tk_ivals[idx] or 0
 end
 
 function tk_fval(p, idx: int): float
-    local v = p.tk_fvals[idx]
-    if v ~= nil then
-        return v
-    end
-    return 0.0
+    return p.tk_fvals[idx] or 0.0
 end
 
 function tk_sval(p, idx: int): string
-    local v = p.tk_svals[idx]
-    if v ~= nil then
-        return v
-    end
-    return ""
+    return p.tk_svals[idx] or ""
 end
 
 -- Advance one token; never past the trailing Eof (Rust's bump).
@@ -2412,11 +2376,7 @@ end
 
 -- Dump line i (1-based); "" on a hole (never happens).
 function line_at(p, i: int): string
-    local v = p.dlines[i]
-    if v ~= nil then
-        return v
-    end
-    return ""
+    return p.dlines[i] or ""
 end
 
 -- ---------------------------------------------------------------------------

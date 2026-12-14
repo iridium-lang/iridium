@@ -175,20 +175,12 @@ local OP_CONST = MI.OP_CONST
 
 -- The int-array read funnel (nil reads as 0, the parser's id_at).
 function id_at(xs: int[], i: int): int
-    local v = xs[i]
-    if v ~= nil then
-        return v
-    end
-    return 0
+    return xs[i] or 0
 end
 
 -- The string-array read funnel (nil reads as "").
 function sd_at(xs: string[], i: int): string
-    local v = xs[i]
-    if v ~= nil then
-        return v
-    end
-    return ""
+    return xs[i] or ""
 end
 
 -- Grow a bool[] to at least n rows of false (the pre-growth rule:

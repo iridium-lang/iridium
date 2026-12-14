@@ -234,48 +234,28 @@ end
 
 -- The return-type shape text of a std row (STD_RET row, "" unknown id).
 function std_ret(id: int): string
-    local v = STD_RET[id]
-    if v ~= nil then
-        return v
-    end
-    return ""
+    return STD_RET[id] or ""
 end
 
 -- The arity triple (slice 4d). std_arity/std_max return -1 for
 -- Rust's usize::MAX (variadic / no ceiling); unknown ids give -2 so
 -- callers can tell "variadic" from "no such row".
 function std_arity(id: int): int
-    local v = STD_ARITY[id]
-    if v ~= nil then
-        return v
-    end
-    return -2
+    return STD_ARITY[id] or -2
 end
 
 function std_min(id: int): int
-    local v = STD_MIN[id]
-    if v ~= nil then
-        return v
-    end
-    return -2
+    return STD_MIN[id] or -2
 end
 
 function std_max(id: int): int
-    local v = STD_MAX[id]
-    if v ~= nil then
-        return v
-    end
-    return -2
+    return STD_MAX[id] or -2
 end
 
 -- The raw parameter-shape string of a std row ("" for os.args; the
 -- pin test prints this against Rust's params() encoding).
 function std_params_str(id: int): string
-    local v = STD_PARAMS[id]
-    if v ~= nil then
-        return v
-    end
-    return ""
+    return STD_PARAMS[id] or ""
 end
 
 -- The kind id of a std row's i-th parameter (1-based; Rust's
@@ -340,11 +320,7 @@ end
 -- Is this std row one of the four mutating table functions? (The
 -- exclusive-borrow set; check_std_args's temporary-receiver test.)
 function std_mutates(id: int): bool
-    local v = STD_MUTATES[id]
-    if v ~= nil then
-        return v
-    end
-    return false
+    return STD_MUTATES[id] or false
 end
 
 -- StdFn::VALUE (stdfn.rs): the namespace constants math.pi/math.e.

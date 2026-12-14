@@ -140,11 +140,7 @@ end
 
 -- Byte offset of code-point index k (k in 1..n+1).
 function byte_at(lx, k: int): int
-    local b = lx.bytes[k]
-    if b ~= nil then
-        return b
-    end
-    return 0
+    return lx.bytes[k] or 0
 end
 
 -- Push one token record into the stores; returns its kind so callers
@@ -856,11 +852,7 @@ function lex_number(lx)
             "a dot must be followed by digits",
             "write `12.0` (a float) or `12` (an int)"
         )
-        local r = tonumber(strip_us(string.sub(lx.src, start, lx.i - 2)), 10)
-        local v = 0
-        if r ~= nil then
-            v = r
-        end
+        local v = tonumber(strip_us(string.sub(lx.src, start, lx.i - 2)), 10) or 0
         return tok(T.FLOAT, lo, hi, 0, math.floor(v), "")
     end
 

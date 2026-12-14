@@ -121,21 +121,13 @@ KIND_TEXTS = {
 -- Unknown numbers return "?" (the golden test treats that as a
 -- mismatch, so holes in the numbering cannot pass).
 function kind_name(kind: int): string
-    local n = KIND_NAMES[kind]
-    if n ~= nil then
-        return n
-    end
-    return "?"
+    return KIND_NAMES[kind] or "?"
 end
 
 -- The source text of a punctuation/keyword token; "" for the
 -- payload kinds, Newline and Eof (Rust's Tok::text()).
 function text(kind: int): string
-    local t = KIND_TEXTS[kind]
-    if t ~= nil then
-        return t
-    end
-    return ""
+    return KIND_TEXTS[kind] or ""
 end
 
 -- Human name for error messages ("`then`", "`end`", "a number").

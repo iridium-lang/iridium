@@ -48,11 +48,7 @@ local AN = require("./analyze")
 
 -- String-array read funnel (nil reads as "", the house convention).
 function sd_at(xs: string[], i: int): string
-    local v = xs[i]
-    if v ~= nil then
-        return v
-    end
-    return ""
+    return xs[i] or ""
 end
 
 -- ---------------------------------------------------------------------------
@@ -2621,11 +2617,7 @@ BUILTIN_NAMES = { "print", "tostring", "tonumber", "copy", "type_of", "ipairs" }
 
 -- A float-array read (rows always exist; 0.0 keeps the analyzer happy).
 function fd_at(xs: float[], i: int): float
-    local v = xs[i]
-    if v ~= nil then
-        return v
-    end
-    return 0.0
+    return xs[i] or 0.0
 end
 
 -- f.local_names[l] with Rust's "_{l}" fallback. The mf's slot rows
@@ -2921,9 +2913,5 @@ end
 
 -- Output line i (1-based); "" on a hole (never happens).
 function line_at(lines: string[], i: int): string
-    local v = lines[i]
-    if v ~= nil then
-        return v
-    end
-    return ""
+    return lines[i] or ""
 end

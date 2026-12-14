@@ -154,11 +154,7 @@ KIND_NAMES = {
 -- The dump name of a kind; "?" for unknown numbers (the golden test
 -- treats that as a mismatch, so holes cannot pass).
 function kind_name(kind: int): string
-    local n = KIND_NAMES[kind]
-    if n ~= nil then
-        return n
-    end
-    return "?"
+    return KIND_NAMES[kind] or "?"
 end
 
 -- --------------------------------------------------------------------------
@@ -190,11 +186,7 @@ BINOP_NAMES = {
 }
 
 function binop_name(op: int): string
-    local n = BINOP_NAMES[op]
-    if n ~= nil then
-        return n
-    end
-    return "?"
+    return BINOP_NAMES[op] or "?"
 end
 
 -- Source text of a binary operator (Rust's BinOp::text()).
@@ -263,11 +255,7 @@ UNOP_NAMES = {
 }
 
 function unop_name(op: int): string
-    local n = UNOP_NAMES[op]
-    if n ~= nil then
-        return n
-    end
-    return "?"
+    return UNOP_NAMES[op] or "?"
 end
 
 -- Source text of a unary operator (Rust's UnOp has no text(); these

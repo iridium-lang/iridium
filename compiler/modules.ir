@@ -48,19 +48,11 @@ local diag = require("./diag")
 local span = require("./span")
 
 function id_at(ids: int[], i: int): int
-    local v = ids[i]
-    if v ~= nil then
-        return v
-    end
-    return 0
+    return ids[i] or 0
 end
 
 function sd_at(xs: string[], i: int): string
-    local v = xs[i]
-    if v ~= nil then
-        return v
-    end
-    return ""
+    return xs[i] or ""
 end
 
 -- ---------------------------------------------------------------------------
@@ -680,11 +672,7 @@ function expand_stmt(l, mp, s: int)
     elseif k == A.IF then
         local arm = P.child_a(mp, s)
         while arm ~= 0 do
-            local d = expand_expr(l, mp, P.child_a(mp, arm))
-            if d ~= nil then
-                return d
-            end
-            d = expand_block(l, mp, P.child_b(mp, arm))
+            local d = expand_expr(l, mp, P.child_a(mp, arm)) or expand_block(l, mp, P.child_b(mp, arm))
             if d ~= nil then
                 return d
             end
@@ -698,29 +686,11 @@ function expand_stmt(l, mp, s: int)
             end
         end
     elseif k == A.WHILE then
-        local d = expand_expr(l, mp, P.child_a(mp, s))
-        if d ~= nil then
-            return d
-        end
-        d = expand_block(l, mp, P.child_b(mp, s))
-        if d ~= nil then
-            return d
-        end
+        return expand_expr(l, mp, P.child_a(mp, s)) or expand_block(l, mp, P.child_b(mp, s))
     elseif k == A.REPEAT then
-        local d = expand_block(l, mp, P.child_a(mp, s))
-        if d ~= nil then
-            return d
-        end
-        d = expand_expr(l, mp, P.child_b(mp, s))
-        if d ~= nil then
-            return d
-        end
+        return expand_block(l, mp, P.child_a(mp, s)) or expand_expr(l, mp, P.child_b(mp, s))
     elseif k == A.NUM_FOR then
-        local d = expand_expr(l, mp, P.child_b(mp, s))
-        if d ~= nil then
-            return d
-        end
-        d = expand_expr(l, mp, P.child_c(mp, s))
+        local d = expand_expr(l, mp, P.child_b(mp, s)) or expand_expr(l, mp, P.child_c(mp, s))
         if d ~= nil then
             return d
         end
@@ -736,14 +706,7 @@ function expand_stmt(l, mp, s: int)
             return d
         end
     elseif k == A.ITER_FOR then
-        local d = expand_expr(l, mp, P.child_b(mp, s))
-        if d ~= nil then
-            return d
-        end
-        d = expand_block(l, mp, P.child_c(mp, s))
-        if d ~= nil then
-            return d
-        end
+        return expand_expr(l, mp, P.child_b(mp, s)) or expand_block(l, mp, P.child_c(mp, s))
     elseif k == A.FUNC_DECL then
         local d = expand_block(l, mp, P.child_c(mp, P.child_b(mp, s)))
         if d ~= nil then
@@ -791,11 +754,7 @@ function expand_expr(l, mp, e: int)
     elseif k == A.FIELD or k == A.UN or k == A.IS then
         return expand_expr(l, mp, P.child_a(mp, e))
     elseif k == A.INDEX or k == A.BIN then
-        local d = expand_expr(l, mp, P.child_a(mp, e))
-        if d ~= nil then
-            return d
-        end
-        return expand_expr(l, mp, P.child_b(mp, e))
+        return expand_expr(l, mp, P.child_a(mp, e)) or expand_expr(l, mp, P.child_b(mp, e))
     elseif k == A.METHOD_CALL then
         local d = expand_expr(l, mp, P.child_a(mp, e))
         if d ~= nil then
@@ -817,10 +776,7 @@ function expand_expr(l, mp, e: int)
             if fk == A.TABLE_NAMED then
                 d = expand_expr(l, mp, P.child_b(mp, f))
             elseif fk == A.TABLE_INDEXED then
-                d = expand_expr(l, mp, P.child_a(mp, f))
-                if d == nil then
-                    d = expand_expr(l, mp, P.child_b(mp, f))
-                end
+                d = expand_expr(l, mp, P.child_a(mp, f)) or expand_expr(l, mp, P.child_b(mp, f))
             elseif fk == A.TABLE_POS then
                 d = expand_expr(l, mp, P.child_a(mp, f))
             end

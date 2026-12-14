@@ -62,19 +62,11 @@ T_NIL = 5
 T_UNKNOWN = 6
 
 function id_at(ids: int[], i: int): int
-    local v = ids[i]
-    if v ~= nil then
-        return v
-    end
-    return 0
+    return ids[i] or 0
 end
 
 function sd_at(xs: string[], i: int): string
-    local v = xs[i]
-    if v ~= nil then
-        return v
-    end
-    return ""
+    return xs[i] or ""
 end
 
 function new_types()

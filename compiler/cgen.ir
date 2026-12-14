@@ -173,35 +173,19 @@ local DUMMY_FILE = 4294967295
 -- ---------------------------------------------------------------------------
 
 function id_at(xs: int[], i: int): int
-    local v = xs[i]
-    if v ~= nil then
-        return v
-    end
-    return 0
+    return xs[i] or 0
 end
 
 function sd_at(xs: string[], i: int): string
-    local v = xs[i]
-    if v ~= nil then
-        return v
-    end
-    return ""
+    return xs[i] or ""
 end
 
 function fd_at(xs: float[], i: int): float
-    local v = xs[i]
-    if v ~= nil then
-        return v
-    end
-    return 0.0
+    return xs[i] or 0.0
 end
 
 function bd_at(xs: bool[], i: int): bool
-    local v = xs[i]
-    if v ~= nil then
-        return v
-    end
-    return false
+    return xs[i] or false
 end
 
 -- ---------------------------------------------------------------------------
@@ -213,13 +197,9 @@ local HEXD = "0123456789abcdef"
 -- One hex digit as a string (a top-level function, not a `local
 -- function`: local-function bodies do not see file-scope locals
 -- declared before them — the front end's hoisting rule). The
--- nil-check funnel is the house convention for string indexing.
+-- or-fallback is the house idiom for string indexing.
 function hd(x: int): string
-    local c = HEXD[x]
-    if c ~= nil then
-        return c
-    end
-    return ""
+    return HEXD[x] or ""
 end
 
 -- An i64 as a C integer literal. i64::MIN has no positive decimal
@@ -2183,9 +2163,5 @@ function line_count(lines: string[]): int
 end
 
 function line_at(lines: string[], i: int): string
-    local v = lines[i]
-    if v ~= nil then
-        return v
-    end
-    return ""
+    return lines[i] or ""
 end

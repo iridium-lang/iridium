@@ -188,11 +188,7 @@ end
 
 -- Builtin::name (Builtin::Iter prints "ipairs").
 function builtin_name(id: int): string
-    local n = BUILTIN_NAMES[id]
-    if n ~= nil then
-        return n
-    end
-    return "?"
+    return BUILTIN_NAMES[id] or "?"
 end
 
 -- ---------------------------------------------------------------------------
@@ -200,11 +196,7 @@ end
 -- ---------------------------------------------------------------------------
 
 function sd_at(xs: string[], i: int): string
-    local v = xs[i]
-    if v ~= nil then
-        return v
-    end
-    return ""
+    return xs[i] or ""
 end
 
 -- A resolution value (the Res payload) as a small record: k (kind),
@@ -4945,11 +4937,7 @@ function line_count(an): int
 end
 
 function line_at(an, i: int): string
-    local v = an.lines[i]
-    if v ~= nil then
-        return v
-    end
-    return ""
+    return an.lines[i] or ""
 end
 
 function tline_count(an): int
@@ -4957,11 +4945,7 @@ function tline_count(an): int
 end
 
 function tline_at(an, i: int): string
-    local v = an.tlines[i]
-    if v ~= nil then
-        return v
-    end
-    return ""
+    return an.tlines[i] or ""
 end
 
 -- The shape string of a res payload. Ids print 0-based (Rust's
@@ -5283,9 +5267,5 @@ function mline_count(an): int
 end
 
 function mline_at(an, i: int): string
-    local v = an.mlines[i]
-    if v ~= nil then
-        return v
-    end
-    return ""
+    return an.mlines[i] or ""
 end
