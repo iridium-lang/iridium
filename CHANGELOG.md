@@ -1,3 +1,26 @@
+## [Unreleased] — Stage 6, F1 (the adoption): compiler/*.ir starts using the fallback and the chain; the forbidden-syntax gate is deleted
+
+Two usage commits on `f1-adopt` (one per feature, each citing the
+port head's green CI run): ~54 get-or-default guard-helpers collapse
+to `return <expr> or <default>` — the small readers
+(id_at/sd_at/fd_at/bd_at/line_at), the name/shape tables, hd's
+string index, smap_name/smap_nbytes, lexer's float literal, and
+modules.ir's expand propagation ladders (`A or B`; short-circuit is
+the original's guard order). place_for keeps its None-guard:
+res_of_node's static return is the non-opt record, not the T? the
+fallback needs. 13 nested-if sites flatten into and-chain
+narrowings — span.ir's six-deep smap_get tower, diag's
+sort_entries, lexer's three, parser's two, analyze's five (the
+else-armed inner ifs stay nested; moveck's guard-helper is gone,
+the lookup inlined as the chain's rhs). scripts/f1-forbidden.sh
+deleted. numstat +101/-380; stage2.c: 10,247,912 -> 10,228,743
+bytes (-0.187%), 363,874 -> 363,208 lines. The fixpoint re-verified
+locally (stage5f 2/2: stage2.c == stage3.c, the strict pass, the
+corpus agreement with the two l6 F1 cases, the seed step;
+stage4_milestone 6/6 on both heads). CI's re-verification of the
+adoption heads follows the push — the token was lost to the
+sandbox recycle; watch bootstrap first, then quick-tests.
+
 ## [Unreleased] — Stage 6, F1 (the port's CI follow-up): the run thread's stack is sized to the budget, and a denied reservation is retried instead of panicking
 
 The port head's CI run went red; the local reproduction of the whole

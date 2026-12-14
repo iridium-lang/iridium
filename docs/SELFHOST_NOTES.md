@@ -3235,3 +3235,84 @@ the batteries' children reserve 112 MiB each (the deep self-runs'
 16384-budget children keep the historical 512 MiB, sequential
 inside stage5f), and the retry covers any residual window. The
 adoption commits on f1-adopt still wait on this head going green.
+
+---
+
+## F1 (the adoption): the fallback and the chain enter the compiler's own source; the gate dies
+
+Two usage commits on `f1-adopt` (created from `6ca5d6a` — the port
+head's green CI head, the run-stack fix included, verified green by
+the user), then the record commit:
+
+- **a686107 (the or-fallback)**: ~54 get-or-default guard-helpers
+  collapsed to `return <expr> or <default>` — the small readers,
+  the name/shape tables, hd's string index, smap_name/smap_nbytes
+  (bounds guards kept: the id+1 overflow edge), lexer's float
+  literal, modules.ir's expand propagation ladders. The FIRST
+  application attempt had a self-inflicted wound the fast gate
+  caught in seconds: the replacement texts lacked the trailing
+  newline the consumed old text ended with, so every rewritten
+  function's `end` glued onto the return line (`or ""end`) — a
+  one-character-per-site bug that produced IR0002 cascades (1,427
+  diagnostics off one broken stdfn.ir, and the err-dense cascade
+  itself is slow — the check call burned its own 4-minute budget;
+  the documented err-dense residual DOES bite when the source is
+  broken, which is fine: broken sources should be loud). The fix
+  was the invariant now written into the scratch script: if the old
+  text ends with a newline, the new one must re-emit it.
+  `place_for`'s None-guard stays: res_of_node's inferred return is
+  the non-opt record (record-then-nil unification), so the T? lhs
+  the fallback requires is not there — IR0604 said so, the first
+  ir-check rejection of the whole session, and the typing was
+  right. scripts/f1-forbidden.sh deleted here per the protocol.
+- **b704bcd (the and-chain)**: 13 nested-if sites flattened — the
+  six-deep smap_get tower into six locals plus one flat
+  six-name chain, diag's sort_entries, lexer's three, parser's two,
+  analyze's five (moveck's guard-helper deleted, its lookup inlined
+  as the chain's rhs so it still runs only when the name was
+  moved). The else-armed inner ifs in lexer (the Eof/newline drops)
+  stay nested on purpose: flattening would fire their else on a nil
+  the original never reaches — the else-arm hazard the survey
+  checked site by site.
+- **The record commit**: STAGE6_PLAN (m) + the status flip,
+  CHANGELOG, this entry.
+
+Verified per head: `ir check` on every changed source (the fast
+gate — it caught the glued ends and the place_for typing within
+seconds of the first application), `cargo build`, and
+`stage4_milestone` 6/6 on both heads (371.6 s / 371.2 s); at the
+second head the full local stage5f: 2/2 in 282 s — the fixpoint
+HOLDS on the new bytes (stage2.c == stage3.c, 10,228,743 bytes /
+363,208 lines, -0.187% vs the port head's 10,247,912), the strict
+pass clean, the corpus agreement and the seed step green inside the
+same run. The numbers are in (m): +101/-380 numstat, the legs
+37.5/77.5/70.8 -> 37.4/75.6/68.0 s.
+
+**What to watch on CI for these heads** (the push runs the four
+jobs on each): `bootstrap` FIRST — the stage5f fixpoint on the NEW
+bytes (they move with the source; stage2.c == stage3.c must
+re-hold), then the strict pass, the corpus agreement (the two l6
+F1 cases walk both front ends), and the seed self-sufficiency
+step; then `quick-tests` (it re-runs stage5f's ungated bootstrap
+plus the workspace suite); `build` and `stage5-runtime` cover the
+untouched Rust side.
+
+**Sandbox incidents this session**: the toolchain was gone again
+(rustup reinstall, one 2m12s rebuild — the standing tax of the
+recycle). The batch-boundary re-materialization struck TWICE
+mid-flow — once mid-call (the first commit attempt timed out with
+the tree half-written, the edits survived uncommitted on the wrong
+branch, main) and once between the gate and the commit (the commit
+landed on main, which the alias countermeasure had already pointed
+at the adoption head — so the lineage stayed right; the commit was
+cherry-picked onto f1-adopt the first time, the branch fast-forward
+the second). The F0 countermeasure (main aliased to the adoption
+head, all edit+gate+commit inside single bash calls) held, with one
+addition learned here: never let a call timeout with uncommitted
+edits — commit first, battery after. And the one loss the session
+could not work around: **the push token is gone** — the sandbox
+recycled between sessions and the untracked token file outside the
+repo did not survive it (pickaxe-verified it never entered history;
+this session's pushes were refused for auth). The branch is ready:
+`git push origin f1-adopt` once the token is re-provided; the zips
+(iridium-f1-adopt-1/2/3.zip) are in the download dir as always.

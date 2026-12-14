@@ -4,10 +4,13 @@
 > side in three commits, the port in the fourth, the adoption commits
 > on f0-adopt — compiler/*.ir now USES all three features, the
 > forbidden-syntax gate is deleted, and the fixpoint is re-verified
-> on CI at the adoption head); F1 EXECUTED AND PORTED (the
-> or-fallback + and-chain narrowing — SPEC §2.5's own lift; the
-> Rust commit and the port head; the record is (k); the adoption
-> commits await the port head's CI); F2 and beyond still
+> on CI at the adoption head); F1 EXECUTED, PORTED AND ADOPTED (the
+> or-fallback + and-chain narrowing — SPEC §2.5's own lift; the Rust
+> commit, the port head green on CI, and the two adoption commits on
+> f1-adopt — compiler/*.ir now USES both features, the gate is
+> deleted, the fixpoint re-verified locally at the adoption head; the
+> record is (m), CI's re-verification of the adoption heads follows
+> the push); F2 and beyond still
 > PROPOSALS.**
 > Stage 5 is verified on
 > CI (run 3 green end to end, tag `selfhost-stage5-done`): the fixpoint
@@ -718,3 +721,106 @@ green on the fixed binary; a hard denial retries then errors
 cleanly; f1/f0/stage5/tools/the bin tests and the full stage4 suite
 (30/30) green. The adoption commits on f1-adopt still wait on the
 re-pushed head going green on CI.
+
+## (m) The F1 adoption record (f1-adopt, 2026-12-14)
+
+Two usage commits on `f1-adopt` (created from the port head's green
+CI head, `6ca5d6a` — the port plus the run-stack fix, verified green
+by the user), one per feature per the (b) protocol, each citing that
+green run in its message, each locally verified (the `ir check` fast
+gate on every changed source before the commit, `cargo build`, and
+`stage4_milestone` 6/6 after it — 371.6 s and 371.2 s; the stage5f
+fixpoint locally at the second head — green):
+
+- **or-fallback usage** (`a686107`): the ~54 get-or-default
+  guard-helpers collapse to `return <expr> or <default>` — the small
+  readers (id_at/sd_at/fd_at/bd_at/line_at in analyze, cgen, mir,
+  miran, modules, parser, ty; lexer's byte_at), the name/shape
+  tables (builtin_name, kind_name twice, binop_name, unop_name,
+  text, std_ret/arity/min/max/params/mutates, hd's string index),
+  smap_name/smap_nbytes (the bounds guards stay — the id+1 overflow
+  edge — with the or inside), lexer's float-literal
+  `v = tonumber(...) or 0`, and modules.ir's propagation ladders
+  (expand_expr's INDEX/BIN and TABLE_INDEXED arms, expand_stmt's
+  WHILE/REPEAT/ITER_FOR tails and the NUM_FOR/IF-arm pairs through
+  `A or B` — short-circuit evaluation is the original's guard
+  order). `place_for`'s None-guard stays ON PURPOSE:
+  `res_of_node`'s inferred return is the non-opt record
+  (record-then-nil unification keeps the record), so the `T?` lhs
+  the fallback needs is not there — the one adoption-site the
+  typing refused, and the typing was right to. The gate
+  scripts/f1-forbidden.sh deleted in this commit per the protocol
+  (never wired into ci.yml).
+- **and-chain usage** (`b704bcd`): 13 nested-if sites flatten into
+  nil-test chains — span.ir's six-deep smap_get tower (the six
+  locals + one flat six-name chain), smap_load's name probe,
+  diag.ir's sort_entries pair, lexer's three (the underscore skip,
+  the newline collapse, the \u{...} cap), parser's stop-set probe
+  and the chunk-dump guard, analyze.ir's five (the os-exit probe,
+  the narrow_from_cond funnel, moveck_callee_of's dispatch, the VAR
+  drop's owning check, and moveck_expr_reads' guard+guard-helper
+  pair — the guard-helper is gone, the lookup inlined as the chain's
+  rhs so it still runs only when the name was moved). Only
+  else-armed inner ifs were left nested (lexer's Eof/newline drops):
+  flattening those would fire their else on a nil the original
+  never reaches.
+
+**Measurements** (git numstat 6ca5d6a..b704bcd / the emitted C /
+the stage5f timing report, both stage5f runs on this machine):
+
+| file | + | - |
+|---|---|---|
+| compiler/analyze.ir | 21 | 52 |
+| compiler/ast.ir | 3 | 15 |
+| compiler/cgen.ir | 7 | 31 |
+| compiler/diag.ir | 6 | 8 |
+| compiler/lexer.ir | 8 | 22 |
+| compiler/mir.ir | 3 | 15 |
+| compiler/miran.ir | 2 | 10 |
+| compiler/modules.ir | 9 | 53 |
+| compiler/parser.ir | 14 | 58 |
+| compiler/span.ir | 18 | 36 |
+| compiler/stdfn.ir | 6 | 30 |
+| compiler/token.ir | 2 | 10 |
+| compiler/ty.ir | 2 | 10 |
+| scripts/f1-forbidden.sh | 0 | 30 |
+| **total** | **101** | **380** |
+
+stage2.c: **10,247,912 -> 10,228,743 bytes (-19,169, -0.187%),
+363,874 -> 363,208 lines (-666)**; the D2/D3 binaries
+5,286,552 -> 5,274,232 bytes. The bootstrap legs (baseline head ->
+adoption head, same machine, one run each): stage1 37.5 -> 37.4 s,
+stage2 77.5 -> 75.6 s, stage3 70.8 -> 68.0 s — the front-end legs
+run ~2-4% faster on the 279-line-smaller source, within run-to-run
+noise but directionally consistent with (d)'s #3.
+
+**Fixpoint re-verified**: locally — stage5f 2/2 at the adoption
+head (stage2.c == stage3.c, 10,228,743 bytes; the strict
+-Werror -pedantic pass clean; the corpus agreement and the seed
+self-sufficiency step inside the same run), and stage4_milestone
+6/6 on both usage heads. The CI re-verification (the push runs the
+four jobs on each head) is STAGED, not run: the sandbox recycled
+between sessions and the untracked push-token file outside the repo
+did not survive it — the branch and zips are ready, the pushes wait
+on the token being re-provided (SELFHOST_NOTES has the exact
+commands). Watch `bootstrap` FIRST — stage2.c moves with the
+source, so stage2.c == stage3.c must re-hold on the new bytes, then
+the strict pass, the corpus agreement with the two l6 F1 cases, and
+the seed step — then `quick-tests`; `build` and `stage5-runtime`
+cover the untouched Rust side.
+
+**Estimate disclosure (the 50% rule, stated before the first
+commit)**: the site counts held (54 or-fallback sites vs ~50
+estimated, 13 and-chain sites vs ~13); stage2.c held (-0.187%
+inside the -0.1..-0.3% band); the leg times held (unchanged within
+noise); the commit shape held (2 usage + 1 record). The numstat
+line counts did not — commit 1's deletions 297 vs ~200 (+48.5%,
+inside the band by a hair) and commit 2's 83 vs ~36 (+130%, OVER)
+— F0's (j) lesson repeating on a smaller stage: every re-indented
+line counts as one deletion and one insertion, and the flattened
+tower's record literal, the else-armed bodies kept whole, and the
+relocated comments are exactly that churn. The payload itself —
+the guard lines and guard-helpers actually deleted — matches the
+site counts. Disclosed at the record commit, after the fact,
+because the pre-work estimate priced the sites, not their
+re-indentation.
