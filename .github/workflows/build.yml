@@ -204,6 +204,14 @@ jobs:
     permissions:
       contents: write
     runs-on: ubuntu-latest
+    env:
+      # 'true' only when the repo secret exists. Job-level `if` cannot
+      # reference secrets, so the secret is evaluated here into a flag
+      # and the upload step below keys off it. Absent secret -> the
+      # upload is skipped (the packages still ship as workflow artifact
+      # and as release assets, and the run stays green). Creating the
+      # secret later reactivates the upload with no further changes.
+      PAGES_DEPLOY_PRESENT: ${{ secrets.PAGES_DEPLOY_TOKEN != '' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -335,8 +343,10 @@ jobs:
       # Needs a repo secret PAGES_DEPLOY_TOKEN: a fine-grained PAT (or classic
       # PAT with `repo` scope) with "Contents: read & write" on
       # iridium-lang/iridium-lang.github.io. The default GITHUB_TOKEN cannot
-      # push to another repository.
+      # push to another repository. Without the secret the step is SKIPPED
+      # (see PAGES_DEPLOY_PRESENT above) instead of failing the run.
       - name: Upload Arch packages to iridium-lang.github.io
+        if: env.PAGES_DEPLOY_PRESENT == 'true'
         uses: peaceiris/actions-gh-pages@v4
         with:
           personal_token: ${{ secrets.PAGES_DEPLOY_TOKEN }}
