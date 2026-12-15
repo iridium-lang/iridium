@@ -13,6 +13,13 @@ jobs:
   test:
     name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    # The Windows leg is advisory (not release-gating): the Stage 3-6
+    # test suite is POSIX-entrenched — the oracle's `ir parse` AST dump
+    # overflows MinGW's default PE stack on deep sources (fixed for the
+    # RELEASE binary via RUSTFLAGS below, but the tests also need
+    # /bin/* binaries, signal exit codes and ASan legs that windows-gnu
+    # does not carry). It still runs and reports. Ubuntu stays the gate.
+    continue-on-error: ${{ matrix.os == 'windows-latest' }}
     strategy:
       fail-fast: false
       matrix:
@@ -26,6 +33,14 @@ jobs:
           # Build `ir` for the gnu target so the embedded runtime
           # matches the linker (see crates/ir-codegen/build.rs).
           targets: ${{ matrix.os == 'windows-latest' && 'x86_64-pc-windows-gnu' || '' }}
+      - name: "Set RUSTFLAGS (windows-gnu PE stack 64 MiB)"
+        # The oracle subprocess (`ir parse` on the main thread) and the
+        # test binaries recurse ~700 levels on the biggest source file;
+        # Linux's 8 MiB main-thread stack is proven headroom, MinGW's
+        # default reserve is not. 64 MiB = 8x the proven point.
+        if: matrix.os == 'windows-latest'
+        shell: bash
+        run: echo 'RUSTFLAGS=-C link-args=-Wl,--stack,67108864' >> "$GITHUB_ENV"
       - uses: msys2/setup-msys2@v2
         if: matrix.os == 'windows-latest'
         with:
@@ -36,7 +51,7 @@ jobs:
           cache: true
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "test-${{ matrix.os }}"
+          shared-key: "test-${{ matrix.os }}${{ matrix.os == 'windows-latest' && '-stack64' || '' }}"
       - name: Build
         run: cargo build --workspace --locked ${{ matrix.os == 'windows-latest' && '--target x86_64-pc-windows-gnu' || '' }}
       - name: Test
@@ -122,6 +137,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.os == 'windows-latest' && 'x86_64-pc-windows-gnu' || '' }}
+      - name: "Set RUSTFLAGS (windows-gnu PE stack 64 MiB)"
+        # The SHIPPED ir.exe must survive deep sources too: same fix as
+        # the test leg, applied to the release build.
+        if: matrix.os == 'windows-latest'
+        shell: bash
+        run: echo 'RUSTFLAGS=-C link-args=-Wl,--stack,67108864' >> "$GITHUB_ENV"
       - uses: msys2/setup-msys2@v2
         if: matrix.os == 'windows-latest'
         with:
@@ -131,7 +152,7 @@ jobs:
           cache: true
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "release-${{ matrix.os }}"
+          shared-key: "release-${{ matrix.os }}${{ matrix.os == 'windows-latest' && '-stack64' || '' }}"
       - name: Build release binary
         run: cargo build --release --locked -p ir-driver ${{ matrix.os == 'windows-latest' && '--target x86_64-pc-windows-gnu' || '' }}
       - name: Package

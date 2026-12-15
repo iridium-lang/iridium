@@ -1,3 +1,28 @@
+## [Unreleased] — Stage 6 (the release pipeline's first run): the Windows leg made advisory, the windows-gnu PE stack sized
+
+build.yml's first run in this repo (the f1-adopt fast-forward merge to
+main) exposed what never ran on Windows before: the Stage 3-6 test
+suite. Two failure classes, both pre-existing, neither caused by the
+docs head. First, the ORACLE's own stack: `ir parse` (the AST dump)
+on the windows-gnu main thread overflows MinGW's default PE reserve on
+deep sources — deep/parens-300 and the biggest-source-file case (the
+~700-level parser recursion) both die as 0xC00000FD while the tree
+tier survives on its sized runner thread; Linux's 8 MiB main-thread
+stack is the proven headroom, so every windows-gnu build in the
+workflow now links with `-Wl,--stack,67108864` (64 MiB, 8x the proof
+point) — including the SHIPPED ir.exe, which gets the same fix in the
+release job. Second, the suite itself is POSIX-entrenched: stage5's os
+battery spawns /bin/sh kill -9 (SIGKILL exit codes), the sanitizer
+legs need ASan runtimes windows-gnu does not carry, and the ui
+snapshot case pins /bin/true outputs. Those are a port project, not a
+release blocker — so the windows test leg is now `continue-on-error`
+(advisory: it still runs and reports, ubuntu stays the release gate),
+with the follow-up written down. The windows release cache key bumps
+with the flag. The release this unblocks: v1.0.0 (no tags exist), the
+Linux and Windows zips and the Windows setup .exe; the Arch job's
+website-upload step still has no PAGES_DEPLOY_TOKEN in this repo and
+will fail there while the other release jobs publish.
+
 ## [Unreleased] — Stage 6 (the user-facing docs): the language tour, the syntax cheatsheet, the examples gallery, narrowing.ir
 
 The repo's design docs (SPEC/SYNTAX/USAGE) predate the working
