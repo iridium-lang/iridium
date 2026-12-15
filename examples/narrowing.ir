@@ -1,0 +1,41 @@
+-- Optional values, handled ergonomically (SPEC 2.5): indexing a
+-- table yields T?, `x or default` supplies a fallback, and an
+-- and-chain narrows everything it guards.
+local names = { "Ada", "Alan" }
+
+-- The or-fallback: the lhs is T?, the result is plain T.
+print(names[3] or "nobody")           -- nobody
+print(names[2] or "nobody")            -- Alan
+
+-- Parsing with a default instead of a nil-check:
+local n = tonumber("x", 10) or -1
+print(n)                              -- -1
+
+-- 0 and "" are TRUTHY: only nil selects the fallback.
+local ints = { 0, 7 }
+print(ints[1] or 99)                 -- 0
+local texts = { "", "x" }
+print(texts[1] or "was empty")       -- (the empty string itself)
+
+-- The and-chain: reaching the body means every operand was truthy,
+-- and each operand's own `~= nil` narrows it in the body and the rhs.
+local a = names[1]
+local b = names[2]
+if a ~= nil and b ~= nil then
+    print(a .. "|" .. b)              -- Ada|Alan
+end
+
+-- The rhs is typed under the lhs's nil-tests: the comparison reads r
+-- as int, not int?:
+local rows = { 10, 20 }
+local r = rows[2]
+if r ~= nil and r > 15 then
+    print("big", r)                   -- big 20
+end
+local r2 = rows[3]
+if r2 ~= nil and r2 > 15 then
+    print("never")
+end
+
+-- The same guards the compiler's own sources now use: span.ir's
+-- six-deep lookup tower is one flat and-chain today.

@@ -1,0 +1,121 @@
+-- every claim the new docs make, one program per claim
+-- c1: int vs float division + tostring + concat
+print(5 / 2, 5 / 2.0, 5.0 / 2)
+print(tostring(12) .. "!")
+print("a" .. "b" .. "c")
+
+-- c2: code points: # is code points, s[1] is one code point
+local s = "héllo"
+print(#s)
+print(s[1], s[2])
+print(string.upper(s))
+print(string.sub(s, 1, 2))
+
+-- c3: or-fallback: 0 and "" are TRUTHY, only nil is falsy (lhs must be T?)
+local zero = 0
+print(zero or 99)
+local empty = ""
+print(empty or "x")
+local xs0 = { "one", "two" }
+print(xs0[3] or "fallback")
+print(true or false, false or true)
+
+-- c4: and-chain narrows every operand in the body
+local xs = { 10, 20 }
+local a = xs[1]
+local b = xs[3]
+if a ~= nil and a > 5 then
+    print("big", a)
+end
+if b ~= nil and b > 5 then
+    print("never")
+end
+
+-- c5: the rhs is typed under the lhs's nil-tests
+local rows = { 10, 20 }
+local r = rows[2]
+if r ~= nil and r > 15 then
+    print("rhs", r)
+end
+
+-- c6: record fields, inference, inferred mutate mode
+function make_account(owner)
+    return { owner = owner, balance = 0 }
+end
+function deposit(acct, amount)
+    acct.balance = acct.balance + amount
+end
+local acct = make_account("Ada")
+deposit(acct, 50)
+print(acct.owner, acct.balance)
+
+-- c7: move vs copy
+local xs2 = { 1, 2, 3 }
+local ys = copy(xs2)
+ys[1] = 99
+print(xs2[1], ys[1])
+
+-- c8: tonumber forms
+print(tonumber("42"), tonumber("x") == nil)
+local n2 = tonumber("21", 10) or -1
+print(n2)
+local n3 = tonumber("x", 10) or -1
+print(n3)
+
+-- c9: type_of
+print(type_of(1), type_of(1.0), type_of("s"), type_of(true))
+print(type_of({ 1 }), type_of(nil))
+
+-- c10: table std + method form
+local ts = { 5, 3, 9, 1 }
+table.insert(ts, 7)
+table.sort(ts)
+print(table.concat(ts, " < "))
+print(ts:concat(","))
+print(#ts)
+
+-- c11: checked math + math std
+local maybe = math.checked_add(9223372036854775807, 1)
+print(maybe == nil)
+print(math.sqrt(144.0), math.floor(2.718), math.pi)
+print(math.max(1, 9, 4))
+
+-- c12: repeat + until, break, numeric for with step
+local i = 0
+repeat
+    i += 1
+    if i == 2 then
+        print("skip", i)
+        continue
+    end
+    if i == 4 then
+        break
+    end
+until i >= 10
+print("i =", i)
+
+-- c13: global function storage in table field (the class idiom core)
+local Account = {}
+function Account.new(owner)
+    return { owner = owner, balance = 0 }
+end
+function Account:deposit(amount)
+    self.balance = self.balance + amount
+end
+function Account:describe()
+    return self.owner .. " has " .. tostring(self.balance)
+end
+local acc = Account.new("Ada")
+acc:deposit(50)
+acc:deposit(25)
+print(acc:describe())
+
+-- c14: length op on arrays
+print(#{ 10, 20, 30 })
+
+-- c15: while + compound ops
+local w = 1
+while w <= 5 do
+    w *= 2
+end
+print(w)

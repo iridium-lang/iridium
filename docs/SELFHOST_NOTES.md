@@ -3316,3 +3316,47 @@ repo did not survive it (pickaxe-verified it never entered history;
 this session's pushes were refused for auth). The branch is ready:
 `git push origin f1-adopt` once the token is re-provided; the zips
 (iridium-f1-adopt-1/2/3.zip) are in the download dir as always.
+
+---
+
+## The close-out: the token restored, CI verified, the user-facing docs, and main merges for the first release
+
+The token was re-provided and worked for BOTH git and the API (the
+previous session's 401 was an artifact of its own: the exported
+variable did not survive the batch boundary, so the API call went out
+with an empty bearer — the same failure mode that emptied the askpass
+file; carry tokens in files across calls, never in exports). With the
+API, all three f1-adopt heads were verified GREEN (runs #8/#9/#10:
+bootstrap, quick-tests, build, stage5-runtime on each), and the
+bootstrap artifacts were pulled and byte-checked: stage2.c ==
+stage3.c on CI's own bytes at both heads (10,228,743 bytes at the
+record head — exactly the local number), 38-lcase corpus agreement,
+seed step green inside the job.
+
+Then the user asked for the compiler to actually exist as artifacts,
+and for the docs a user reads first. This commit is the docs:
+TOUR.md (the language walk, snippets verified), CHEATSHEET.md (the
+one-page reference, its std table lifted from compiler/stdfn.ir),
+examples/README.md (the gallery), examples/narrowing.ir (F1 as a
+user sees it), plus the probe files scripts/doc-verify{,2,3}.ir.
+The probes were run through the SEED — the CI bootstrap artifact
+compiled with cc alone, the documented Rust-free recovery used as
+the docs' own oracle (fitting: no Rust toolchain in the sandbox,
+the recycle took it again). The probes killed two wrong claims
+before they landed (`nil or x` refused — the fallback needs the T?
+lhs; ipairs over records is a runtime IR0604, not a feature).
+
+After this commit f1-adopt merges to main as a fast-forward (all
+heads CI-green; ten commits ahead, zero divergence) — build.yml's
+FIRST run in this repo: the ubuntu/windows test matrix, the
+auto-created v1.0.0 tag (no tags exist; the version job bumps from
+scratch), and the release jobs publishing
+iridium-linux-x86_64.zip, iridium-windows-x86_64.zip and the
+Windows setup .exe. The tag push triggers build.yml a second time
+(on the tag ref; the version job is main-only, the release jobs
+re-publish to the same tag — the workflow's own shape). One
+disclosed gap: this repo has NO PAGES_DEPLOY_TOKEN secret, so the
+Arch release job's website-upload step will fail after building its
+package; the Linux/Windows release jobs are independent and
+publish regardless. Zips per push point: iridium-f1-adopt-4.zip
+(this head) and iridium-main-1.zip (the merge point).

@@ -1,3 +1,43 @@
+## [Unreleased] — Stage 6 (the user-facing docs): the language tour, the syntax cheatsheet, the examples gallery, narrowing.ir
+
+The repo's design docs (SPEC/SYNTAX/USAGE) predate the working
+compiler; this adds the docs a *user* reads first. docs/TOUR.md — the
+15-minute walk (inference, types, the T? discipline with the F1
+fallback and chains, ownership, the class idiom, modules, the std,
+the tool, the self-host) with an honesty section listing what is
+deliberately NOT in the language yet (fail/try, match, closures,
+aliases — each with its Stage 6 plan slot). docs/CHEATSHEET.md — the
+one-page syntax reference, its std table lifted verbatim from
+compiler/stdfn.ir's name lists. examples/README.md — the gallery table
+(first output per example). examples/narrowing.ir — the F1 feature as
+a user sees it (the CI differential runs the whole examples directory
+through three tiers, so the new example is gated like the rest).
+README.md links the three.
+
+The verification story is the point: every claim the docs make that
+can print is pinned by a runnable probe — scripts/doc-verify.ir (15
+claim groups: int/float division, code-point length and indexing, the
+fallback's truthy table, chain narrowing in body and rhs, inferred
+modes, move/copy, tonumber forms, type_of, the table std, checked and
+wrapping math, repeat/continue/break, the class idiom), plus
+doc-verify2.ir (type_of on records/functions) and doc-verify3.ir (the
+method form, math/table surface as the benchmarks use it) — and the
+probes were run through the SEED: the CI bootstrap artifact compiled
+with cc alone, the documented Rust-free path used as the docs' own
+oracle. Two claims died in probing and were corrected before landing:
+`nil or x` is refused (the fallback needs a T? lhs — the typing is the
+doc), and ipairs over record fields is a runtime IR0604 (record
+iteration is NOT supported; the docs no longer imply it).
+
+The next event after this commit: f1-adopt merges to main (the
+fast-forward, all heads CI-green) — build.yml's first run in this
+repo: the ubuntu/windows test matrix, the v1.0.0 tag, and the release
+jobs that publish the prebuilt compilers (iridium-linux-x86_64.zip,
+iridium-windows-x86_64.zip and the Windows setup .exe). One known gap
+for that run: this repo has no PAGES_DEPLOY_TOKEN secret, so the Arch
+package's website-upload step will fail while the Linux/Windows
+release jobs publish.
+
 ## [Unreleased] — Stage 6, F1 (the adoption): compiler/*.ir starts using the fallback and the chain; the forbidden-syntax gate is deleted
 
 Two usage commits on `f1-adopt` (one per feature, each citing the
