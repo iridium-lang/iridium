@@ -715,11 +715,12 @@ impl Linker {
                 R_GOTPCREL | R_GOTPCRELX | R_REX_GOTPCRELX | R_GOT32 => {
                     if let Class::External(n) = &class {
                         let n = n.clone();
-                        if self.is_copy_candidate(&n) {
-                            self.register_copy(&n);
-                        } else {
-                            self.get_or_create_ext(&n)?;
-                        }
+                        // GOT references always go through a GLOB_DAT
+                        // slot to the real symbol (e.g. __libc_argv,
+                        // updated by __libc_start_main at runtime);
+                        // a copy would snapshot the load-time value.
+                        // Copy relocations are only for absolute
+                        // relocations against external objects.
                         self.get_or_create_ext(&n)?;
                     }
                     self.got_alloc(obj_idx, r.sym, &class);
