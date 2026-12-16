@@ -1129,7 +1129,7 @@ pub fn link_elf(prog_o: &Path, rt_a: &Path, exe_path: &Path) -> Result<(), Strin
     let seg1_start = cur;
     cur = align_up(cur, 16);
     lk.start_addr = cur;
-    cur += 31;
+    cur += 36;
     for &(oi, si) in &g_text {
         place(&mut lk, &mut cur, oi, si);
     }
@@ -1500,33 +1500,39 @@ pub fn link_elf(prog_o: &Path, rt_a: &Path, exe_path: &Path) -> Result<(), Strin
         }
     }
 
-    // _start.
-    let start_bytes: [u8; 31] = [
+    // _start (mirrors crt1.o: preserve rtld_fini in r9, align the
+    // stack to 16, then padding push + stack_end so the call enters
+    // __libc_start_main with rsp % 16 == 8 as the ABI requires).
+    let start_bytes: [u8; 36] = [
+        0x31, 0xc9, // xor %ecx, %ecx            (init = NULL)
+        0x45, 0x31, 0xc0, // xor %r8d, %r8d      (fini = NULL)
+        0x49, 0x89, 0xd1, // mov %rdx, %r9       (rtld_fini from ld.so)
+        0x48, 0x8b, 0x34, 0x24, // mov (%rsp), %rsi   (argc)
+        0x48, 0x8d, 0x54, 0x24, 0x08, // lea 8(%rsp), %rdx (argv)
+        0x48, 0x83, 0xe4, 0xf0, // and $-16, %rsp
+        0x50, // push %rax                      (padding)
+        0x54, // push %rsp                      (stack_end)
         0x48, 0x8d, 0x3d, 0, 0, 0, 0, // lea main(%rip), %rdi
-        0x48, 0x8b, 0x34, 0x24, // mov (%rsp), %rsi
-        0x48, 0x8d, 0x54, 0x24, 0x08, // lea 8(%rsp), %rdx
-        0x31, 0xc9, // xor %ecx, %ecx
-        0x45, 0x31, 0xc0, // xor %r8d, %r8d
-        0x4d, 0x31, 0xc9, // xor %r9d, %r9d
-        0x54, // push %rsp
         0xe8, 0, 0, 0, 0, // call __libc_start_main@PLT
         0xf4, // hlt
     ];
     {
         let o = off(lk.start_addr);
-        img[o..o + 31].copy_from_slice(&start_bytes);
+        img[o..o + 36].copy_from_slice(&start_bytes);
         let main_def = lk
             .global_defs
             .get("main")
             .copied()
             .ok_or("no `main` symbol defined by the program object")?;
         let main_addr = lk.addr_of(&Class::Defined(main_def.0, main_def.1))?;
-        let v = (main_addr as i64 - 4 - (lk.start_addr as i64 + 3)) as i32;
-        img[o + 3..o + 7].copy_from_slice(&v.to_le_bytes());
+        // lea disp32 at start+26, instruction ends at start+30.
+        let v = (main_addr as i64 - (lk.start_addr as i64 + 30)) as i32;
+        img[o + 26..o + 30].copy_from_slice(&v.to_le_bytes());
         let pi = lk.plt_map["__libc_start_main"];
         let plt_addr = lk.plt_base + 16 * (pi as u64 + 1);
-        let v = (plt_addr as i64 - 4 - (lk.start_addr as i64 + 26)) as i32;
-        img[o + 26..o + 30].copy_from_slice(&v.to_le_bytes());
+        // call disp32 at start+31, instruction ends at start+35.
+        let v = (plt_addr as i64 - (lk.start_addr as i64 + 35)) as i32;
+        img[o + 31..o + 35].copy_from_slice(&v.to_le_bytes());
     }
     put64(&mut img, lk.dso_handle_addr, lk.dso_handle_addr);
 
