@@ -1,0 +1,44 @@
+-- and-chain nil-tests narrow EVERY operand (SPEC §2.5): reaching
+-- the arm's body means every operand was truthy, so each operand's
+-- own `~= nil` test narrows. Pinned after the 5c fix — before it,
+-- only a SOLE `if x ~= nil` narrowed; `if a ~= nil and b ~= nil`
+-- left both optional (the compiler's own sources never noticed
+-- because their chain locals were Unknown-typed, which wildcards
+-- every use).
+local a = { "one", "two" }
+local p = a[1]
+local q = a[2]
+if p ~= nil and q ~= nil then
+    print(p .. "|" .. q)
+end
+
+local nums = { 10, 20 }
+local m = nums[1]
+local n = nums[2]
+if m ~= nil and n ~= nil then
+    print(m + n)
+end
+
+-- three operands, and a non-narrowable one in the chain
+local r = { x = "field" }
+local u = a[1]
+local v = a[2]
+if u ~= nil and 1 < 2 and v ~= nil then
+    print(u .. "/" .. v)
+end
+
+-- the global-array shape the fix was found through
+G = { "ga", "gb" }
+local gs = G[1]
+local gt = G[2]
+if gs ~= nil and gt ~= nil then
+    print(gs .. "!" .. gt)
+end
+
+-- records
+local rec = { xs = { 1, 2 }, ys = { "a", "b" } }
+local e = rec.xs[1]
+local f = rec.ys[2]
+if e ~= nil and f ~= nil then
+    print(e, f)
+end

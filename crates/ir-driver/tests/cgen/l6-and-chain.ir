@@ -1,0 +1,28 @@
+-- F1: the and-chain's rhs is typed under the lhs's nil-tests (SPEC
+-- 2.5) — `x ~= nil and x.f` needs x as T INSIDE the rhs: these
+-- shapes were BAD_OPERATION / "a record? has no fields" before F1.
+local xs = { 10, 20 }
+local q = xs[3]
+if q ~= nil and q + 1 > 5 then
+    print("never")
+end
+local q2 = xs[1]
+if q2 ~= nil and q2 + 1 > 5 then
+    print("q2", q2 + 1)
+end
+function find(i: int)
+    if i == 1 then
+        return { name = "one", n = 1 }
+    end
+    return nil
+end
+local p = find(1)
+if p ~= nil and p.name ~= "zzz" and p.n > 0 then
+    print(p.name, p.n)
+end
+-- a four-operand chain with a non-narrowing middle
+local w = xs[1]
+local rr = find(1)
+if w ~= nil and w > 5 and rr ~= nil and rr.name ~= "x" then
+    print(w, rr.name)
+end

@@ -188,3 +188,14 @@ fn ui_panics() {
 fn ui_memory() {
     run_dir("memory", "check");
 }
+
+/// Module cases run like run-pass (stdout checked against `.out`,
+/// first line `// exit: N`) — the only place where a module program's
+/// observable load-time behavior (e.g. SPEC §9 memoization: a module
+/// top level runs exactly once, diamond dependencies share one
+/// instance) is pinned by an expectation file rather than only
+/// cross-tier agreement.
+#[test]
+fn ui_modules() {
+    run_dir("modules", "run");
+}

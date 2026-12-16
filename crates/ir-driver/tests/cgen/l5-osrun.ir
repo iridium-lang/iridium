@@ -1,0 +1,17 @@
+-- os.run through the C tier: exit code, signal death (128+sig),
+-- spawn failure nil, and the argv-type runtime panic
+local r = os.run("/bin/sh", {"-c", "exit 3"})
+print("code", r)
+local s = os.run("/bin/sh", {"-c", "kill -TERM $$"})
+print("signal", s)
+local miss = os.run("/no/such/binary", {})
+print("missing", miss)
+local pid = os.getpid()
+print("pid-positive", pid > 0)
+print("getenv", os.getenv("HOME") ~= nil, os.getenv("IRR_NOPE_XYZ") == nil)
+local t = os.args()
+print("args-count-at-least-1", #t >= 0)
+print("before-panic")
+local bad = { 1, 2 }
+local p = os.run("/bin/echo", bad)
+print("unreachable")

@@ -1,0 +1,5 @@
+-- SPEC §4: reassigning a local keeps its declared type, so a record
+-- local cannot be reassigned to a record of a different shape.
+local p = { x = 1, y = 2 }
+p = { a = 1, b = 2 }
+print(p.x)

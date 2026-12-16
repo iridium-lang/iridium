@@ -39,11 +39,133 @@ pub struct MirProgram {
     /// Function id -> MIR function index (identical order, but main is
     /// appended last as `funcs[len]`).
     pub main: usize,
-    /// Number of chunk globals (the main chunk's slots 0..N). Function
-    /// bodies address them as `Place::Global(i)`; the store is filled
-    /// by the main prologue (`Stmt::BindGlobal`) and kept live by the
-    /// executor for the whole run. Phase 8.
+    /// Number of chunk globals (the main chunk's slots 0..N).
+    /// Function bodies address them as `Place::Global(i)`; the main
+    /// chunk's execution view (see [`main_for_execution`]) rewrites
+    /// its own global slots to `Global` places too, so every tier
+    /// addresses the one runtime store. Phase 8.
     pub n_globals: usize,
+}
+
+/// The main chunk's EXECUTION view: a copy of the lowered chunk in
+/// which every `Place::Local(i)` with `i < n_globals` is rewritten to
+/// `Place::Global(i)`, recursively through field/index projections
+/// and copy/move operands.
+///
+/// Why a rewrite instead of lowering globals as `Global` places from
+/// the start: the MIR analyses (partial moves, borrow conflicts,
+/// iterator invalidation, drop elaboration, definite init) reason
+/// about the chunk's globals as its `Local` slots — the lowering
+/// keeps that shape, the analyses run on it, and only the executors
+/// (the MIR interpreter and the native backend) swap in this view.
+/// `--emit=mir` prints the un-rewritten program.
+///
+/// This closes a three-tier divergence: main-chunk writes used to
+/// live in main's frame slots and were *mirrored* into the global
+/// store (one direction only), so a function mutating a global was
+/// invisible to the chunk and vice versa, and a move out of a global
+/// poisoned the slot but not the store — while the tree interpreter
+/// has always treated the globals table as the single source of
+/// truth. After the rewrite all three tiers do exactly that.
+pub fn main_for_execution(prog: &MirProgram) -> MirFn {
+    let mut f = prog.funcs[prog.main].clone();
+    let n = prog.n_globals;
+    for blk in f.blocks.iter_mut() {
+        for s in blk.stmts.iter_mut() {
+            rewrite_stmt_places(s, n);
+        }
+        match &mut blk.term {
+            Term::Branch { cond, .. } => rewrite_operand(cond, n),
+            Term::Return(Some(v), _) => rewrite_operand(v, n),
+            Term::Goto(..) | Term::Return(None, _) | Term::Abort(..) => {}
+        }
+    }
+    f
+}
+
+/// Rewrite one statement's places (write targets, read bases,
+/// operands). The match is exhaustive so a future `Stmt` variant
+/// fails the build until it is taught to the execution view.
+fn rewrite_stmt_places(s: &mut Stmt, n_globals: usize) {
+    match s {
+        Stmt::Assign { place, value, .. } => {
+            rewrite_place(place, n_globals);
+            rewrite_operand(value, n_globals);
+        }
+        Stmt::GetField { place, base, .. } => {
+            rewrite_place(place, n_globals);
+            rewrite_place(base, n_globals);
+        }
+        Stmt::GetIndex { place, base, index, .. } => {
+            rewrite_place(place, n_globals);
+            rewrite_place(base, n_globals);
+            rewrite_operand(index, n_globals);
+        }
+        Stmt::SetField { base, value, .. } => {
+            rewrite_place(base, n_globals);
+            rewrite_operand(value, n_globals);
+        }
+        Stmt::SetIndex { base, index, value, .. } => {
+            rewrite_place(base, n_globals);
+            rewrite_operand(index, n_globals);
+            rewrite_operand(value, n_globals);
+        }
+        Stmt::Bin { place, lhs, rhs, .. }
+        | Stmt::Concat { place, lhs, rhs, .. }
+        | Stmt::Cmp { place, lhs, rhs, .. } => {
+            rewrite_place(place, n_globals);
+            rewrite_operand(lhs, n_globals);
+            rewrite_operand(rhs, n_globals);
+        }
+        Stmt::Un { place, operand, .. } | Stmt::Len { place, operand, .. } => {
+            rewrite_place(place, n_globals);
+            rewrite_operand(operand, n_globals);
+        }
+        Stmt::DeepCopy { place, base, .. } => {
+            rewrite_place(place, n_globals);
+            rewrite_operand(base, n_globals);
+        }
+        Stmt::Array { place, items, .. } => {
+            rewrite_place(place, n_globals);
+            for o in items.iter_mut() {
+                rewrite_operand(o, n_globals);
+            }
+        }
+        Stmt::Record { place, fields, .. } => {
+            rewrite_place(place, n_globals);
+            for (_, o) in fields.iter_mut() {
+                rewrite_operand(o, n_globals);
+            }
+        }
+        Stmt::Drop(p, _) => rewrite_place(p, n_globals),
+        Stmt::Call { place, args, .. } => {
+            rewrite_place(place, n_globals);
+            for o in args.iter_mut() {
+                rewrite_operand(o, n_globals);
+            }
+        }
+        Stmt::Use(o, _) => rewrite_operand(o, n_globals),
+    }
+}
+
+fn rewrite_place(p: &mut Place, n_globals: usize) {
+    match p {
+        Place::Local(l) if *l < n_globals => *p = Place::Global(*l),
+        Place::Local(_) => {}
+        Place::Global(_) => {}
+        Place::Field { base, .. } => rewrite_place(base, n_globals),
+        Place::Index { base, index, .. } => {
+            rewrite_place(base, n_globals);
+            rewrite_place(index, n_globals);
+        }
+    }
+}
+
+fn rewrite_operand(o: &mut Operand, n_globals: usize) {
+    match o {
+        Operand::Copy(p) | Operand::Move(p) => rewrite_place(p, n_globals),
+        Operand::Const(_) => {}
+    }
 }
 
 /// Lower every function plus the top-level chunk. Panics are turned
@@ -71,11 +193,11 @@ pub fn lower_program(an: &Analysis) -> MirProgram {
 /// Map from an AST span key to the resolution — same keying the
 /// interpreter uses.
 fn res_of(an: &Analysis, span: Span) -> Option<Res> {
-    an.resolutions.get(&(span.lo, span.hi)).cloned()
+    an.resolutions.get(&span.key()).cloned()
 }
 
 fn ty_of(an: &Analysis, span: Span) -> Ty {
-    an.types.get(&(span.lo, span.hi)).cloned().unwrap_or(Ty::Unknown)
+    an.types.get(&span.key()).cloned().unwrap_or(Ty::Unknown)
 }
 
 /// A local-slot allocator: source locals get stable ids, temps get
@@ -90,7 +212,7 @@ struct Slots {
     /// interpreter ignores it.
     tys: Vec<ir_hir::Ty>,
     /// span-key -> local id, for named bindings
-    by_decl: BTreeMap<(usize, usize), usize>,
+    by_decl: BTreeMap<ir_span::SpanKey, usize>,
     next_temp: usize,
 }
 
@@ -109,7 +231,7 @@ impl Slots {
     /// Declare a source-named slot (params and locals). Re-declaring
     /// the same span reuses the slot (analysis rounds may re-record).
     fn named(&mut self, name: &str, span: Span, owning: bool, ty: ir_hir::Ty) -> usize {
-        let key = (span.lo, span.hi);
+        let key = span.key();
         if let Some(&i) = self.by_decl.get(&key) {
             return i;
         }
@@ -158,16 +280,12 @@ fn lower_fn(
     b.finish()
 }
 
-/// The top-level chunk: globals are its locals. Its FIRST statements
-/// publish each global slot into the runtime global store
-/// (`Stmt::BindGlobal`), so function bodies — which address globals
-/// as `Place::Global` — read the same storage the chunk writes. After
-/// the prologue, chunk-local `Place::Local(i)` and the store's
-/// `Global(i)` alias the same value only through the executor keeping
-/// them in sync: chunk writes go to both (the executor's BindGlobal
-/// is re-executed per write is NOT needed — writes through `Assign`
-/// on a Local slot in main are mirrored by the executor: main's frame
-/// slots ARE the store; see interp.rs).
+/// The top-level chunk: globals are its locals (the analyses reason
+/// about them as `Local` slots). For EXECUTION, the executors swap in
+/// [`main_for_execution`]'s view, where those slots become
+/// `Place::Global` — the runtime global store — exactly how function
+/// bodies address them. No prologue is needed: the chunk's own
+/// assignments initialize the store through the same places.
 fn lower_chunk(an: &Analysis) -> MirFn {
     let mut slots = Slots::new();
     let mut param_ids: Vec<usize> = Vec::new();
@@ -176,10 +294,6 @@ fn lower_chunk(an: &Analysis) -> MirFn {
     }
     let _ = &mut param_ids;
     let mut b = Builder::new_main(an, slots, "main".to_string(), Vec::new());
-    // prologue: publish every global slot into the store
-    for (i, g) in an.program.globals.iter().enumerate() {
-        b.push_stmt(Stmt::BindGlobal { idx: i, span: g.span });
-    }
     b.block(&an.program.main, ROOT);
     b.finish()
 }
@@ -397,7 +511,7 @@ impl<'a> Builder<'a> {
         // Slot ids are allocated to mirror the HIR tables exactly
         // (function locals in HIR order; chunk globals in table
         // order), so a resolution index IS a slot id.
-        let res = self.an.resolutions.get(&(span.lo, span.hi))?;
+        let res = self.an.resolutions.get(&span.key())?;
         match res {
             Res::Local(_, idx) => Some(Place::Local(*idx)),
             Res::Global(idx) if self.is_main => Some(Place::Local(*idx)),
@@ -719,6 +833,16 @@ impl<'a> Builder<'a> {
                 out
             }
             a::Expr::Bin { op, lhs, rhs, span } => {
+                // and/or short-circuit through control flow and must
+                // own the lowering of BOTH operands: lowering them
+                // eagerly here first would emit their statements twice
+                // and, when an operand is itself an and/or, interleave
+                // two short_circuit block sequences into one scrambled
+                // CFG (self-looping blocks, branches on the wrong
+                // temp). Dispatch before touching the operands.
+                if matches!(op, BinOp::And | BinOp::Or) {
+                    return self.short_circuit(*op, lhs, rhs, *span);
+                }
                 let borrow = matches!(
                     op,
                     BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge
@@ -744,11 +868,6 @@ impl<'a> Builder<'a> {
                             rhs: r,
                             span: *span,
                         }
-                    }
-                    BinOp::And | BinOp::Or => {
-                        // short-circuit needs control flow; lower as
-                        // explicit branch into a temp
-                        return self.short_circuit(*op, lhs, rhs, *span);
                     }
                     _ => Stmt::Bin {
                         place: out.clone(),
@@ -784,16 +903,29 @@ impl<'a> Builder<'a> {
                 let mut named: Vec<(String, Operand)> = Vec::new();
                 for f in fields {
                     match f {
-                        a::TableField::Pos(v) => positional.push(self.expr(v)),
+                        // The tree tier's Table constructor evaluates
+                        // field values with a BORROWING read (eval →
+                        // Rc clone; ir-interp's Expr::Table arm) — the
+                        // source stays usable after the literal. The
+                        // moving reads here poisoned the source on
+                        // MIR/native for owning values: `local t = {a
+                        // = x}` left x unusable on those tiers while
+                        // tree printed `#x` fine. (The move shape was
+                        // unreachable until 5c's global type-flow fix
+                        // started typing table-literal globals; the
+                        // module-export tables then poisoned every
+                        // multi-required module's globals — the
+                        // Stage 5c corpus caught the divergence.)
+                        a::TableField::Pos(v) => positional.push(self.expr_borrow(v)),
                         a::TableField::Named { name, value } => {
-                            named.push((name.name.clone(), self.expr(value)))
+                            named.push((name.name.clone(), self.expr_borrow(value)))
                         }
                         a::TableField::Indexed { key, value } => {
                             // sparse array literal: lower as named with
                             // numeric key note; Phase 3 MVP treats these
                             // as positional in order
                             let _ = key;
-                            positional.push(self.expr(value));
+                            positional.push(self.expr_borrow(value));
                         }
                     }
                 }
@@ -902,8 +1034,31 @@ impl<'a> Builder<'a> {
     /// Short-circuit `and`/`or` via control flow.
     fn short_circuit(&mut self, op: BinOp, lhs: &a::Expr, rhs: &a::Expr, span: Span) -> Place {
         // `a and b` / `a or b` yield one of the operands' values — the
-        // unified operand type (HIR's And/Or rule).
-        let out = Place::local(self.slots.temp(ty_of(self.an, span)));
+        // unified operand type (HIR's And/Or rule). F1 or-fallback:
+        // the temp holds the LHS's value transiently — for
+        // `x or default` (x: T?) that value may be nil, and the truthy
+        // test that routes the branch is a TAG read. An unboxed scalar
+        // temp (native slot_kind Int/Float/Bool) drops the tag on the
+        // first Assign — a nil lhs would re-box as the scalar zero
+        // (int 0 is truthy!) and skip the default. Box the temp
+        // (allocate it as `T?`) exactly when the fallback shape is
+        // present — lhs nil-able, result non-opt. Bool `or`/`and`
+        // temps and same-ty value ors keep the pre-F1 unboxed slots,
+        // so their emission is byte-identical; the MIR interpreter is
+        // Value-based (no slot kinds) and the C backend's slots are
+        // uniform Vals, so only the native tier needed this.
+        let ty = ty_of(self.an, span);
+        let temp_ty = if matches!(op, BinOp::Or) {
+            let lt = ty_of(self.an, lhs.span());
+            if matches!(lt, Ty::Opt(_)) && !matches!(ty, Ty::Opt(_)) {
+                Ty::Opt(Box::new(ty))
+            } else {
+                ty
+            }
+        } else {
+            ty
+        };
+        let out = Place::local(self.slots.temp(temp_ty));
         let l = self.expr(lhs);
         // out = l; if l truthy (and) / falsy (or) -> out = rhs
         self.push_stmt(Stmt::Assign { place: out.clone(), value: l, span });
@@ -917,11 +1072,19 @@ impl<'a> Builder<'a> {
             (join, rhs_blk)
         };
         self.seal_into(cur, Term::Branch { cond, then_blk: t, else_blk: e, span });
-        // rhs block
+        // rhs block. The rhs may itself contain and/or: its lowering
+        // seals rhs_blk with the nested branch structure and leaves
+        // `cur` wherever the rhs evaluation really ends (the nested
+        // join). Continue from THERE — re-sealing the stale rhs_blk
+        // would clobber the nested blocks (lost statements, joins
+        // keeping their self-loop placeholder). Same discipline as
+        // if_chain's "the arm's real tail block is whatever cur is
+        // after lowering its body".
         self.switch_to(rhs_blk);
         let r = self.expr(rhs);
         self.push_stmt(Stmt::Assign { place: out.clone(), value: r, span });
-        self.seal_into(rhs_blk, Term::Goto(join));
+        let end = self.cur_id;
+        self.seal_into(end, Term::Goto(join));
         // join stays open as the new current block
         self.switch_to(join);
         out
@@ -1099,10 +1262,17 @@ impl<'a> Builder<'a> {
                 // truthiness test borrows (see While): `repeat ... until t`
                 // leaves `t` usable afterwards, like the tree-walker.
                 let c = self.expr_borrow(cond);
+                // `repeat body until cond` EXITS when cond is true:
+                // then = exit, else = the body. (The original lowering
+                // had the arms swapped — repeat degenerated into a
+                // while-do — found by Stage 5c's C backend differential
+                // on `repeat ... until true`; the corpus had no repeat
+                // loop, so every tier-differential missed it. The tree
+                // interpreter (ir-interp Repeat) was always right.)
                 self.seal(Term::Branch {
                     cond: c,
-                    then_blk: body_blk,
-                    else_blk: exit,
+                    then_blk: exit,
+                    else_blk: body_blk,
                     span: cond.span(),
                 });
                 self.loops.pop();
@@ -1136,6 +1306,11 @@ impl<'a> Builder<'a> {
                 });
                 let limit_op = self.expr(limit);
                 let limit_ty = ty_of(self.an, limit.span());
+                // the sign comparison's zero-const kind: the STEP
+                // SLOT's type (the limit's — see the temp below); the
+                // loop var's own type is not reliably Float at
+                // lowering time
+                let step_is_float = limit_ty == Ty::Float;
                 let limit_slot = self.slots.temp(limit_ty);
                 self.push_stmt(Stmt::Assign {
                     place: Place::local(limit_slot),
@@ -1147,29 +1322,187 @@ impl<'a> Builder<'a> {
                     Some(e) => self.expr(e),
                     None => Operand::Const(Const::Int(1)),
                 };
+                // the step's static sign: a literal step picks the
+                // comparison direction at lowering; a runtime step
+                // gets a sign-branch CFG. Found by Stage 5c's C-backend
+                // differential: the header ALWAYS tested `i <= limit`,
+                // so a negative step never iterated on the MIR/native
+                // tiers (the tree interpreter branches on the sign and
+                // was the only correct tier — the corpus had no
+                // negative-step loop).
+                let step_sign: Option<i32> = match &step_val {
+                    Operand::Const(Const::Int(i)) => Some(if *i > 0 {
+                        1
+                    } else if *i < 0 {
+                        -1
+                    } else {
+                        0
+                    }),
+                    Operand::Const(Const::Float(f)) => Some(if *f > 0.0 {
+                        1
+                    } else if *f < 0.0 {
+                        -1
+                    } else {
+                        0
+                    }),
+                    _ => None,
+                };
                 self.push_stmt(Stmt::Assign {
                     place: Place::local(step_slot),
                     value: step_val,
                     span: var.span,
                 });
-                self.seal(Term::Goto(header));
 
-                // header: i <= limit ? body : exit
-                self.switch_to(header);
-                let cmp = Place::local(self.slots.temp(Ty::Bool));
-                self.push_stmt(Stmt::Cmp {
-                    place: cmp.clone(),
-                    op: BinOp::Le,
-                    lhs: Operand::Copy(Place::local(ivar)),
-                    rhs: Operand::Copy(Place::local(limit_slot)),
-                    span: var.span,
-                });
-                self.seal(Term::Branch {
-                    cond: Operand::Copy(cmp),
-                    then_blk: body_blk,
-                    else_blk: exit,
-                    span: var.span,
-                });
+                // the direction rule (the tree interpreter's):
+                //   up (step > 0)   : i <= limit
+                //   down (step < 0) : i >= limit
+                // an INT step of 0 is the IR0604 step-0 panic (the
+                // tree's, at the step's span); a FLOAT 0/-0.0 step
+                // runs zero iterations. The step-0 abort is Term::
+                // Abort's first producer.
+                let var_is_float = step_is_float;
+                let zero_msg = "the `for` step is 0; the loop would never end".to_string();
+                let zero_span = step
+                    .as_ref()
+                    .map(|e| e.span())
+                    .unwrap_or(var.span);
+                match step_sign {
+                    // (sign values are only -1/0/1; the guards keep
+                    // the match exhaustive for any sign encoding)
+                    Some(s) if s > 0 => {
+                        self.seal(Term::Goto(header));
+                        self.switch_to(header);
+                        let cmp = Place::local(self.slots.temp(Ty::Bool));
+                        self.push_stmt(Stmt::Cmp {
+                            place: cmp.clone(),
+                            op: BinOp::Le,
+                            lhs: Operand::Copy(Place::local(ivar)),
+                            rhs: Operand::Copy(Place::local(limit_slot)),
+                            span: var.span,
+                        });
+                        self.seal(Term::Branch {
+                            cond: Operand::Copy(cmp),
+                            then_blk: body_blk,
+                            else_blk: exit,
+                            span: var.span,
+                        });
+                    }
+                    Some(s) if s < 0 => {
+                        self.seal(Term::Goto(header));
+                        self.switch_to(header);
+                        let cmp = Place::local(self.slots.temp(Ty::Bool));
+                        self.push_stmt(Stmt::Cmp {
+                            place: cmp.clone(),
+                            op: BinOp::Ge,
+                            lhs: Operand::Copy(Place::local(ivar)),
+                            rhs: Operand::Copy(Place::local(limit_slot)),
+                            span: var.span,
+                        });
+                        self.seal(Term::Branch {
+                            cond: Operand::Copy(cmp),
+                            then_blk: body_blk,
+                            else_blk: exit,
+                            span: var.span,
+                        });
+                    }
+                    Some(_) => {
+                        // a literal 0 step: int → the step-0 abort
+                        // before the loop (the body lowers into
+                        // unreachable blocks); float → zero iterations
+                        if var_is_float {
+                            self.seal(Term::Goto(exit));
+                        } else {
+                            let z = self.new_block();
+                            self.seal(Term::Goto(z));
+                            self.switch_to(z);
+                            self.seal(Term::Abort(zero_msg, zero_span));
+                        }
+                    }
+                    None => {
+                        // a runtime step: branch on the sign at run
+                        // time. header tests `step > 0`; the middle
+                        // block tests `step < 0`; the leftover block
+                        // is the zero case (int: abort; float: exit —
+                        // a -0.0 step runs zero iterations, like the
+                        // tree).
+                        let up_blk = self.new_block();
+                        let mid_blk = self.new_block();
+                        let down_blk = self.new_block();
+                        let rest_blk = self.new_block();
+                        let zero_const = if var_is_float {
+                            Operand::Const(Const::Float(0.0))
+                        } else {
+                            Operand::Const(Const::Int(0))
+                        };
+                        self.seal(Term::Goto(header));
+                        self.switch_to(header);
+                        let pos = Place::local(self.slots.temp(Ty::Bool));
+                        self.push_stmt(Stmt::Cmp {
+                            place: pos.clone(),
+                            op: BinOp::Gt,
+                            lhs: Operand::Copy(Place::local(step_slot)),
+                            rhs: zero_const.clone(),
+                            span: var.span,
+                        });
+                        self.seal(Term::Branch {
+                            cond: Operand::Copy(pos),
+                            then_blk: up_blk,
+                            else_blk: mid_blk,
+                            span: var.span,
+                        });
+                        self.switch_to(mid_blk);
+                        let neg = Place::local(self.slots.temp(Ty::Bool));
+                        self.push_stmt(Stmt::Cmp {
+                            place: neg.clone(),
+                            op: BinOp::Lt,
+                            lhs: Operand::Copy(Place::local(step_slot)),
+                            rhs: zero_const,
+                            span: var.span,
+                        });
+                        self.seal(Term::Branch {
+                            cond: Operand::Copy(neg),
+                            then_blk: down_blk,
+                            else_blk: rest_blk,
+                            span: var.span,
+                        });
+                        self.switch_to(rest_blk);
+                        if var_is_float {
+                            self.seal(Term::Goto(exit));
+                        } else {
+                            self.seal(Term::Abort(zero_msg, zero_span));
+                        }
+                        self.switch_to(up_blk);
+                        let c1 = Place::local(self.slots.temp(Ty::Bool));
+                        self.push_stmt(Stmt::Cmp {
+                            place: c1.clone(),
+                            op: BinOp::Le,
+                            lhs: Operand::Copy(Place::local(ivar)),
+                            rhs: Operand::Copy(Place::local(limit_slot)),
+                            span: var.span,
+                        });
+                        self.seal(Term::Branch {
+                            cond: Operand::Copy(c1),
+                            then_blk: body_blk,
+                            else_blk: exit,
+                            span: var.span,
+                        });
+                        self.switch_to(down_blk);
+                        let c2 = Place::local(self.slots.temp(Ty::Bool));
+                        self.push_stmt(Stmt::Cmp {
+                            place: c2.clone(),
+                            op: BinOp::Ge,
+                            lhs: Operand::Copy(Place::local(ivar)),
+                            rhs: Operand::Copy(Place::local(limit_slot)),
+                            span: var.span,
+                        });
+                        self.seal(Term::Branch {
+                            cond: Operand::Copy(c2),
+                            then_blk: body_blk,
+                            else_blk: exit,
+                            span: var.span,
+                        });
+                    }
+                }
 
                 // body
                 let sc = self.open_scope();

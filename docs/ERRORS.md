@@ -105,6 +105,26 @@ explanation (`ir explain CODE` prints the same text).
 A `return` value does not match the function's declared return type.
 ```
 
+## `IR0306` — wrong record shape
+
+```text
+A record-typed local was reassigned to a record of a different shape.
+
+Bad:
+    local p = { x = 1, y = 2 }
+    p = { a = 1, b = 2 }
+
+Fixed:
+    local p = { x = 1, y = 2 }
+    p = { x = 3, y = 4 }        -- same fields
+    -- or a fresh binding for the other shape:
+    local q = { a = 1, b = 2 }
+
+Reassigning keeps the declared type (SPEC §4): a record's
+fields are fixed at its first binding. Rename, typo, add or
+drop a field and the shapes differ — the error shows both.
+```
+
 ## `IR0382` — use after move
 
 ```text

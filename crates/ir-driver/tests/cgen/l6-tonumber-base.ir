@@ -1,0 +1,24 @@
+-- F0-2: tonumber(s, base) — the SPEC 2.4 base form. The shared
+-- parse (from_str_radix parity) on every tier; nil for non-strings,
+-- non-int bases, out-of-range bases and parse failures.
+print(tonumber("42", 10))
+print(tonumber("ff", 16))
+print(tonumber("FF", 16))
+print(tonumber("777", 8))
+print(tonumber("zZ", 36))
+print(tonumber("+42", 10))
+print(tonumber("-9223372036854775808", 10))
+print(tonumber("+9223372036854775808", 10))
+print(tonumber("2", 2))
+print(tonumber(" 1", 10))
+print(tonumber("1.5", 10))
+print(tonumber("42", "10"))
+print(tonumber(42, 10))
+print(tonumber("1", 37))
+local v = tonumber("21", 10)
+if v ~= nil then
+    print(v * 2)
+end
+-- the one-argument form is unchanged
+print(tonumber("42"))
+print(tonumber(42))

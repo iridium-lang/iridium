@@ -109,10 +109,13 @@ cargo run -q -p ir-driver -- repl                          # interactive REPL
 
 ## Design docs
 
+- [TOUR.md](docs/TOUR.md) — the 15-minute language tour, every snippet runnable
+- [CHEATSHEET.md](docs/CHEATSHEET.md) — the syntax on one page
 - [SPEC.md](docs/SPEC.md) — grammar (EBNF), types, ownership, drop order, panics
 - [SYNTAX.md](docs/SYNTAX.md) — the 10 open questions answered + 12 example programs
 - [MEMORY_MODEL.md](docs/MEMORY_MODEL.md) — guarantees per mode, leak policy, honest limits
 - [ARCHITECTURE.md](docs/ARCHITECTURE.md) — crate graph, MIR design, backend choice
 - [ERRORS.md](docs/ERRORS.md) — every diagnostic code and its explanation
 - [USAGE.md](docs/USAGE.md) — install, CLI reference, examples, REPL, formatting
+- [examples/README.md](examples/README.md) — the runnable examples gallery
 - [target-diagnostics/](docs/target-diagnostics/) — 40 exact intended outputs for common mistakes

@@ -1,0 +1,43 @@
+-- break/continue in NESTED loops: each binds its own loop
+local out = 0
+for i = 1, 3 do
+    for j = 1, 3 do
+        if j == 2 then
+            continue
+        end
+        if i == 3 then
+            break
+        end
+        out += 10 * i + j
+    end
+end
+print(out)
+
+local i = 0
+while true do
+    i += 1
+    local j = 0
+    repeat
+        j += 1
+        if j == 2 then
+            break
+        end
+    until false
+    if i == 2 then
+        break
+    end
+    print("iter", i, "j", j)
+end
+print("done", i)
+
+for a = 1, 9 do
+    if a % 2 == 0 then
+        continue
+    end
+    for b = 1, 9 do
+        if b == 3 then
+            break
+        end
+        print("ab", a, b)
+    end
+end

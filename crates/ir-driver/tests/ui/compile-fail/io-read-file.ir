@@ -1,0 +1,4 @@
+-- io.read_file: string? — checked like every other std signature
+local a = io.read_file()
+local b = io.read_file(42)
+local c: int = io.read_file("data.txt")

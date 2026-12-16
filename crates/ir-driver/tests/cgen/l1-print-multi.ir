@@ -1,0 +1,4 @@
+print()
+print("a", 1, 2.5, nil, true, false)
+print(1, 2)
+print("done", "!")

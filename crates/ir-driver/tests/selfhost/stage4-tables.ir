@@ -1,0 +1,76 @@
+-- stage4-tables.ir — Stage 4 pin driver: prints compiler/analyze.ir's
+-- builtin table and compiler/stdfn.ir's name table in the pin format
+-- (UNIT-SEP separated), matched by tests/stage4.rs against the Rust
+-- Builtin enum and StdFn::ALL exhaustively.
+
+local AN = require("./compiler/analyze")
+local S = require("./compiler/stdfn")
+
+-- builtins: NAME<US>ID, in enum order, plus the pairs->Iter alias
+local i = 1
+while i <= 6 do
+    print(AN.builtin_name(i) .. "\u{1f}" .. tostring(i))
+    i += 1
+end
+print("pairs" .. "\u{1f}" .. tostring(AN.builtin_from_name("pairs")))
+print("ipairs-alias" .. "\u{1f}" .. tostring(AN.builtin_from_name("ipairs")))
+
+-- stdfn: std<US>DISCRIMINANT<US>FULLNAME in ALL order
+local n = S.count()
+i = 1
+while i <= n do
+    print("std" .. "\u{1f}" .. tostring(S.std_disc(i)) .. "\u{1f}" .. S.std_full(i))
+    i += 1
+end
+
+-- stdfn return types (slice 4b's STD_RET): stdret<US>DISCRIMINANT<US>SHAPE,
+-- matched against Rust's StdFn::ret_ty().show() exhaustively
+i = 1
+while i <= n do
+    print("stdret" .. "\u{1f}" .. tostring(S.std_disc(i)) .. "\u{1f}" .. S.std_ret(i))
+    i += 1
+end
+
+-- stdfn arity triple (slice 4d): stdarity<US>DISCRIMINANT<US>ARITY<US>MIN<US>MAX
+-- with -1 for Rust's usize::MAX (variadic arity / no max ceiling)
+i = 1
+while i <= n do
+    print("stdarity" .. "\u{1f}" .. tostring(S.std_disc(i)) .. "\u{1f}" .. tostring(S.std_arity(i)) .. "\u{1f}" .. tostring(S.std_min(i)) .. "\u{1f}" .. tostring(S.std_max(i)))
+    i += 1
+end
+
+-- stdfn parameter shapes (slice 4d): stdparams<US>DISCRIMINANT<US>SHAPES
+-- (s=Str i=Int o=OptInt n=Num a=Arr y=Any, one char per parameter)
+i = 1
+while i <= n do
+    print("stdparams" .. "\u{1f}" .. tostring(S.std_disc(i)) .. "\u{1f}" .. S.std_params_str(i))
+    i += 1
+end
+
+-- the per-parameter kind accessors and Param::show for every kind
+i = 1
+while i <= n do
+    local s = S.std_params_str(i)
+    local j = 1
+    local m = #s
+    while j <= m do
+        local pk = S.std_param(i, j)
+        print("stdparam" .. "\u{1f}" .. tostring(S.std_disc(i)) .. "\u{1f}" .. tostring(j) .. "\u{1f}" .. tostring(pk) .. "\u{1f}" .. S.param_show(pk))
+        j += 1
+    end
+    -- past the declared shapes: 0, never param-checked
+    print("stdparam" .. "\u{1f}" .. tostring(S.std_disc(i)) .. "\u{1f}" .. tostring(m + 1) .. "\u{1f}" .. tostring(S.std_param(i, m + 1)) .. "\u{1f}" .. "none")
+    i += 1
+end
+
+-- the mutating set (insert/remove/sort/reverse): stdmut<US>DISCRIMINANT<US>0/1
+i = 1
+while i <= n do
+    local m = 0
+    if S.std_mutates(i) then
+        m = 1
+    end
+    print("stdmut" .. "\u{1f}" .. tostring(S.std_disc(i)) .. "\u{1f}" .. tostring(m))
+    i += 1
+end
+os.exit(0)

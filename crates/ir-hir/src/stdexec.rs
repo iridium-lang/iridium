@@ -52,6 +52,25 @@ pub fn fmt_float(f: f64) -> String {
     }
 }
 
+/// `tonumber(s, base)` (F0, SPEC §2.4): parse `s` as a base-`base`
+/// integer with EXACTLY `i64::from_str_radix`'s grammar — an
+/// optional `+`/`-` sign, then one or more digits `0-9`/`a-z`/`A-Z`
+/// (case-folded), and nothing else (no whitespace trim, no `0x`
+/// prefix). Returns `None` on every parse error: empty or sign-only
+/// input, a stray character, and overflow — including the `i64::MIN`
+/// edge (`-9223372036854775808` parses; `+9223372036854775808`
+/// overflows). A `base` outside `2..=36` is `None` too
+/// (`from_str_radix` panics there; the language returns nil instead
+/// of panicking). One shared implementation, used by the tree
+/// interpreter, the MIR interpreter and `ir-rt`'s `irrt_tonumber2` —
+/// `rt/runtime.c`'s `rt_parse_i64_radix` mirrors it byte for byte.
+pub fn parse_int_radix(s: &str, base: i64) -> Option<i64> {
+    if !(2..=36).contains(&base) {
+        return None;
+    }
+    i64::from_str_radix(s, base as u32).ok()
+}
+
 /// `{}`-slot formatting (SPEC §13 `string.format`): every `{}` is
 /// replaced by the next argument's display form; `{{`/`}}` escape.
 pub fn format_slots(fmt: &str, args: &[String]) -> Result<String, String> {
@@ -94,15 +113,20 @@ pub fn format_slots(fmt: &str, args: &[String]) -> Result<String, String> {
 }
 
 /// Checked 1-based inclusive slice over code points (string.sub
-/// semantics: clamping like Lua's, never a panic).
-fn cps_sub(s: &[char], from: i64, to: Option<i64>) -> String {
-    let n = s.len() as i64;
+/// semantics: clamping like Lua's, never a panic). Walks the
+/// iterator — no Vec<char> of the whole string per call (the
+/// self-hosted lexer slices every token out of its source).
+fn cps_sub(s: &str, from: i64, to: Option<i64>) -> String {
+    let n = s.chars().count() as i64;
     let from = from.clamp(1, n + 1);
     let to = to.unwrap_or(n).clamp(from - 1, n);
     if from > to {
         return String::new();
     }
-    s[(from - 1) as usize..to as usize].iter().collect()
+    s.chars()
+        .skip((from - 1) as usize)
+        .take((to - from + 1) as usize)
+        .collect()
 }
 
 /// Total-order comparison for `table.sort`: ints/floats numerically,
@@ -166,6 +190,13 @@ pub fn call_std<H: StdHost>(h: &H, f: StdFn, argv: &[H::Val]) -> Result<H::Val, 
             let s = want_str(0)?;
             Ok(h.mk_int(s.chars().count() as i64))
         }
+        // Stage 0: the lexer's view of a source file — one int per
+        // Unicode code point, computed once, O(n)
+        StringCodepoints => {
+            let s = want_str(0)?;
+            let items: Vec<H::Val> = s.chars().map(|c| h.mk_int(c as u32 as i64)).collect();
+            Ok(h.mk_array(items))
+        }
         StringSub => {
             let s = want_str(0)?;
             let from = want_int(1)?;
@@ -181,8 +212,7 @@ pub fn call_std<H: StdHost>(h: &H, f: StdFn, argv: &[H::Val]) -> Result<H::Val, 
                 }
                 None => None,
             };
-            let cs: Vec<char> = s.chars().collect();
-            Ok(h.mk_str(cps_sub(&cs, from, to)))
+            Ok(h.mk_str(cps_sub(&s, from, to)))
         }
         StringUpper => {
             let s = want_str(0)?;
@@ -209,9 +239,10 @@ pub fn call_std<H: StdHost>(h: &H, f: StdFn, argv: &[H::Val]) -> Result<H::Val, 
             if pat.is_empty() {
                 return Ok(h.mk_int(1));
             }
-            // code-point index of the first match
-            let hay: Vec<char> = s.chars().collect();
+            // code-point index of the first match (only the needle
+            // is collected; the haystack walks in place)
             let needle: Vec<char> = pat.chars().collect();
+            let hay: Vec<char> = s.chars().collect();
             if needle.len() > hay.len() {
                 return Ok(h.mk_int(0));
             }
@@ -230,14 +261,13 @@ pub fn call_std<H: StdHost>(h: &H, f: StdFn, argv: &[H::Val]) -> Result<H::Val, 
         StringByte => {
             let s = want_str(0)?;
             let i = want_int(1)?;
-            let cs: Vec<char> = s.chars().collect();
-            let n = cs.len() as i64;
+            let n = s.chars().count() as i64;
             if i < 1 || i > n {
                 return Err(format!(
                     "index {i} is out of range (this string has {n} character(s))"
                 ));
             }
-            let cp = cs[(i - 1) as usize] as u32;
+            let cp = s.chars().nth((i - 1) as usize).unwrap_or('\0') as u32;
             if cp > 0x10FFFF || (0xD800..=0xDFFF).contains(&cp) {
                 return Err("not a valid code point".to_string());
             }
@@ -427,6 +457,107 @@ pub fn call_std<H: StdHost>(h: &H, f: StdFn, argv: &[H::Val]) -> Result<H::Val, 
         // map/filter are higher-order: hosts provide them (they need
         // to call back into Iridium functions)
         TableMap | TableFilter => Err("internal: map/filter are host-provided".to_string()),
+        // ---------- io (Stage 0 bootstrap surface) ----------
+        // Errors are values, not panics: read_file yields nil so the
+        // caller decides what to do (SPEC §13 io).
+        IoReadFile => {
+            let path = want_str(0)?;
+            match std::fs::read_to_string(&path) {
+                Ok(s) => Ok(h.mk_str(s)),
+                // any failure (missing, permission, directory,
+                // not UTF-8, ...) is nil — no panic path
+                Err(_) => Ok(h.mk_nil()),
+            }
+        }
+        IoWriteFile => {
+            let path = want_str(0)?;
+            let text = want_str(1)?;
+            // create-or-truncate, UTF-8; success is a bool so the
+            // caller can branch without a panic path
+            Ok(h.mk_bool(std::fs::write(&path, text.as_bytes()).is_ok()))
+        }
+        IoStderr => {
+            let text = want_str(0)?;
+            // raw write: NO newline is appended — the caller controls
+            // formatting (documented SPEC §13 io)
+            eprint!("{text}");
+            Ok(h.mk_nil())
+        }
+        // os.args/os.exit are host state (process arguments, exit
+        // unwinding) — each tier special-cases them before
+        // dispatching here. Reaching this arm is a wiring bug.
+        OsArgs | OsExit => Err("internal: os functions are host-provided".to_string()),
+        // ---------- os (Stage 5, process services) ----------
+        // These need no host state, so they live HERE — one
+        // implementation shared by every tier (tree, MIR, native),
+        // which is what makes them byte-identical everywhere.
+        // os.run(cmd, args): spawn cmd with the argv array (NEVER a
+        // shell string — no injection surface by construction; PATH
+        // lookup like std::process). stdio is inherited: the child
+        // writes to the parent's stdout/stderr directly. Errors are
+        // values: nil when the child could not be spawned at all
+        // (ENOENT, EACCES, ...); the exit code (int) on normal
+        // termination; 128 + signal when the child died by signal.
+        OsRun => {
+            let cmd = want_str(0)?;
+            let arr = want_arr(1)?;
+            let items = h.as_array(arr).unwrap_or_default();
+            let mut argv: Vec<String> = Vec::with_capacity(items.len());
+            for (i, v) in items.iter().enumerate() {
+                match h.as_str(v) {
+                    Some(s) => argv.push(s),
+                    None => {
+                        return Err(format!(
+                            "argument 2 must be an array of strings (element {} is not a string)",
+                            i + 1
+                        ))
+                    }
+                }
+            }
+            // flush the parent's buffered stdout so the child's
+            // inherited-stdio output lands AFTER what the parent has
+            // already printed (print flushes per line on every tier,
+            // so this is belt-and-braces, but it keeps the ordering
+            // guarantee in one place)
+            {
+                use std::io::Write;
+                let _ = std::io::stdout().flush();
+            }
+            match std::process::Command::new(&cmd).args(&argv).status() {
+                Ok(st) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::process::ExitStatusExt;
+                        if let Some(sig) = st.signal() {
+                            return Ok(h.mk_int(128 + sig as i64));
+                        }
+                    }
+                    Ok(h.mk_int(st.code().unwrap_or(0) as i64))
+                }
+                // any spawn failure (ENOENT, EACCES, not executable)
+                // is nil — the caller decides what to do
+                Err(_) => Ok(h.mk_nil()),
+            }
+        }
+        // os.getenv(name): the environment variable, nil when unset
+        // (or not valid UTF-8 — indistinguishable, like io.read_file's
+        // any-error-is-nil)
+        OsGetenv => {
+            let name = want_str(0)?;
+            match std::env::var(&name) {
+                Ok(v) => Ok(h.mk_str(v)),
+                Err(_) => Ok(h.mk_nil()),
+            }
+        }
+        // os.getpid(): the process id (unique temp names)
+        OsGetpid => Ok(h.mk_int(std::process::id() as i64)),
+        // os.remove(path): unlink the file; false on any failure
+        // (missing, permission, a directory — directories are not
+        // supported). io.write_file's errors-as-values style.
+        OsRemove => {
+            let path = want_str(0)?;
+            Ok(h.mk_bool(std::fs::remove_file(&path).is_ok()))
+        }
     }
 }
 
@@ -462,5 +593,92 @@ pub fn next_random(span: u64) -> u64 {
     } else {
         // scale without modulo bias for small spans
         ((r >> 11) as f64 / (1u64 << 53) as f64 * span as f64) as u64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_int_radix;
+
+    /// Parity with the real `i64::from_str_radix` over a battery of
+    /// shapes x radixes: the shared helper may never disagree with
+    /// the std implementation it documents (F0's tonumber base form
+    /// is pinned to it on every tier).
+    #[test]
+    fn parse_int_radix_matches_from_str_radix() {
+        let inputs = [
+            "",
+            "+",
+            "-",
+            "0",
+            "1",
+            "+1",
+            "-1",
+            "10",
+            "111",
+            "ff",
+            "FF",
+            "fF",
+            "zZ",
+            "z",
+            " 1",
+            "1 ",
+            "1\t",
+            "0x10",
+            "x10",
+            "1_000",
+            "9223372036854775807",
+            "+9223372036854775807",
+            "-9223372036854775807",
+            "9223372036854775808",
+            "+9223372036854775808",
+            "-9223372036854775808",
+            "9223372036854775809",
+            "-9223372036854775809",
+            "18446744073709551615",
+            "-18446744073709551616",
+            "007",
+            "-007",
+            "++1",
+            "--1",
+            "+-1",
+            "1a",
+            "a1",
+            "123456789abcdefABCDEF",
+            "1000000000000000000000000",
+            "ー1",             // non-ASCII: a char from_str_radix rejects
+            "1ー",
+        ];
+        for base in 2..=36 {
+            for s in &inputs {
+                let want = i64::from_str_radix(s, base).ok();
+                let got = parse_int_radix(s, base as i64);
+                assert_eq!(
+                    got, want,
+                    "parse_int_radix({s:?}, {base}) disagreed with i64::from_str_radix"
+                );
+            }
+        }
+    }
+
+    /// The documented edges, pinned by name (the battery above covers
+    /// them positionally; these make failures self-explaining).
+    #[test]
+    fn parse_int_radix_edges() {
+        assert_eq!(parse_int_radix("-9223372036854775808", 10), Some(i64::MIN));
+        assert_eq!(parse_int_radix("9223372036854775807", 10), Some(i64::MAX));
+        assert_eq!(parse_int_radix("+9223372036854775808", 10), None);
+        assert_eq!(parse_int_radix("ff", 16), Some(255));
+        assert_eq!(parse_int_radix("FF", 16), Some(255));
+        assert_eq!(parse_int_radix("777", 8), Some(511));
+        assert_eq!(parse_int_radix("1010", 2), Some(10));
+        assert_eq!(parse_int_radix("2", 2), None);
+        assert_eq!(parse_int_radix(" 1", 10), None, "no whitespace trim");
+        assert_eq!(parse_int_radix("1 ", 10), None, "no whitespace trim");
+        // radix range: from_str_radix PANICS outside 2..=36; the
+        // language returns nil instead
+        for bad in [0, 1, -2, 37, 64, i64::MIN, i64::MAX] {
+            assert_eq!(parse_int_radix("1", bad), None, "base {bad} must be nil");
+        }
     }
 }

@@ -1,0 +1,39 @@
+-- Container == / ~= : structural equality, every tier, no leak.
+-- Pinned after the native tier's == operand leak was fixed (the
+-- comparison's owned operand refs were never released, so any
+-- container comparison exited 101 with an IR0620 leak report while
+-- the interpreter tiers exited 0).
+local a1 = {1, 2, 3}
+local a2 = copy(a1)
+local a3 = {1, 2, 4}
+print(a1 == a2, a1 == a3, a1 == a1)
+print(a1 ~= a2, a1 ~= a3)
+
+local r1 = {x = 1, y = "s"}
+local r2 = copy(r1)
+local r3 = {x = 1, y = "s"}
+print(r1 == r2, r1 == r3)
+print(r1 ~= r2, r1 ~= r3)
+
+local x1 = {"a", "b"}
+local x2 = {"a", "b"}
+print(x1 == x2, x1 ~= x2)
+
+local n1 = {{1, 2}, {3}}
+local n2 = {{1, 2}, {3}}
+print(n1 == n2, n1 ~= n2)
+
+-- self-comparison of a container variable
+print(a1 == a1, r1 == r1)
+
+-- strings and scalars for contrast
+local s1 = "hello"
+local s2 = "hel" .. "lo"
+print(s1 == s2, s1 ~= s2)
+print(1 == 1.0, nil == nil, true == true)
+
+-- function values are never equal, even with themselves
+function f(): int
+    return 1
+end
+print(f == f, f ~= f)

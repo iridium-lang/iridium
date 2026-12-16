@@ -1,0 +1,4 @@
+io.stderr("to stderr\n")
+local text = io.read_file("no-such-file.xyz")
+print(text)
+print(type_of(io.stderr("")))

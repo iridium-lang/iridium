@@ -67,6 +67,10 @@ pub(crate) const EXPLANATIONS: &[(&str, &str)] = &[
         Bad:\n    local total = 0\n    total(1)\n\n\
         Did you mean `total += 1`?"),
     entry!(code::WRONG_RETURN_TYPE, "A `return` value does not match the function's declared return type."),
+    entry!(code::WRONG_RECORD_SHAPE, "A record-typed local was reassigned to a record of a different shape.\n\n\
+        Bad:\n    local p = { x = 1, y = 2 }\n    p = { a = 1, b = 2 }\n\n\
+        Fixed:\n    local p = { x = 1, y = 2 }\n    p = { x = 3, y = 4 }        -- same fields\n    -- or a fresh binding for the other shape:\n    local q = { a = 1, b = 2 }\n\n\
+        Reassigning keeps the declared type (SPEC §4): a record's\n        fields are fixed at its first binding. Rename, typo, add or\n        drop a field and the shapes differ — the error shows both."),
     entry!(code::USE_AFTER_MOVE, "A value that owns memory was moved and then used again.\n\n\
         Bad:\n    local b = a      -- `a` (a table) moves into `b`\n    print(a[1])\n\n\
         Fixed:\n    local b = copy(a)\n    print(a[1])\n\n\
@@ -137,7 +141,8 @@ mod tests {
             code::UNEXPECTED_CHARACTER, code::BREAK_OUTSIDE_LOOP, code::CONTINUE_OUTSIDE_LOOP,
             code::DUPLICATE_PARAMETER, code::UNDEFINED_VARIABLE, code::ASSIGN_UNDECLARED,
             code::INT_FLOAT_MIX, code::BAD_COMPARISON, code::WRONG_ARG_TYPE,
-            code::NOT_A_FUNCTION, code::WRONG_RETURN_TYPE, code::USE_AFTER_MOVE,
+            code::NOT_A_FUNCTION, code::WRONG_RETURN_TYPE, code::WRONG_RECORD_SHAPE,
+            code::USE_AFTER_MOVE,
             code::COPY_OF_COPY_TYPE, code::PARTIALLY_MOVED, code::USE_UNINITIALIZED,
             code::UNKNOWN_FIELD, code::MIGHT_BE_NIL, code::INDEX_CONST_OUT_OF_RANGE,
             code::UNKNOWN_METHOD, code::MUTATE_DURING_ITERATION, code::CONFLICTING_MODES,

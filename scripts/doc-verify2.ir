@@ -1,0 +1,13 @@
+-- probe: type_of on records and functions (ipairs on records is NOT
+-- supported — runtime IR0604 "cannot index a record with a int"; the
+-- docs must not claim it)
+function make_account(owner)
+    return { owner = owner, balance = 0 }
+end
+local rec = make_account("Ada")
+print(type_of(rec))
+print(type_of(make_account))
+local arr = { 1, 2 }
+print(type_of(arr))
+local s = "hi"
+print(#s, s[1])

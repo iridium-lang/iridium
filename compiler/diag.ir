@@ -1,0 +1,491 @@
+-- compiler/diag.ir — Stage 1 self-hosted port of crates/ir-diag.
+--
+-- Diagnostic codes, severities, labels, notes, helps, suggestions,
+-- and the rustc-shaped terminal renderer (crates/ir-diag's render.rs).
+-- The JSON renderer and `ir explain` are driver-side concerns and
+-- stay in Rust for now.
+--
+-- Rendered shape (colors off — the bootstrap driver never colors):
+--   error[IR0382]: `a` was moved to `b` and can no longer be used
+--     --> main.ir:3:7
+--      |
+--    2 | local b = a
+--      |           - `a` is moved here (tables are not copied automatically)
+--    3 | print(a[1])
+--      |       ^ `a` is used here after the move
+--      |
+--      = help: if you need both, copy it: `local b = copy(a)`
+--
+-- Port notes (divergences from the Rust crate, none observable in
+-- the rendered text):
+--   * Rust's builders chain by moving and returning the diagnostic
+--     (.label(..).secondary(..)); Iridium builders mutate in place
+--     (inferred mutate mode) and return nothing.
+--   * Builders take spans as (file, lo, hi) ints and construct the
+--     span record internally — a flat, array-friendly API; requiring
+--     chunks reach compiler/span directly (modules are memoized per
+--     canonical path since Stage 1.5, so requiring it from here and
+--     from the driver inlines one shared copy).
+--   * Level, Applicability and the code table are the same values as
+--     Rust's enums/constants.
+--
+-- Phase 1 discipline this module follows:
+--   * record-holding arrays are created with a literal first element
+--     (an empty `{ }` leaves the element type unknown); throwaway
+--     seeds are table.remove'd — dropped cleanly because every
+--     Stage 1 driver ends in os.exit, like bootstrap-smoke;
+--   * a record is never used as a whole after one of its fields has
+--     been extracted across a call-arg or local-init boundary, so
+--     each function extracts the fields it needs and passes those;
+--   * every array access is narrowed through `if x ~= nil then`.
+
+local span = require("./span")
+
+-- ---------------------------------------------------------------------------
+-- Levels and applicability (Rust's Level and Applicability enums)
+-- ---------------------------------------------------------------------------
+
+ERROR = 0
+WARNING = 1
+ICE = 2
+
+MACHINE_APPLICABLE = 0
+MAYBE_INCORRECT = 1
+
+-- Rust's Level::as_str. The ICE head is the full
+-- "error: internal compiler error" (render appends "[CODE]: ...").
+function level_str(level: int): string
+    if level == WARNING then
+        return "warning"
+    end
+    if level == ICE then
+        return "error: internal compiler error"
+    end
+    return "error"
+end
+
+-- ---------------------------------------------------------------------------
+-- Diagnostic codes (the full ir-diag code table)
+-- ---------------------------------------------------------------------------
+-- IR0001-IR0099 syntax, IR01xx names (IRW01xx warnings), IR03xx
+-- types, IR038x moves/init, IR04xx fields/enums/methods, IR05xx
+-- borrows/modes, IR06xx runtime, IRW warnings, IR09xx ICEs.
+
+UNEXPECTED_TOKEN = "IR0001"
+MISSING_END = "IR0002"
+UNTERMINATED_LONG_COMMENT = "IR0003"
+UNTERMINATED_STRING = "IR0004"
+INVALID_ESCAPE = "IR0005"
+MALFORMED_NUMBER = "IR0006"
+UNEXPECTED_CHARACTER = "IR0007"
+BREAK_OUTSIDE_LOOP = "IR0008"
+CONTINUE_OUTSIDE_LOOP = "IR0009"
+DUPLICATE_PARAMETER = "IR0010"
+UNDEFINED_VARIABLE = "IR0101"
+ASSIGN_UNDECLARED = "IR0102"
+INT_FLOAT_MIX = "IR0301"
+BAD_COMPARISON = "IR0302"
+WRONG_ARG_TYPE = "IR0303"
+NOT_A_FUNCTION = "IR0304"
+WRONG_RETURN_TYPE = "IR0305"
+WRONG_RECORD_SHAPE = "IR0306"
+USE_AFTER_MOVE = "IR0382"
+COPY_OF_COPY_TYPE = "IR0383"
+PARTIALLY_MOVED = "IR0384"
+USE_UNINITIALIZED = "IR0390"
+UNKNOWN_FIELD = "IR0410"
+MIGHT_BE_NIL = "IR0420"
+INDEX_CONST_OUT_OF_RANGE = "IR0421"
+UNKNOWN_METHOD = "IR0440"
+MUTATE_DURING_ITERATION = "IR0502"
+CONFLICTING_MODES = "IR0510"
+BORROW_CONFLICT = "IR0503"
+OVERFLOW = "IR0601"
+DIVIDE_BY_ZERO = "IR0602"
+INDEX_OUT_OF_RANGE = "IR0603"
+BAD_OPERATION = "IR0604"
+RECURSION_TOO_DEEP = "IR0605"
+LEAK_AT_EXIT = "IR0620"
+UNUSED_VARIABLE = "IRW0103"
+SHADOWED_VARIABLE = "IRW0104"
+UNREACHABLE_CODE = "IRW0105"
+ICE_CODE = "IR0900"
+
+-- ---------------------------------------------------------------------------
+-- Construction
+-- ---------------------------------------------------------------------------
+-- Diagnostic = {
+--   level: int, code: string, message: string,
+--   primary: Snippet,             (Snippet = { file: int, labels: Label[] })
+--   children: Snippet[],
+--   notes: string[], helps: string[],
+--   suggestions: Suggestion[],    (Suggestion = { file, lo, hi,
+--     insertion: string, applicability: int, msg: string })
+-- }
+-- Label = { span: { file, lo, hi }, text: string }; labels[1] is the
+-- primary label (Rust's labels[0]).
+
+-- A snippet with one label (Rust's error()/child() both build this).
+function snippet_new(file: int, lo: int, hi: int, text: string)
+    local labels = { { span = span.span_new(file, lo, hi), text = text } }
+    return { file = file, labels = labels }
+end
+
+-- An empty Snippet[] with a known element type: one seed element,
+-- removed immediately. (No record type annotations exist, so an
+-- empty `{ }` would leave the element type unknown.)
+function empty_snippets()
+    local xs = { snippet_new(0, 0, 0, "") }
+    table.remove(xs, 1)
+    return xs
+end
+
+-- An empty Suggestion[] with a known element type, same trick.
+function empty_suggestions()
+    local xs = { { file = 0, lo = 0, hi = 0, insertion = "", applicability = 0, msg = "" } }
+    table.remove(xs, 1)
+    return xs
+end
+
+-- Rust's Diagnostic::error: an error whose primary label text is
+-- still empty (set it with `label`).
+function error(code: string, message: string, file: int, lo: int, hi: int)
+    local notes: string[] = { }
+    local helps: string[] = { }
+    return {
+        level = ERROR,
+        code = code,
+        message = message,
+        primary = snippet_new(file, lo, hi, ""),
+        children = empty_snippets(),
+        notes = notes,
+        helps = helps,
+        suggestions = empty_suggestions(),
+    }
+end
+
+function warning(code: string, message: string, file: int, lo: int, hi: int)
+    local d = error(code, message, file, lo, hi)
+    d.level = WARNING
+    return d
+end
+
+-- Internal compiler errors (Rust sets Level::Ice on a Diagnostic;
+-- the golden test uses this constructor).
+function ice(code: string, message: string, file: int, lo: int, hi: int)
+    local d = error(code, message, file, lo, hi)
+    d.level = ICE
+    return d
+end
+
+-- ---------------------------------------------------------------------------
+-- Builders (mutate in place; Rust's chained builders move-and-return)
+-- ---------------------------------------------------------------------------
+
+-- Set the primary label's text (the message next to the carets).
+function label(d, text: string)
+    local first = d.primary.labels[1]
+    if first ~= nil then
+        first.text = text
+    end
+end
+
+-- Add a secondary label to the primary snippet.
+function secondary(d, file: int, lo: int, hi: int, text: string)
+    table.insert(d.primary.labels, { span = span.span_new(file, lo, hi), text = text })
+end
+
+-- Add an extra snippet with one label (e.g. a declaration site).
+function child(d, file: int, lo: int, hi: int, text: string)
+    table.insert(d.children, snippet_new(file, lo, hi, text))
+end
+
+function note(d, text: string)
+    table.insert(d.notes, text)
+end
+
+function help(d, text: string)
+    table.insert(d.helps, text)
+end
+
+-- Attach a machine-applicable fix (Rust's Suggestion).
+function suggest(d, file: int, lo: int, hi: int, insertion: string, applicability: int, msg: string)
+    table.insert(
+        d.suggestions,
+        {
+            file = file,
+            lo = lo,
+            hi = hi,
+            insertion = insertion,
+            applicability = applicability,
+            msg = msg,
+        }
+    )
+end
+
+-- ---------------------------------------------------------------------------
+-- Renderer (render.rs, colors off)
+-- ---------------------------------------------------------------------------
+
+function pad_left(s: string, w: int): string
+    local n = #s
+    if n < w then
+        return string.rep(" ", w - n) .. s
+    end
+    return s
+end
+
+-- One entry per (label, line) pair: where the marker sits on that
+-- line and what it says. Rust builds a BTreeMap<line, Vec<entry>>;
+-- the entries here are sorted by (line, order) instead, which is the
+-- same iteration order (lines ascending, labels in declaration
+-- order within a line).
+function entry_new(line: int, lo: int, hi: int, order: int, text: string, is_primary: bool)
+    return { line = line, lo = lo, hi = hi, order = order, text = text, is_primary = is_primary }
+end
+
+function entry_less(a, b): bool
+    if a.line ~= b.line then
+        return a.line < b.line
+    end
+    return a.order < b.order
+end
+
+-- Insertion sort, stable, by (line, order) — mirrors the BTreeMap
+-- grouping plus Rust's sort_by_key(order).
+function sort_entries(entries)
+    local i = 2
+    while i <= #entries do
+        local j = i
+        while j >= 2 do
+            local a = entries[j - 1]
+            local b = entries[j]
+            if a ~= nil and b ~= nil then
+                if entry_less(b, a) then
+                    entries[j - 1] = b
+                    entries[j] = a
+                else
+                    break
+                end
+            end
+            j -= 1
+        end
+        i += 1
+    end
+end
+
+-- Collect the (label, line) entries for one snippet's labels,
+-- clamped per line like Rust's render_snippet. Takes the labels
+-- array, not the snippet, so no record crosses a whole-use after a
+-- field extraction.
+function collect_entries(sf, labels)
+    -- seed element establishes the record element type; removed
+    -- immediately (drivers exit via os.exit, so the dropped seed is
+    -- never reported)
+    local entries = { entry_new(0, 0, 0, 0, "", true) }
+    table.remove(entries, 1)
+    local order = 0
+    local n = #labels
+    while order < n do
+        local lab = labels[order + 1]
+        if lab ~= nil then
+            local lc1 = span.line_col(sf, lab.span.lo)
+            -- line/col of the last byte (empty spans point at lo)
+            local hi1 = lab.span.hi - 1
+            if hi1 < lab.span.lo then
+                hi1 = lab.span.lo
+            end
+            local lc2 = span.line_col(sf, hi1)
+            local l2 = lc2.line
+            if l2 < lc1.line then
+                l2 = lc1.line
+            end
+            local l = lc1.line
+            while l <= l2 do
+                local lo = 1
+                if l == lc1.line then
+                    lo = lc1.col
+                end
+                local hi = #span.line_text(sf, l) + 1
+                if l == l2 then
+                    hi = lc2.col
+                end
+                table.insert(
+                    entries,
+                    entry_new(l, lo, hi, order, lab.text, order == 0)
+                )
+                l += 1
+            end
+        end
+        order += 1
+    end
+    sort_entries(entries)
+    return entries
+end
+
+-- Render one snippet (the primary, or a child): the `--> file:line:col`
+-- header, then the source lines with their marker lines. `sf` is
+-- used whole (line_col, line_text) first; its `name` field is
+-- extracted last, after which `sf` is never used whole again.
+function render_snippet(sm, snippet, primary_snippet: bool): string
+    local sf = span.smap_get(sm, snippet.file)
+    if sf == nil then
+        return ""
+    else
+        local labels = snippet.labels
+        local first = labels[1]
+        if first == nil then
+            return ""
+        else
+            local entries = collect_entries(sf, labels)
+            local lc = span.line_col(sf, first.span.lo)
+            local body = ""
+            local width = 2
+            if #entries > 0 then
+                local last = entries[#entries]
+                if last ~= nil then
+                    local w = #tostring(last.line)
+                    if w > width then
+                        width = w
+                    end
+                end
+                body ..= pad_left("", width) .. " |\n"
+                local prev_line = 0
+                local first_line = true
+                local i = 1
+                local n = #entries
+                while i <= n do
+                    local e = entries[i]
+                    if e ~= nil then
+                        if first_line then
+                            first_line = false
+                        else
+                            if e.line > prev_line + 1 then
+                                body ..= pad_left("", width + 1) .. " ...\n"
+                            end
+                        end
+                        -- the source line prints ONCE PER LINE: several
+                        -- labels on one line (e.g. a parameter's second
+                        -- use with its first use as a secondary) share
+                        -- it, each marker on its own line under it —
+                        -- Rust groups by line, and so does this
+                        if e.line ~= prev_line then
+                            prev_line = e.line
+                            body ..= pad_left(tostring(e.line), width) .. " | " .. span.line_text(sf, e.line) .. "\n"
+                        end
+                        local ch = "^"
+                        if e.is_primary == false then
+                            ch = "-"
+                        end
+                        local count = e.hi - e.lo
+                        if count < 1 then
+                            count = 1
+                        end
+                        local pad = e.lo - 1
+                        if pad < 0 then
+                            pad = 0
+                        end
+                        local caret = string.rep(" ", pad) .. string.rep(ch, count)
+                        local shown = caret
+                        if e.text ~= "" then
+                            shown = caret .. " " .. e.text
+                        end
+                        body ..= pad_left("", width) .. " | " .. shown .. "\n"
+                    end
+                    i += 1
+                end
+            end
+            -- the --> header, first in the output but computed last
+            -- (the sf.name extraction must follow every whole-sf use)
+            local head = "  --> " .. sf.name .. ":" .. tostring(lc.line) .. ":" .. tostring(lc.col) .. "\n"
+            return head .. body
+        end
+    end
+end
+
+-- Render one diagnostic, rustc-style, colors off (Rust's render with
+-- ColorMode::Never). Field reads happen in field order; `d` is never
+-- used whole after the first one.
+function render(d, sm): string
+    local out = ""
+    out ..= level_str(d.level) .. "[" .. d.code .. "]: " .. d.message .. "\n"
+    out ..= render_snippet(sm, d.primary, true)
+    local i = 1
+    local n = #d.children
+    while i <= n do
+        local c = d.children[i]
+        if c ~= nil then
+            out ..= render_snippet(sm, c, false)
+        end
+        i += 1
+    end
+    if #d.notes > 0 or #d.helps > 0 or #d.suggestions > 0 then
+        out ..= "   |\n"
+    end
+    local h = 1
+    while h <= #d.helps do
+        local t = d.helps[h]
+        if t ~= nil then
+            out ..= "   = help: " .. t .. "\n"
+        end
+        h += 1
+    end
+    local s = 1
+    while s <= #d.suggestions do
+        local sg = d.suggestions[s]
+        if sg ~= nil then
+            out ..= "   = help: " .. sg.msg .. "\n"
+        end
+        s += 1
+    end
+    local nt = 1
+    while nt <= #d.notes do
+        local t = d.notes[nt]
+        if t ~= nil then
+            out ..= "   note: " .. t .. "\n"
+        end
+        nt += 1
+    end
+    return out
+end
+
+-- Render a whole list plus the rustc-style summary line (Rust's
+-- render_all with ColorMode::Never).
+function render_all(diags, sm): string
+    -- parts accumulate in an array and join once: `out ..= render(...)`
+    -- copies the whole output so far per diagnostic (quadratic in
+    -- diag-dense runs; the concat form is one linear pass)
+    local parts: string[] = { }
+    local errors = 0
+    local warnings = 0
+    local i = 1
+    local n = #diags
+    while i <= n do
+        local d = diags[i]
+        if d ~= nil then
+            table.insert(parts, render(d, sm))
+            if d.level == WARNING then
+                warnings += 1
+            else
+                errors += 1
+            end
+        end
+        i += 1
+    end
+    if errors > 0 then
+        local plural = "s"
+        if errors == 1 then
+            plural = ""
+        end
+        table.insert(parts, "error: could not compile due to " .. tostring(errors) .. " previous error" .. plural .. "\n")
+    else
+        if warnings > 0 then
+            local plural = "s"
+            if warnings == 1 then
+                plural = ""
+            end
+            table.insert(parts, "warning: `" .. tostring(warnings) .. "` warning" .. plural .. " emitted\n")
+        end
+    end
+    return table.concat(parts)
+end

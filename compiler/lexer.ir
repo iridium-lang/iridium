@@ -1,0 +1,1238 @@
+-- compiler/lexer.ir — Stage 2 self-hosted port of crates/ir-lexer.
+--
+-- Tokenizes one source file: a token stream where every token carries
+-- its byte-offset span, Newline runs collapsed, comments skipped, and
+-- bad input producing diagnostics plus best-effort recovery — the
+-- Rust lexer never panics, and neither does this port. The
+-- differential harness (crates/ir-driver/tests/stage2.rs) holds this
+-- port byte-for-byte identical to `ir lex` (the stable dump format,
+-- ir-lexer's dump module) on every tier: tree interpreter, MIR
+-- interpreter and native builds, over the whole UI corpus, the
+-- examples, boundary cases and the fuzz corpus.
+--
+-- Port notes (divergences from the Rust crate, none observable
+-- through this module's API):
+--   * Rust walks the source as BYTES; this port walks it as code
+--     points. string.codepoints runs exactly ONCE per file (Stage 2
+--     discipline: never a per-character re-decode, never s[i]), and
+--     byte offsets come from a per-code-point UTF-8 length table
+--     built the same way span.ir's file_new builds it — so every
+--     span is the byte offset the Rust lexer and the diagnostics
+--     renderer use. Peeking the next code point is equivalent to
+--     peeking the next byte for every decision the lexer makes
+--     (multi-byte lead bytes never equal an ASCII byte).
+--   * The one place Rust's byte view leaks into behavior is bad
+--     input, and those quirks are reproduced exactly: a non-ASCII
+--     character in an unexpected position produces ONE diagnostic per
+--     UTF-8 byte (each "unexpected character `U+FFFD`", one byte
+--     wide), and a non-ASCII escape character reports its first
+--     UTF-8 byte as a Latin-1 code point in the message with the
+--     remaining bytes becoming U+FFFD in the string value.
+--   * i64 parsing goes through tonumber(s, base) — Rust's
+--     from_str_radix parity (overflow -> nil); floats through the
+--     1-arg tonumber, whose parse is Rust's f64 FromStr — the same
+--     parse the Rust lexer calls.
+--   * Rust returns (Vec<Token>, Vec<Diagnostic>); Iridium has no
+--     multiple returns, and this compiler's inference does not
+--     propagate arrays *of records* across record-field boundaries —
+--     so tokenize's result stores tokens and diagnostics as PARALLEL
+--     PRIMITIVE arrays (the span.ir SourceMap pattern), and
+--     make_diags materializes Diagnostic records for the renderer.
+--
+-- Phase 1 discipline this module follows:
+--   * every array read is narrowed (if x ~= nil then) or funneled
+--     through cp_at/byte_at, which narrow internally;
+--   * a token record is created by one helper and passed whole
+--     straight into push_tok — no record is used whole after one of
+--     its fields has been extracted;
+--   * only primitive and primitive-array fields cross function
+--     boundaries; no function mutates a chunk global (all state
+--     travels through the lexer record).
+
+local span = require("./span")
+local diag = require("./diag")
+local T = require("./token")
+
+-- U+FFFD, what Rust's from_utf8_lossy yields for every stray byte.
+local FFFD = "\u{FFFD}"
+
+-- ---------------------------------------------------------------------------
+-- The lexer state
+-- ---------------------------------------------------------------------------
+
+-- Build the lexer for one file.
+--   file       the SourceMap file id diagnostics carry
+--   src        the source text
+--   cps        its code points (string.codepoints, computed once)
+--   bytes      byte offset of each code point, 1..n+1
+--   i          next code-point index (1-based)
+--   n          number of code points
+--   nbytes     byte length of src
+--   kinds/los/his/ivals/fvals/svals   the token stores
+--   dcodes/dmsgs/dlos/dhis/dlabels/dhelps   the diagnostic stores
+function new_lexer(file: int, src: string)
+    local cps = string.codepoints(src)
+    local n = #cps
+    local bytes: int[] = { 0 }
+    local byte = 0
+    local k = 1
+    while k <= n do
+        local cp = cps[k]
+        if cp ~= nil then
+            byte += span.cp_len(cp)
+        end
+        table.insert(bytes, byte)
+        k += 1
+    end
+    local kinds: int[] = { }
+    local los: int[] = { }
+    local his: int[] = { }
+    local ivals: int[] = { }
+    local fvals: float[] = { }
+    local svals: string[] = { }
+    local dcodes: string[] = { }
+    local dmsgs: string[] = { }
+    local dlos: int[] = { }
+    local dhis: int[] = { }
+    local dlabels: string[] = { }
+    local dhelps: string[] = { }
+    return {
+        file = file,
+        src = src,
+        cps = cps,
+        bytes = bytes,
+        i = 1,
+        n = n,
+        nbytes = byte,
+        kinds = kinds,
+        los = los,
+        his = his,
+        ivals = ivals,
+        fvals = fvals,
+        svals = svals,
+        dcodes = dcodes,
+        dmsgs = dmsgs,
+        dlos = dlos,
+        dhis = dhis,
+        dlabels = dlabels,
+        dhelps = dhelps,
+    }
+end
+
+-- Code point at index k, or -1 past the ends (peek/peek2 funnels).
+function cp_at(lx, k: int): int
+    if k >= 1 and k <= lx.n then
+        local cp = lx.cps[k]
+        if cp ~= nil then
+            return cp
+        end
+    end
+    return -1
+end
+
+function peek(lx): int
+    return cp_at(lx, lx.i)
+end
+
+function peek2(lx): int
+    return cp_at(lx, lx.i + 1)
+end
+
+-- Byte offset of code-point index k (k in 1..n+1).
+function byte_at(lx, k: int): int
+    return lx.bytes[k] or 0
+end
+
+-- Push one token record into the stores; returns its kind so callers
+-- can dispatch without touching the record again.
+function push_tok(lx, t): int
+    table.insert(lx.kinds, t.kind)
+    table.insert(lx.los, t.lo)
+    table.insert(lx.his, t.hi)
+    table.insert(lx.ivals, t.ival)
+    table.insert(lx.fvals, t.fval)
+    table.insert(lx.svals, t.sval)
+    return t.kind
+end
+
+function pop_last(lx)
+    table.remove(lx.kinds, #lx.kinds)
+    table.remove(lx.los, #lx.los)
+    table.remove(lx.his, #lx.his)
+    table.remove(lx.ivals, #lx.ivals)
+    table.remove(lx.fvals, #lx.fvals)
+    table.remove(lx.svals, #lx.svals)
+end
+
+-- Remove the token just BEFORE the last (used to drop the Newline
+-- run in front of the already-pushed Eof).
+function pop_before_last(lx)
+    local at = #lx.kinds - 1
+    table.remove(lx.kinds, at)
+    table.remove(lx.los, at)
+    table.remove(lx.his, at)
+    table.remove(lx.ivals, at)
+    table.remove(lx.fvals, at)
+    table.remove(lx.svals, at)
+end
+
+function pop_front(lx)
+    table.remove(lx.kinds, 1)
+    table.remove(lx.los, 1)
+    table.remove(lx.his, 1)
+    table.remove(lx.ivals, 1)
+    table.remove(lx.fvals, 1)
+    table.remove(lx.svals, 1)
+end
+
+-- Record one lexical diagnostic. Every lexer diagnostic is an error
+-- with one primary label and at most one help; help "" means none.
+function push_diag(lx, code: string, msg: string, lo: int, hi: int, label: string, help: string)
+    table.insert(lx.dcodes, code)
+    table.insert(lx.dmsgs, msg)
+    table.insert(lx.dlos, lo)
+    table.insert(lx.dhis, hi)
+    table.insert(lx.dlabels, label)
+    table.insert(lx.dhelps, help)
+end
+
+-- A token record (one shape for every kind; payload fields carry 0 /
+-- 0.0 / "" when unused).
+function tok(kind: int, lo: int, hi: int, ival: int, fval: float, sval: string)
+    return { kind = kind, lo = lo, hi = hi, ival = ival, fval = fval, sval = sval }
+end
+
+-- ---------------------------------------------------------------------------
+-- Classification helpers
+-- ---------------------------------------------------------------------------
+
+function is_digit(cp: int): bool
+    return cp >= 48 and cp <= 57
+end
+
+function is_hex_cp(cp: int): bool
+    if is_digit(cp) then
+        return true
+    end
+    if cp >= 97 and cp <= 102 then
+        return true
+    end
+    if cp >= 65 and cp <= 70 then
+        return true
+    end
+    return false
+end
+
+function is_ident_cp(cp: int): bool
+    if cp == 95 then
+        return true
+    end
+    if is_digit(cp) then
+        return true
+    end
+    if cp >= 65 and cp <= 90 then
+        return true
+    end
+    if cp >= 97 and cp <= 122 then
+        return true
+    end
+    return false
+end
+
+-- Value of a decimal/hex digit code point (the caller guarantees it
+-- is one). Only the \u{...} escape accumulator still uses this —
+-- integer literal parsing goes through tonumber(s, base) now.
+function digit_value(c: int): int
+    if c >= 48 and c <= 57 then
+        return c - 48
+    end
+    if c >= 97 and c <= 102 then
+        return c - 87
+    end
+    return c - 55
+end
+
+-- Remove `_` separators from a literal's digits.
+function strip_us(s: string): string
+    local out = ""
+    local k = 1
+    local n = #s
+    while k <= n do
+        local c = string.byte(s, k)
+        if c ~= nil and c ~= 95 then
+            out ..= string.sub(s, k, k)
+        end
+        k += 1
+    end
+    return out
+end
+
+-- Lowercase hex, no padding (stable_escape's \u{h...} form).
+function hex_lower(v: int): string
+    local digits = "0123456789abcdef"
+    local out = ""
+    local going = true
+    while going do
+        local d = v % 16
+        out = string.sub(digits, d + 1, d + 1) .. out
+        v = v // 16
+        if v == 0 then
+            going = false
+        end
+    end
+    return out
+end
+
+-- The keyword table (Rust's lex_ident match), true/false/nil
+-- included; everything else is an identifier.
+function ident_kind(raw: string): int
+    if raw == "and" then
+        return T.AND
+    end
+    if raw == "break" then
+        return T.BREAK
+    end
+    if raw == "do" then
+        return T.DO
+    end
+    if raw == "else" then
+        return T.ELSE
+    end
+    if raw == "elseif" then
+        return T.ELSEIF
+    end
+    if raw == "end" then
+        return T.END
+    end
+    if raw == "for" then
+        return T.FOR
+    end
+    if raw == "function" then
+        return T.FUNCTION
+    end
+    if raw == "if" then
+        return T.IF
+    end
+    if raw == "in" then
+        return T.IN
+    end
+    if raw == "local" then
+        return T.LOCAL
+    end
+    if raw == "not" then
+        return T.NOT
+    end
+    if raw == "or" then
+        return T.OR
+    end
+    if raw == "repeat" then
+        return T.REPEAT
+    end
+    if raw == "return" then
+        return T.RETURN
+    end
+    if raw == "then" then
+        return T.THEN
+    end
+    if raw == "until" then
+        return T.UNTIL
+    end
+    if raw == "while" then
+        return T.WHILE
+    end
+    if raw == "true" then
+        return T.TRUE
+    end
+    if raw == "false" then
+        return T.FALSE
+    end
+    if raw == "nil" then
+        return T.NIL
+    end
+    return T.IDENT
+end
+
+-- The first byte of a code point's UTF-8 encoding (Rust's escape
+-- diagnostics interpret the consumed byte as a Latin-1 code point).
+function lead_byte(cp: int): int
+    if cp < 128 then
+        return cp
+    end
+    if cp < 2048 then
+        return 192 + cp // 64
+    end
+    if cp < 65536 then
+        return 224 + cp // 4096
+    end
+    return 240 + cp // 262144
+end
+
+-- ---------------------------------------------------------------------------
+-- The main loop (Rust's run + next_token)
+-- ---------------------------------------------------------------------------
+
+-- Tokenize: fills the token and diagnostic stores. The stream ends
+-- with Eof; Newline runs collapse to one, and leading/trailing
+-- Newlines are dropped — the same shape the parser consumes.
+function tokenize(file: int, src: string)
+    local lx = new_lexer(file, src)
+    local going = true
+    while going do
+        local kind = next_token(lx)
+        if kind == T.NEWLINE then
+            -- collapse: keep it only when something precedes it and
+            -- that is not also a Newline (next_token pushed it, so
+            -- undo here when it must not stay)
+            local m = #lx.kinds
+            local keep = false
+            if m >= 2 then
+                local prev = lx.kinds[m - 1]
+                if prev ~= nil and prev ~= T.NEWLINE then
+                    keep = true
+                end
+            end
+            if not keep then
+                pop_last(lx)
+            end
+        elseif kind == T.EOF then
+            -- the Eof sits at the end of the stores; drop the
+            -- Newline run in front of it, and (defensively —
+            -- unreachable through the skip loop, ported anyway)
+            -- leading Newlines
+            local trimming = true
+            while trimming do
+                local m = #lx.kinds
+                if m >= 2 then
+                    local prev = lx.kinds[m - 1]
+                    if prev ~= nil then
+                        if prev == T.NEWLINE then
+                            pop_before_last(lx)
+                        else
+                            trimming = false
+                        end
+                    else
+                        trimming = false
+                    end
+                else
+                    trimming = false
+                end
+            end
+            local dropping = true
+            while dropping do
+                if #lx.kinds >= 2 then
+                    local first = lx.kinds[1]
+                    if first ~= nil then
+                        if first == T.NEWLINE then
+                            pop_front(lx)
+                        else
+                            dropping = false
+                        end
+                    else
+                        dropping = false
+                    end
+                else
+                    dropping = false
+                end
+            end
+            going = false
+        end
+    end
+    return lx
+end
+
+-- Lex the next token, push it, return its kind (Rust's next_token,
+-- with the pushing folded in so no token record crosses a boundary).
+function next_token(lx): int
+    local skipping = true
+    while skipping do
+        local cp = peek(lx)
+        if cp == 32 or cp == 9 or cp == 13 then
+            lx.i += 1
+        elseif cp == 10 then
+            local lo = byte_at(lx, lx.i)
+            lx.i += 1
+            local hi = byte_at(lx, lx.i)
+            return push_tok(lx, tok(T.NEWLINE, lo, hi, 0, 0.0, ""))
+        elseif cp == 45 and peek2(lx) == 45 then
+            skip_comment(lx)
+        else
+            skipping = false
+        end
+    end
+
+    local start = lx.i
+    local b = peek(lx)
+    if b < 0 then
+        local at = byte_at(lx, start)
+        return push_tok(lx, tok(T.EOF, at, at, 0, 0.0, ""))
+    end
+    if is_digit(b) then
+        return push_tok(lx, lex_number(lx))
+    end
+    if b == 95 or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) then
+        return push_tok(lx, lex_ident(lx))
+    end
+    if b == 34 or b == 39 then
+        return push_tok(lx, lex_string(lx, b))
+    end
+    if b == 91 then
+        local p2 = peek2(lx)
+        if p2 == 91 or p2 == 61 then
+            local t = try_long_bracket(lx)
+            if t ~= nil then
+                return push_tok(lx, t)
+            end
+        end
+    end
+
+    -- operators and punctuation, in Rust's match order
+    if b == 43 then
+        if peek2(lx) == 61 then
+            return push_tok(lx, two(lx, T.PLUS_EQ))
+        end
+        return push_tok(lx, one(lx, T.PLUS))
+    elseif b == 45 then
+        if peek2(lx) == 61 then
+            return push_tok(lx, two(lx, T.MINUS_EQ))
+        end
+        return push_tok(lx, one(lx, T.MINUS))
+    elseif b == 42 then
+        if peek2(lx) == 61 then
+            return push_tok(lx, two(lx, T.STAR_EQ))
+        end
+        return push_tok(lx, one(lx, T.STAR))
+    elseif b == 47 then
+        if peek2(lx) == 47 then
+            return push_tok(lx, two(lx, T.DOUBLE_SLASH))
+        end
+        if peek2(lx) == 61 then
+            return push_tok(lx, two(lx, T.SLASH_EQ))
+        end
+        return push_tok(lx, one(lx, T.SLASH))
+    elseif b == 37 then
+        if peek2(lx) == 61 then
+            return push_tok(lx, two(lx, T.PERCENT_EQ))
+        end
+        return push_tok(lx, one(lx, T.PERCENT))
+    elseif b == 61 then
+        if peek2(lx) == 61 then
+            return push_tok(lx, two(lx, T.EQ_EQ))
+        end
+        return push_tok(lx, one(lx, T.ASSIGN))
+    elseif b == 126 then
+        if peek2(lx) == 61 then
+            return push_tok(lx, two(lx, T.NOT_EQ))
+        end
+        -- lone tilde: diagnostic, and a NotEq token one byte wide
+        lx.i += 1
+        local lo = byte_at(lx, start)
+        push_diag(
+            lx,
+            diag.UNEXPECTED_CHARACTER,
+            "unexpected character `~`",
+            lo,
+            lo + 1,
+            "`~` alone is not an operator",
+            "not-equal is written `~=`"
+        )
+        return push_tok(lx, tok(T.NOT_EQ, lo, lo + 1, 0, 0.0, ""))
+    elseif b == 60 then
+        if peek2(lx) == 61 then
+            return push_tok(lx, two(lx, T.LE))
+        end
+        return push_tok(lx, one(lx, T.LT))
+    elseif b == 62 then
+        if peek2(lx) == 61 then
+            return push_tok(lx, two(lx, T.GE))
+        end
+        return push_tok(lx, one(lx, T.GT))
+    elseif b == 46 then
+        if peek2(lx) == 46 then
+            lx.i += 2
+            if peek(lx) == 61 then
+                lx.i += 1
+                return push_tok(lx, tok(T.CONCAT_EQ, byte_at(lx, start), byte_at(lx, lx.i), 0, 0.0, ""))
+            end
+            return push_tok(lx, tok(T.DOT_DOT, byte_at(lx, start), byte_at(lx, lx.i), 0, 0.0, ""))
+        end
+        return push_tok(lx, one(lx, T.DOT))
+    elseif b == 94 then
+        return push_tok(lx, one(lx, T.CARET))
+    elseif b == 35 then
+        return push_tok(lx, one(lx, T.HASH))
+    elseif b == 40 then
+        return push_tok(lx, one(lx, T.LPAREN))
+    elseif b == 41 then
+        return push_tok(lx, one(lx, T.RPAREN))
+    elseif b == 123 then
+        return push_tok(lx, one(lx, T.LBRACE))
+    elseif b == 125 then
+        return push_tok(lx, one(lx, T.RBRACE))
+    elseif b == 91 then
+        return push_tok(lx, one(lx, T.LBRACKET))
+    elseif b == 93 then
+        return push_tok(lx, one(lx, T.RBRACKET))
+    elseif b == 44 then
+        return push_tok(lx, one(lx, T.COMMA))
+    elseif b == 59 then
+        return push_tok(lx, one(lx, T.SEMICOLON))
+    elseif b == 58 then
+        return push_tok(lx, one(lx, T.COLON))
+    elseif b == 124 then
+        return push_tok(lx, one(lx, T.PIPE))
+    elseif b == 63 then
+        return push_tok(lx, one(lx, T.QUESTION))
+    else
+        -- unexpected character: ASCII reports the character itself,
+        -- non-ASCII reports one U+FFFD per UTF-8 byte (Rust consumes
+        -- the bad input one byte at a time)
+        if b < 128 then
+            lx.i += 1
+            local lo = byte_at(lx, start)
+            local ch = string.sub(lx.src, start, start)
+            push_diag(
+                lx,
+                diag.UNEXPECTED_CHARACTER,
+                "unexpected character `" .. ch .. "`",
+                lo,
+                lo + 1,
+                "Iridium does not use this character",
+                ""
+            )
+        else
+            local len = span.cp_len(b)
+            local lo = byte_at(lx, start)
+            local k = 0
+            while k < len do
+                push_diag(
+                    lx,
+                    diag.UNEXPECTED_CHARACTER,
+                    "unexpected character `" .. FFFD .. "`",
+                    lo + k,
+                    lo + k + 1,
+                    "Iridium does not use this character",
+                    ""
+                )
+                k += 1
+            end
+            lx.i += 1
+        end
+        return next_token(lx)
+    end
+    -- unreachable: every branch above returns
+    return T.EOF
+end
+
+function one(lx, kind: int)
+    local start = lx.i
+    lx.i += 1
+    return tok(kind, byte_at(lx, start), byte_at(lx, lx.i), 0, 0.0, "")
+end
+
+function two(lx, kind: int)
+    local start = lx.i
+    lx.i += 2
+    return tok(kind, byte_at(lx, start), byte_at(lx, lx.i), 0, 0.0, "")
+end
+
+-- ---------------------------------------------------------------------------
+-- Comments and long brackets
+-- ---------------------------------------------------------------------------
+
+-- `--` ...: a line comment, or a long comment `--[=*[ ... ]=*]` when
+-- the bracket opens. An unterminated long comment reports and leaves
+-- pos after the opening (the rest of the line is eaten as a line
+-- comment, like Rust's pos = save).
+function skip_comment(lx)
+    local start = lx.i
+    lx.i += 2
+    if peek(lx) == 91 then
+        local save = lx.i
+        local level = long_bracket_level(lx)
+        if level >= 0 then
+            if consume_long_body(lx, level, true, start) then
+                return
+            end
+        end
+        lx.i = save
+    end
+    local going = true
+    while going do
+        local cp = peek(lx)
+        if cp < 0 or cp == 10 then
+            going = false
+        else
+            lx.i += 1
+        end
+    end
+end
+
+-- At `[`: when `[[` or `[=*[` opens, consume the opener and return
+-- the level; -1 when it does not open (pos untouched).
+function long_bracket_level(lx): int
+    if peek(lx) ~= 91 then
+        return -1
+    end
+    local p = lx.i + 1
+    local level = 0
+    local cp = cp_at(lx, p)
+    while cp == 61 do
+        level += 1
+        p += 1
+        cp = cp_at(lx, p)
+    end
+    if cp == 91 then
+        lx.i = p + 1
+        return level
+    end
+    return -1
+end
+
+-- Consume up to `]<level equals>]`. Returns true when closed; on
+-- EOF reports the unterminated diagnostic (`comment` picks code and
+-- texts), jumps past the whole input and returns false. `start` is
+-- the `--`/`[` position the diagnostic span covers two bytes of.
+function consume_long_body(lx, level: int, comment: bool, start: int): bool
+    local j = lx.i
+    local found = false
+    local going = true
+    while going do
+        if j + level + 1 > lx.n then
+            going = false
+        else
+            if cp_at(lx, j) == 93 and cp_at(lx, j + level + 1) == 93 then
+                local all_eq = true
+                local k = j + 1
+                while k <= j + level do
+                    if cp_at(lx, k) ~= 61 then
+                        all_eq = false
+                    end
+                    k += 1
+                end
+                if all_eq then
+                    found = true
+                    going = false
+                end
+            end
+            if going then
+                j += 1
+            end
+        end
+    end
+    if found then
+        lx.i = j + level + 2
+        return true
+    end
+    local lo = byte_at(lx, start)
+    local hi = lo + 2
+    if hi > lx.nbytes then
+        hi = lx.nbytes
+    end
+    if comment then
+        push_diag(
+            lx,
+            diag.UNTERMINATED_LONG_COMMENT,
+            "this long comment is never closed",
+            lo,
+            hi,
+            "the comment opens with `--[" .. string.rep("=", level) .. "` here",
+            "close it with `]" .. string.rep("=", level) .. "]` on the same level"
+        )
+    else
+        push_diag(
+            lx,
+            diag.UNTERMINATED_STRING,
+            "this long string is never closed",
+            lo,
+            hi,
+            "the string opens here",
+            "close it with `]" .. string.rep("=", level) .. "]`"
+        )
+    end
+    lx.i = lx.n + 1
+    return false
+end
+
+-- `[[ ... ]]` / `[=[ ... ]=]` long string at a `[` the caller already
+-- peeked. Returns the Str token, or nil when this `[` does not open
+-- one (the record returns come first: the nil return must come last).
+function try_long_bracket(lx)
+    local start = lx.i
+    local level = long_bracket_level(lx)
+    if level >= 0 then
+        local body_start = lx.i
+        if consume_long_body(lx, level, false, start) then
+            local text = string.sub(lx.src, body_start, lx.i - (2 + level) - 1)
+            return tok(T.STR, byte_at(lx, start), byte_at(lx, lx.i), 0, 0.0, text)
+        end
+        -- unterminated: a Str token spanning to EOF, holding the rest
+        local rest = string.sub(lx.src, body_start, lx.n)
+        return tok(T.STR, byte_at(lx, start), lx.nbytes, 0, 0.0, rest)
+    end
+    return nil
+end
+
+-- ---------------------------------------------------------------------------
+-- Numbers (Rust's lex_number, quirk for quirk)
+-- ---------------------------------------------------------------------------
+
+function lex_number(lx)
+    local start = lx.i
+    local h = peek2(lx)
+    if peek(lx) == 48 and (h == 120 or h == 88) then
+        -- hex literal
+        lx.i += 2
+        local ds = lx.i
+        local going = true
+        while going do
+            local cp = peek(lx)
+            if is_hex_cp(cp) or cp == 95 then
+                lx.i += 1
+            else
+                going = false
+            end
+        end
+        local text = strip_us(string.sub(lx.src, ds, lx.i - 1))
+        local lo = byte_at(lx, start)
+        local hi = byte_at(lx, lx.i)
+        if #text == 0 then
+            push_diag(lx, diag.MALFORMED_NUMBER, "`0x` with no hex digits is not a number", lo, hi, "add digits after `0x`", "")
+            return tok(T.INT, lo, hi, 0, 0.0, "")
+        end
+        local v = tonumber(text, 16)
+        if v ~= nil then
+            return tok(T.INT, lo, hi, v, 0.0, "")
+        end
+        push_diag(lx, diag.MALFORMED_NUMBER, "this hex number does not fit in an int", lo, hi, "too many digits", "")
+        return tok(T.INT, lo, hi, 0, 0.0, "")
+    end
+
+    local is_float = false
+    local going = true
+    while going do
+        local cp = peek(lx)
+        if is_digit(cp) or cp == 95 then
+            lx.i += 1
+        else
+            going = false
+        end
+    end
+    local p = peek(lx)
+    local q = peek2(lx)
+    if p == 46 and is_digit(q) then
+        -- fraction
+        is_float = true
+        lx.i += 1
+        local running = true
+        while running do
+            local cp = peek(lx)
+            if is_digit(cp) or cp == 95 then
+                lx.i += 1
+            else
+                running = false
+            end
+        end
+    elseif p == 46 and q == 46 then
+        -- `1..2`: the dots are the concat operator, not a fraction
+    elseif p == 46 then
+        -- `12.` — malformed float; the value is the integer part
+        lx.i += 1
+        local lo = byte_at(lx, start)
+        local hi = byte_at(lx, lx.i)
+        push_diag(
+            lx,
+            diag.MALFORMED_NUMBER,
+            "this number ends with a dot and no digits",
+            lo,
+            hi,
+            "a dot must be followed by digits",
+            "write `12.0` (a float) or `12` (an int)"
+        )
+        local v = tonumber(strip_us(string.sub(lx.src, start, lx.i - 2)), 10) or 0
+        return tok(T.FLOAT, lo, hi, 0, math.floor(v), "")
+    end
+
+    -- exponent (digits only — no `_` here, exactly like Rust)
+    local e0 = peek(lx)
+    if e0 == 101 or e0 == 69 then
+        local save = lx.i
+        lx.i += 1
+        local s1 = peek(lx)
+        if s1 == 43 or s1 == 45 then
+            lx.i += 1
+        end
+        if is_digit(peek(lx)) then
+            is_float = true
+            local running = true
+            while running do
+                local cp = peek(lx)
+                if is_digit(cp) then
+                    lx.i += 1
+                else
+                    running = false
+                end
+            end
+        else
+            lx.i = save
+        end
+    end
+
+    local raw = strip_us(string.sub(lx.src, start, lx.i - 1))
+    local lo = byte_at(lx, start)
+    local hi = byte_at(lx, lx.i)
+    if is_float then
+        -- tonumber parses with Rust's f64 FromStr (the same parse
+        -- the Rust lexer calls); unreachable in practice — the
+        -- grammar above always parses — but ported for parity
+        local f = tonumber(raw)
+        if f ~= nil then
+            return tok(T.FLOAT, lo, hi, 0, f, "")
+        end
+        push_diag(lx, diag.MALFORMED_NUMBER, "this float is not valid", lo, hi, "malformed", "")
+        return tok(T.FLOAT, lo, hi, 0, 0.0, "")
+    end
+    local v = tonumber(raw, 10)
+    if v ~= nil then
+        return tok(T.INT, lo, hi, v, 0.0, "")
+    end
+    push_diag(
+        lx,
+        diag.MALFORMED_NUMBER,
+        "`" .. raw .. "` does not fit in an int (64-bit)",
+        lo,
+        hi,
+        "out of range",
+        "make it a float: add `.0`"
+    )
+    return tok(T.INT, lo, hi, 0, 0.0, "")
+end
+
+-- ---------------------------------------------------------------------------
+-- Identifiers and strings
+-- ---------------------------------------------------------------------------
+
+function lex_ident(lx)
+    local start = lx.i
+    local going = true
+    while going do
+        if is_ident_cp(peek(lx)) then
+            lx.i += 1
+        else
+            going = false
+        end
+    end
+    local raw = string.sub(lx.src, start, lx.i - 1)
+    local kind = ident_kind(raw)
+    local lo = byte_at(lx, start)
+    local hi = byte_at(lx, lx.i)
+    if kind == T.IDENT then
+        return tok(T.IDENT, lo, hi, 0, 0.0, raw)
+    end
+    -- keywords carry no payload
+    return tok(kind, lo, hi, 0, 0.0, "")
+end
+
+function lex_string(lx, quote: int)
+    local start = lx.i
+    lx.i += 1
+    local val = ""
+    local going = true
+    while going do
+        local b = peek(lx)
+        if b < 0 then
+            -- EOF: the string is never closed
+            local lo = byte_at(lx, start)
+            push_diag(
+                lx,
+                diag.UNTERMINATED_STRING,
+                "this string is never closed",
+                lo,
+                lx.nbytes,
+                "the string opens here and never ends",
+                "add the closing quote"
+            )
+            return tok(T.STR, lo, lx.nbytes, 0, 0.0, val)
+        elseif b == 10 then
+            -- a raw newline ends the string at the line's end
+            local lo = byte_at(lx, start)
+            local hi = byte_at(lx, lx.i)
+            push_diag(
+                lx,
+                diag.UNTERMINATED_STRING,
+                "this string is never closed",
+                lo,
+                hi,
+                "the string opens here and reaches the end of the line",
+                "strings cannot span lines; close the quote or use a `[[ ]]` long string"
+            )
+            return tok(T.STR, lo, hi, 0, 0.0, val)
+        elseif b == quote then
+            lx.i += 1
+            return tok(T.STR, byte_at(lx, start), byte_at(lx, lx.i), 0, 0.0, val)
+        elseif b == 92 then
+            val ..= lex_escape(lx)
+        else
+            -- ordinary characters: take the whole run in one slice
+            local a = lx.i
+            local running = true
+            while running do
+                local cp = peek(lx)
+                if cp < 0 or cp == 10 or cp == quote or cp == 92 then
+                    running = false
+                else
+                    lx.i += 1
+                end
+            end
+            val ..= string.sub(lx.src, a, lx.i - 1)
+        end
+    end
+    -- unreachable: every branch above returns
+    return tok(T.EOF, 0, 0, 0, 0.0, "")
+end
+
+-- The escape at lx.i (a backslash). Consumes it and the escape
+-- character; returns the piece it contributes to the value (""
+-- when the escape is invalid — invalid escapes push nothing, like
+-- Rust's lex_string). Byte-level quirks preserved: a non-ASCII
+-- escape character reports its first UTF-8 byte as a Latin-1 code
+-- point in the message, spans one byte past the backslash, and its
+-- remaining bytes each become U+FFFD in the value.
+function lex_escape(lx): string
+    local j = lx.i
+    lx.i += 1
+    local e = peek(lx)
+    if e < 0 then
+        -- EOF right after the backslash: the caller's EOF arm
+        -- reports the unterminated string (Rust `continue`s there)
+        return ""
+    end
+    if e == 110 then
+        lx.i += 1
+        return "\n"
+    end
+    if e == 116 then
+        lx.i += 1
+        return "\t"
+    end
+    if e == 114 then
+        lx.i += 1
+        return "\r"
+    end
+    if e == 48 then
+        lx.i += 1
+        return "\0"
+    end
+    if e == 92 then
+        lx.i += 1
+        return "\\"
+    end
+    if e == 34 then
+        lx.i += 1
+        return "\""
+    end
+    if e == 39 then
+        lx.i += 1
+        return "'"
+    end
+    if e == 117 then
+        lx.i += 1
+        return lex_unicode_escape(lx, j)
+    end
+    -- unknown escape
+    local lo = byte_at(lx, j)
+    if e < 128 then
+        lx.i += 1
+        local ch = string.sub(lx.src, j + 1, j + 1)
+        push_diag(
+            lx,
+            diag.INVALID_ESCAPE,
+            "unknown escape `\\" .. ch .. "` in this string",
+            lo,
+            lo + 2,
+            "not a valid escape sequence",
+            "valid escapes are \\n \\t \\r \\\\ \\\" \\' \\0 \\u{...}"
+        )
+        return ""
+    end
+    -- non-ASCII escape character
+    local len = span.cp_len(e)
+    lx.i += 1
+    push_diag(
+        lx,
+        diag.INVALID_ESCAPE,
+        "unknown escape `\\" .. string.char(lead_byte(e)) .. "` in this string",
+        lo,
+        lo + 2,
+        "not a valid escape sequence",
+        "valid escapes are \\n \\t \\r \\\\ \\\" \\' \\0 \\u{...}"
+    )
+    local out = ""
+    local k = 1
+    while k < len do
+        out ..= FFFD
+        k += 1
+    end
+    return out
+end
+
+-- The `{XXXX}` of a `\u` escape; lx.i points past the `u`, `j` is the
+-- backslash (for the no-brace span).
+function lex_unicode_escape(lx, j: int): string
+    if peek(lx) ~= 123 then
+        local lo = byte_at(lx, j)
+        push_diag(
+            lx,
+            diag.INVALID_ESCAPE,
+            "unknown escape `\\u` (expected `{`)",
+            lo,
+            lo + 2,
+            "write `\\u{XXXX}`",
+            ""
+        )
+        return ""
+    end
+    lx.i += 1
+    local ds = lx.i
+    while is_hex_cp(peek(lx)) do
+        lx.i += 1
+    end
+    local hex = string.sub(lx.src, ds, lx.i - 1)
+    if peek(lx) == 125 then
+        lx.i += 1
+    end
+    -- parse; values above the code-point range stop accumulating
+    -- (the diagnostic is the same whether u32 parsing or the
+    -- code-point check failed in Rust)
+    local v = 0
+    local k = 1
+    local n = #hex
+    while k <= n do
+        local c = string.byte(hex, k)
+        if c ~= nil and v <= 1114111 then
+            v = v * 16 + digit_value(c)
+        end
+        k += 1
+    end
+    if n == 0 or v > 1114111 or (v >= 55296 and v <= 57343) then
+        push_diag(
+            lx,
+            diag.INVALID_ESCAPE,
+            "`\\u{" .. hex .. "}` is not a valid code point",
+            byte_at(lx, ds - 2),
+            byte_at(lx, lx.i),
+            "not a valid Unicode code point",
+            ""
+        )
+        return ""
+    end
+    return string.char(v)
+end
+
+-- ---------------------------------------------------------------------------
+-- The stable dump (ir-lexer's dump module)
+-- ---------------------------------------------------------------------------
+
+-- Escape a string payload: the seven escapable code points, other
+-- code points below 0x20 and 0x7f as \u{h…} (lowercase, no padding),
+-- every other code point (including all non-ASCII) literally.
+function stable_escape(s: string): string
+    local cps = string.codepoints(s)
+    local out = ""
+    local i = 1
+    local n = #cps
+    while i <= n do
+        local cp = cps[i]
+        if cp ~= nil then
+            if cp == 92 then
+                out ..= "\\\\"
+            elseif cp == 34 then
+                out ..= "\\\""
+            elseif cp == 39 then
+                out ..= "\\'"
+            elseif cp == 10 then
+                out ..= "\\n"
+            elseif cp == 9 then
+                out ..= "\\t"
+            elseif cp == 13 then
+                out ..= "\\r"
+            elseif cp == 0 then
+                out ..= "\\0"
+            elseif cp < 32 or cp == 127 then
+                out ..= "\\u{" .. hex_lower(cp) .. "}"
+            else
+                out ..= string.sub(s, i, i)
+            end
+        end
+        i += 1
+    end
+    return out
+end
+
+-- One dump line for token idx (1-based), no trailing newline:
+--   KIND LO HI [VALUE]
+-- KIND is the Rust variant name (compiler/token.ir's KIND_NAMES),
+-- LO/HI are byte offsets, VALUE only on payload kinds — Int decimal,
+-- Float in tostring form (identical to Rust's stable_float), Str
+-- double-quoted and escaped, Ident raw.
+function stable_line(res, idx: int): string
+    local kind = res.kinds[idx]
+    local lo = res.los[idx]
+    local hi = res.his[idx]
+    if kind ~= nil and lo ~= nil and hi ~= nil then
+        local head = T.kind_name(kind) .. " " .. tostring(lo) .. " " .. tostring(hi)
+        if kind == T.INT then
+            local v = res.ivals[idx]
+            if v ~= nil then
+                return head .. " " .. tostring(v)
+            end
+        elseif kind == T.FLOAT then
+            local f = res.fvals[idx]
+            if f ~= nil then
+                return head .. " " .. tostring(f)
+            end
+        elseif kind == T.STR then
+            local s = res.svals[idx]
+            if s ~= nil then
+                return head .. " \"" .. stable_escape(s) .. "\""
+            end
+        elseif kind == T.IDENT then
+            local s2 = res.svals[idx]
+            if s2 ~= nil then
+                return head .. " " .. s2
+            end
+        end
+        return head
+    end
+    return "?"
+end
+
+-- ---------------------------------------------------------------------------
+-- Diagnostics for the renderer
+-- ---------------------------------------------------------------------------
+
+-- Materialize Diagnostic records from the parallel stores (one error
+-- per diagnostic: label, optional help), ready for diag.render_all.
+function make_diags(res)
+    local out = { diag.error("", "", 0, 0, 0) }
+    table.remove(out, 1)
+    local i = 1
+    local n = #res.dcodes
+    while i <= n do
+        local c = res.dcodes[i]
+        local m = res.dmsgs[i]
+        local lo = res.dlos[i]
+        local hi = res.dhis[i]
+        local lab = res.dlabels[i]
+        local h = res.dhelps[i]
+        if c ~= nil and m ~= nil and lo ~= nil and hi ~= nil and lab ~= nil and h ~= nil then
+            local d = diag.error(c, m, res.file, lo, hi)
+            diag.label(d, lab)
+            if h ~= "" then
+                diag.help(d, h)
+            end
+            table.insert(out, d)
+        end
+        i += 1
+    end
+    return out
+end

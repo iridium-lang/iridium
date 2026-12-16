@@ -1,0 +1,22 @@
+-- The Stage 5 os process builtins (SPEC §13 os): exit codes, argv
+-- semantics, spawn failure, getenv, getpid, remove. The read-only
+-- subset lives here (the standing corpus must not write files into
+-- the checkout); the full battery incl. interleaving, signal deaths
+-- and a real os.exit(101) child is tests/stage5.rs. Needs the POSIX
+-- binaries /bin/true, /bin/false and /bin/echo (this corpus is
+-- machine-local like the native tier — see STAGE5_PLAN's cc-variance
+-- note).
+print(os.run("/bin/true", {}))
+print(os.run("/bin/false", {}))
+-- argv array, never a shell string: metacharacters stay literal
+print(os.run("/bin/echo", { "a;b", "c|d" }))
+-- spawn failure is nil (never a panic)
+local bad = os.run("/no/such/irr-binary-xyz", {})
+print(bad == nil)
+-- getenv: string?, nil when unset
+print(os.getenv("IRR_UI_UNSET_VARIABLE") == nil)
+-- getpid: int
+print(type_of(os.getpid()))
+print(os.getpid() > 0)
+-- remove: false for a missing file, no panic
+print(os.remove("no-such-ui-file.txt"))

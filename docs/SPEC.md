@@ -164,8 +164,22 @@ and functions; generics land in Phase 2.
 There is no implicit numeric subtyping: `int` and `float` do not mix
 (`1 + 1.5` is IR0402 with the fix `1.0 + 1.5`). Explicit conversions:
 `tofloat(n)`, `toint(f)` (truncating; IRW0110 warns if the fractional
-part is non-zero), `tostring(v)`, `tonumber(s)` (returns `int?` or
-`float?`).
+part is non-zero), `tostring(v)`, `tonumber(x)` — identity on numbers
+(`int` stays `int`, `float` stays `float`; the result is `int?` /
+`float?` accordingly), and on strings `tonumber(s) -> float?` parses
+`s` as a **float** (nil if it is not a number). Integer strings parse
+digit-by-digit (e.g. via `string.codepoints`); `tonumber("42")` is
+`42.0`, so the declared type is true on every path.
+
+The base form `tonumber(s, base)` (Stage 6, F0): `s` must be a
+string and `base` an int in `2..=36`; the result is `int?`, parsed
+with exactly Rust's `i64::from_str_radix` grammar — an optional
+`+`/`-` sign, then one or more case-folded digits valid in the base,
+and nothing else (no surrounding whitespace, no `0x` prefix). Any
+other first argument, a non-int or out-of-range base, or a parse
+failure (including the overflow edge: `-9223372036854775808` parses,
+`+9223372036854775808` does not) evaluates to nil — errors are
+values here, not checks. The one-argument form is unchanged.
 
 ### 2.5 Optional (`nil`) discipline
 
@@ -175,6 +189,43 @@ loops, guarded `if i <= #xs` narrowing), the result is `T` and no check
 is needed. A `T?` value flows into: comparisons against nil, `or`
 fallback (`x or 0`), or must be narrowed first. Using `T?` where `T` is
 needed is IR0420 with a suggested `if x ~= nil then` or `x or default`.
+
+Narrowing is flow-sensitive. Two forms narrow a `T?` binding to `T`:
+
+- **Guard arm**: inside `if x ~= nil then ... end` (and in the `else`
+  arm of `if x == nil then ... end`), `x` is `T`.
+- **Early-exit guard**: `if x == nil then return end` — the first arm
+  cannot fall through, so reaching past the `end` means the condition
+  was false and `x` is `T` for the rest of the enclosing block. The
+  same holds when the arm ends in `break`, `continue` or `os.exit`:
+  those statements never continue the block, so control below the
+  guard implies `x ~= nil`.
+
+Assigning to the binding (or re-declaring it) discards the narrowing:
+the new value may be nil again, and the binding reverts to its
+declared type until narrowed once more. (F1 lifted the Phase-1
+restriction on `and`-combinations:) an `and`-chain narrows every
+operand in two places — each operand's own nil-test narrows the RIGHT
+operand's typing as the chain is walked (`x ~= nil and x.f` needs
+`x` as `T` inside the rhs) and the whole chain narrows the guarded
+body. `or` never narrows (its right operand runs only when the left
+was falsy); field and index expressions are still not narrowed —
+only simple names.
+
+The **`or`-fallback** (F1): `x or default` types as `T` when `x` is
+`T?` and the default is `T`. `T? or T?` stays `T?`, so
+`x or y or 0` composes to `T`; bool operands keep `bool` — there is
+no ternary idiom beyond the fallback. Evaluation is the value-select
+the tiers already run: the truthy side's value is the result. The
+move interaction, pinned: the nil check READS `x` (a tag read —
+never a move); the selected value follows the normal move rules; and
+because either operand may be the selected one and the checker cannot
+prove which, an or consumed by a moving context (local init,
+assignment value, consume-mode call argument) marks BOTH operands
+moved-from when their type is owning (record/array/function, or `T?`
+of those) — using either is use-after-move until the binding is
+re-assigned. Copy-type operands (`int`/`float`/`bool`/`string`, or
+`T?` of those) keep the copy rule: the binding stays usable.
 
 ### 2.6 Enums, `is`, exhaustiveness
 
@@ -370,6 +421,27 @@ instead, everything at chunk top level is exported unless `local`
 (decided in SYNTAX.md Q8, recommendation: top-level `local` = private,
 non-`local` = exported, exactly Lua's global-assignment shape).
 
+**Memoization**: modules are identified by canonical path. A module's
+top level runs exactly once per program — at its first `require` site.
+Every later `require` of the same file (from the same chunk or from a
+different module, diamond dependencies included) yields the *same*
+module instance: the same exported values, the same functions, the
+same shared state. Mutating an exported array or record through one
+require site is visible through every other. This is Lua's
+`package.loaded` semantics, made static; a `require` cycle is a
+compile error (IR0105-class) because the first copy never finishes.
+
+**Module-local namespacing** (Stage 6, F0): when a module's top
+level is inlined into the using chunk, every top-level `local` is
+renamed `mod<n>_L_<name>` (a numeric suffix disambiguates
+collisions), so modules no longer share one namespace for their
+private bindings. Nested locals, parameters and loop variables
+shadow the renaming; a module local that shares a name with one of
+the module's own exports keeps the long-standing behavior (its
+references resolve to the export). This is an implementation detail
+of module merging — no observable semantics change for programs
+that did not rely on the collision.
+
 ## 10. The `dynamic` escape hatch
 
 Off by default (`dynamic = "off"` in Iridium.toml). With
@@ -433,6 +505,10 @@ variant      = name [ "(" fielddecls ")" ] ;
 fielddecls   = name ":" type_expr { "," name ":" type_expr } ;
 
 block        = { stat } [ laststat ] ;
+(* `return` is both a stat and the laststat: a return that is not the
+   block's final statement is an ordinary statement — code after it is
+   dead but still type-checks (Stage 0; matches the EBNF, where return
+   appears in stat). *)
 
 explist      = exp { "," exp } ;
 exp          = nil_lit | bool_lit | int_lit | float_lit | string_lit
@@ -469,11 +545,42 @@ the EBNF is the reference shape.)
 
 - `print`, `tostring`, `tonumber`, `copy`, `type_of` — core (Phase 1 has
   `print`, `tostring`, `tonumber`).
-- `string`: `len sub upper lower rep find format` (checked slicing).
+- `string`: `len sub upper lower rep find format` (checked slicing);
+  `codepoints(s) -> int[]` (Stage 0) — the Unicode code points of `s`,
+  one int each, computed once (the self-hosted lexer's input view).
 - `table`/`array`: `insert remove sort concat map filter` (checked).
 - `math`: `abs floor ceil sqrt min max pow wrapping_add checked_add sin
   cos tan` …
-- `io`: `read write open close lines` (files have drop hooks).
+- `io` (Stage 0 bootstrap surface): `read_file(path) -> string?` —
+  reads a whole UTF-8 file; nil on any error (missing file,
+  permission, directory, not valid UTF-8). `write_file(path, text)
+  -> bool` — creates or truncates, writes UTF-8; false on any error.
+  `stderr(text) -> nil` — writes text to standard error **without**
+  appending a newline (the caller owns line breaks). Errors are
+  values, not panics: callers branch on nil/false. File handles
+  (`open close lines`) are a later phase.
+- `os` (Stage 0 bootstrap surface): `args() -> string[]` — the
+  program's arguments. `ir run FILE.ir -- a b` passes `["a", "b"]`
+  (no `--` means none); a natively built executable sees its own
+  `argv[1..]` (the program name is excluded, matching the `ir run`
+  convention). `exit(code: int)` — never returns; flushes output and
+  terminates the process with `code` (the OS keeps the low 8 bits on
+  Unix). An explicit exit does not run the exit-time leak report.
+  Stage 5 adds four process services (identical on every tier — one
+  shared implementation): `run(cmd: string, args: string[]) -> int?`
+  — execute `cmd` with the **argv array** `args` (never a shell
+  string; no injection surface by construction; PATH lookup like
+  std::process), stdio inherited (the child writes to the parent's
+  stdout/stderr in write order). Returns the exit code (`int`) on
+  normal termination, `128 + signal` if the child died by signal N,
+  and `nil` if the child could not be spawned at all (ENOENT, EACCES,
+  ...) — errors are values, like io's. A non-string element in the
+  argv array is a runtime IR0604 panic (the declared shape can only
+  say "array"). `getenv(name: string) -> string?` — the environment
+  variable, `nil` when unset (or not valid UTF-8).
+  `getpid() -> int` — the process id. `remove(path: string) -> bool`
+  — unlink the file, `false` on any failure (missing, permission, a
+  directory — directories are not supported).
 - `fs`, `env`, `time`, `process`, `random`.
 - `test` (for `ir test`), `fmt` (formatting, `%`-free, `{}` slots).
 

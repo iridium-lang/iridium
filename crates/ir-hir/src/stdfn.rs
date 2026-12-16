@@ -25,6 +25,8 @@ pub enum StdFn {
     StringEnds,
     StringTrim,
     StringSplit,
+    // Stage 0 bootstrap surface
+    StringCodepoints,
     // math
     MathAbs,
     MathFloor,
@@ -53,6 +55,19 @@ pub enum StdFn {
     TableFilter,
     TableContains,
     TableReverse,
+    // io (Stage 0 bootstrap surface)
+    IoReadFile,
+    IoWriteFile,
+    IoStderr,
+    // os (Stage 0 bootstrap surface; host-provided — not in stdexec)
+    OsArgs,
+    OsExit,
+    // os (Stage 5 bootstrap surface; process services, shared by
+    // every host through stdexec — the driver pieces 5c/5e need)
+    OsRun,
+    OsGetenv,
+    OsGetpid,
+    OsRemove,
 }
 
 impl StdFn {
@@ -73,6 +88,7 @@ impl StdFn {
             ("string", "ends") => StringEnds,
             ("string", "trim") => StringTrim,
             ("string", "split") => StringSplit,
+            ("string", "codepoints") => StringCodepoints,
             ("math", "abs") => MathAbs,
             ("math", "floor") => MathFloor,
             ("math", "ceil") => MathCeil,
@@ -99,13 +115,22 @@ impl StdFn {
             ("table", "filter") => TableFilter,
             ("table", "contains") => TableContains,
             ("table", "reverse") => TableReverse,
+            ("io", "read_file") => IoReadFile,
+            ("io", "write_file") => IoWriteFile,
+            ("io", "stderr") => IoStderr,
+            ("os", "args") => OsArgs,
+            ("os", "exit") => OsExit,
+            ("os", "run") => OsRun,
+            ("os", "getenv") => OsGetenv,
+            ("os", "getpid") => OsGetpid,
+            ("os", "remove") => OsRemove,
             _ => return None,
         })
     }
 
     /// The namespaces that carry std functions. A user local with
     /// one of these names shadows the namespace (locals win).
-    pub const NAMESPACES: &'static [&'static str] = &["string", "math", "table"];
+    pub const NAMESPACES: &'static [&'static str] = &["string", "math", "table", "io", "os"];
 
     /// Method-call sugar: `s.upper()` on a string receiver,
     /// `xs.insert(v)` on an array receiver.
@@ -134,13 +159,15 @@ impl StdFn {
         match self {
             StringLen | StringSub | StringUpper | StringLower | StringRep | StringFind
             | StringFormat | StringByte | StringChar | StringStarts | StringEnds | StringTrim
-            | StringSplit => "string",
+            | StringSplit | StringCodepoints => "string",
             MathAbs | MathFloor | MathCeil | MathSqrt | MathMin | MathMax | MathPow
             | MathWrappingAdd | MathWrappingSub | MathWrappingMul | MathCheckedAdd
             | MathCheckedSub | MathCheckedMul | MathSin | MathCos | MathTan | MathRandom
             | MathRandomSeed => "math",
             TableInsert | TableRemove | TableSort | TableConcat | TableMap | TableFilter
             | TableContains | TableReverse => "table",
+            IoReadFile | IoWriteFile | IoStderr => "io",
+            OsArgs | OsExit | OsRun | OsGetenv | OsGetpid | OsRemove => "os",
         }
     }
 
@@ -160,6 +187,7 @@ impl StdFn {
             StringEnds => "ends",
             StringTrim => "trim",
             StringSplit => "split",
+            StringCodepoints => "codepoints",
             MathAbs => "abs",
             MathFloor => "floor",
             MathCeil => "ceil",
@@ -186,6 +214,15 @@ impl StdFn {
             TableFilter => "filter",
             TableContains => "contains",
             TableReverse => "reverse",
+            IoReadFile => "read_file",
+            IoWriteFile => "write_file",
+            IoStderr => "stderr",
+            OsArgs => "args",
+            OsExit => "exit",
+            OsRun => "run",
+            OsGetenv => "getenv",
+            OsGetpid => "getpid",
+            OsRemove => "remove",
         }
     }
 
@@ -197,11 +234,20 @@ impl StdFn {
     pub fn arity(&self) -> usize {
         use StdFn::*;
         match self {
-            StringLen | StringUpper | StringLower | StringTrim | TableSort | TableReverse => 1,
+            StringLen | StringUpper | StringLower | StringTrim | TableSort | TableReverse | StringCodepoints => 1,
             StringRep | StringFind | StringStarts | StringEnds | StringSplit | TableInsert
             | TableRemove | TableContains => 2,
             StringSub | StringByte | TableConcat => 3,
             TableMap | TableFilter => 2,
+            IoReadFile => 1,
+            IoWriteFile => 2,
+            IoStderr => 1,
+            OsArgs => 0,
+            OsExit => 1,
+            OsRun => 2,
+            OsGetenv => 1,
+            OsGetpid => 0,
+            OsRemove => 1,
             StringFormat | StringChar => usize::MAX, // 1+ / 2+ variadic
             MathAbs | MathFloor | MathCeil | MathSqrt => 1,
             MathSin | MathCos | MathTan => 1,
@@ -253,6 +299,7 @@ impl StdFn {
             StringChar => &[Int],
             StringStarts | StringEnds => &[Str, Str],
             StringSplit => &[Str, Str],
+            StringCodepoints => &[Str],
             MathAbs | MathFloor | MathCeil | MathSqrt => &[Num],
             MathPow | MathWrappingAdd | MathWrappingSub | MathWrappingMul | MathCheckedAdd
             | MathCheckedSub | MathCheckedMul | MathSin | MathCos | MathTan => &[Num, Num],
@@ -266,6 +313,18 @@ impl StdFn {
             TableMap => &[Arr, Any],
             TableFilter => &[Arr, Any],
             TableContains => &[Arr, Any],
+            IoReadFile => &[Str],
+            IoWriteFile => &[Str, Str],
+            IoStderr => &[Str],
+            OsArgs => &[],
+            OsExit => &[Int],
+            // the argv array — never a shell string; elements are
+            // runtime-checked to be strings (the declared shape can
+            // only say "array")
+            OsRun => &[Str, Arr],
+            OsGetenv => &[Str],
+            OsGetpid => &[],
+            OsRemove => &[Str],
         }
     }
 
@@ -279,6 +338,8 @@ impl StdFn {
             | StringTrim => Ty::Str,
             StringStarts | StringEnds => Ty::Bool,
             StringSplit => Ty::Array(Box::new(Ty::Str)),
+            // Unicode code points (one int each), computed once
+            StringCodepoints => Ty::Array(Box::new(Ty::Int)),
             MathAbs | MathFloor | MathCeil | MathSqrt | MathPow | MathMin | MathMax | MathSin
             | MathCos | MathTan => Ty::Float,
             MathWrappingAdd | MathWrappingSub | MathWrappingMul => Ty::Int,
@@ -292,6 +353,23 @@ impl StdFn {
             TableMap | TableFilter => Ty::Array(Box::new(Ty::Unknown)),
             TableContains => Ty::Bool,
             TableReverse => Ty::Nil,
+            // nil on any error (missing, permission, not UTF-8, ...)
+            IoReadFile => Ty::Opt(Box::new(Ty::Str)),
+            // true on success; false on any error (values, not panics)
+            IoWriteFile => Ty::Bool,
+            IoStderr => Ty::Nil,
+            // program arguments: `ir run f.ir -- a b` / native argv[1..]
+            OsArgs => Ty::Array(Box::new(Ty::Str)),
+            // never returns (typed nil so callers need no special case)
+            OsExit => Ty::Nil,
+            // the child's exit code (int) — 128+signal on signal
+            // deaths, nil when the child could not be spawned
+            OsRun => Ty::Opt(Box::new(Ty::Int)),
+            // the variable's value, nil when unset (or not UTF-8)
+            OsGetenv => Ty::Opt(Box::new(Ty::Str)),
+            OsGetpid => Ty::Int,
+            // unlink succeeded (io.write_file's errors-as-values style)
+            OsRemove => Ty::Bool,
         }
     }
 
@@ -361,6 +439,7 @@ pub const ALL: &[StdFn] = &[
     StdFn::StringRep, StdFn::StringFind, StdFn::StringFormat, StdFn::StringByte,
     StdFn::StringChar, StdFn::StringStarts, StdFn::StringEnds, StdFn::StringTrim,
     StdFn::StringSplit,
+    StdFn::StringCodepoints,
     StdFn::MathAbs, StdFn::MathFloor, StdFn::MathCeil, StdFn::MathSqrt,
     StdFn::MathMin, StdFn::MathMax, StdFn::MathPow,
     StdFn::MathWrappingAdd, StdFn::MathWrappingSub, StdFn::MathWrappingMul,
@@ -370,4 +449,13 @@ pub const ALL: &[StdFn] = &[
     StdFn::TableInsert, StdFn::TableRemove, StdFn::TableSort,
     StdFn::TableConcat, StdFn::TableMap, StdFn::TableFilter,
     StdFn::TableContains, StdFn::TableReverse,
+    StdFn::IoReadFile,
+    StdFn::IoWriteFile,
+    StdFn::IoStderr,
+    StdFn::OsArgs,
+    StdFn::OsExit,
+    StdFn::OsRun,
+    StdFn::OsGetenv,
+    StdFn::OsGetpid,
+    StdFn::OsRemove,
 ];

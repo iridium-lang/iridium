@@ -1,0 +1,11 @@
+-- the shared leaf of the diamond: its top level must run exactly
+-- ONCE no matter how many files require it (SPEC §9 memoization).
+-- The print line is the observable: one load, one line.
+print("leaf loads once")
+loads = 0
+loads += 1
+value = 21
+
+function double_it(n: int): int
+    return n * 2
+end

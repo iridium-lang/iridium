@@ -1,0 +1,93 @@
+-- mir-driver.ir — Stage 4 (4e-1 through 4e-3) differential driver for
+-- compiler/mir.ir + compiler/miran.ir.
+--
+--   usage: mir-driver FILE
+--
+-- Mirrors `ir check FILE --emit=mir` (the Rust oracle): the full
+-- front end (read → lex → parse → expand requires → analyze), then,
+-- ONLY when the front end is clean (the CLI's gate — lowering
+-- assumes a valid HIR), lowering + the ported MIR analyses
+-- (4e-2: definite initialization IR0390 + partial moves IR0384-MIR;
+-- 4e-3: iterator invalidation IR0502 + borrow conflicts IR0503 —
+-- all four analyses of analysis.rs) and the MIR text on stdout. The
+-- MIR text prints even when the analyses found errors (the CLI
+-- prints the dump before the error gate); the analysis diagnostics
+-- render on stderr and exit 1. An unclean front end prints NO MIR
+-- (empty stdout), the rendered diagnostics on stderr, and exits 1.
+-- os.exit avoids the native tier's exit-time leak report.
+--
+-- Divergence from the Rust CLI (never reached through the harness):
+-- an unreadable file prints "error: cannot read <path>" without the
+-- OS error detail and exits 2 — the check-driver convention.
+
+local P = require("./compiler/parser")
+local AN = require("./compiler/analyze")
+local MIR = require("./compiler/mir")
+local MIRAN = require("./compiler/miran")
+local span = require("./compiler/span")
+local diag = require("./compiler/diag")
+
+local args = os.args()
+local path = args[1]
+if path == nil then
+    io.stderr("usage: mir-driver FILE\n")
+    os.exit(2)
+end
+local src = io.read_file(path)
+if src == nil then
+    io.stderr("error: cannot read " .. path .. "\n")
+    os.exit(2)
+end
+
+local sm = span.smap_new()
+local id = span.smap_load(sm, path, src)
+local p = P.parse(id, src)
+
+local diags = P.make_diags(p)
+
+if #diags == 0 then
+    local l = require("./compiler/modules")
+    local ex = l.new_expander(p, sm, l.path_parent(path))
+    local d = l.expand(ex)
+    if d ~= nil then
+        table.insert(diags, d)
+    end
+end
+
+local an = AN.new_analyzer(p)
+AN.analyze(an, p)
+
+local adiags = AN.make_diags(an)
+local j = 1
+local an_n = #adiags
+while j <= an_n do
+    local d = adiags[j]
+    if d ~= nil then
+        table.insert(diags, d)
+    end
+    j += 1
+end
+
+-- the gate: any error (every diagnostic on this surface is
+-- error-level) means NO MIR output, exactly like the CLI
+if #diags > 0 then
+    io.stderr(diag.render_all(diags, sm))
+    os.exit(1)
+end
+
+local lc = MIR.lower_program(an, p)
+local mds = MIRAN.analyze(lc)
+-- the MIR text prints even when the analyses found errors (the CLI's
+-- dump-before-the-gate order)
+local lines = MIR.print_program(lc.m)
+local i = 1
+local n = MIR.line_count(lines)
+while i <= n do
+    print(MIR.line_at(lines, i))
+    i += 1
+end
+if #mds > 0 then
+    io.stderr(diag.render_all(mds, sm))
+    os.exit(1)
+end
+os.exit(0)

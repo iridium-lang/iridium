@@ -1,0 +1,13 @@
+-- SPEC §3.2: reading a value-typed field (int, float, bool, string)
+-- COPIES it; the record is not partially moved, so using it as a
+-- whole afterwards is legal. No diagnostics expected (check mode).
+-- (Before Stage 1.5 every field read counted as a partial move.)
+function show(x)
+    print(x.owner)
+end
+local r = { owner = "Ada", balance = 100, active = true, ratio = 1.5 }
+local o = r.owner
+local b = r.balance
+local a = r.active
+local f = r.ratio
+show(r)

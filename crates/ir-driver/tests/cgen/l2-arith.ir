@@ -1,0 +1,11 @@
+print(1 + 2, 10 - 4, 6 * 7, 20 / 4, 7 // 2, 7 % 3)
+print(2 ^ 10)
+local a = 5
+local b = 3
+print(a + b, a - b, a * b, a / b, a // b, a % b, a ^ b)
+print(0 - 9223372036854775807 + 1)
+local big = 9223372036854775807
+print(big % 1000)
+print(-big)
+print(1 // -2, -7 // 2, -7 % 2, 7 % -2)
+print(1000000007 * 1000000007)

@@ -1,0 +1,11 @@
+error[IR0306]: `p` is declared as { x: int, y: int }, but this value is { a: int, b: int }
+  --> crates/ir-driver/tests/ui/compile-fail/record-shape-reassign.ir:4:5
+   |
+ 3 | local p = { x = 1, y = 2 }
+   |       - `p` is declared here
+ 4 | p = { a = 1, b = 2 }
+   |     ^^^^^^^^^^^^^^^ a { a: int, b: int }
+   | - reassigned here
+   |
+   = help: reassign with the same fields, or bind a fresh `local` for the other shape
+error: could not compile due to 1 previous error

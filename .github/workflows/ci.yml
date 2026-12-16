@@ -1,0 +1,208 @@
+# ci — the Stage 5 verification pipeline.
+#
+# Five independent jobs (fail-fast: false on each; separate jobs fail
+# independently by construction — one red job never hides another):
+#
+#   build          cargo build --release --workspace
+#   quick-tests    cargo test --workspace in the default quick modes
+#                  (STAGE4_FULL / STAGE5_FULL deliberately NOT set)
+#   stage5-runtime the stage5 tests: the rt/runtime.c harness,
+#                  including the ASan/UBSan legs
+#   bootstrap      stage5f — the stage1 -> stage2 -> stage3 fixpoint;
+#                  uploads stage2.c / stage3.c / build logs / timing
+#                  as artifacts on success AND failure; then the seed
+#                  self-sufficiency step re-builds a compiler from the
+#                  uploaded stage2.c with cc ALONE (the documented
+#                  Rust-free recovery) and runs a corpus case through it
+#   full           manual (workflow_dispatch) only: the whole
+#                  workspace with STAGE4_FULL=1 and STAGE5_FULL=1
+#
+# Toolchain: no rust-toolchain file pins a version; Cargo.lock is
+# lockfile-format v4 (needs cargo >= 1.78), so stable is what the
+# project needs — same choice as build.yml. The C compiler (cc, the
+# gcc of ubuntu-latest) is present-checked in every job that uses it:
+# the runtime harness and the bootstrap link against rt/runtime.c,
+# and the ASan/UBSan legs need gcc's sanitizer runtimes.
+
+name: ci
+
+on:
+  push:
+    branches: ['**']
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build (cargo build --release --workspace)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check the C compiler
+        run: cc --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-build
+      - name: cargo build --release --workspace
+        run: cargo build --release --workspace --locked
+
+  quick-tests:
+    name: quick-tests (default quick modes)
+    runs-on: ubuntu-latest
+    # the quick workspace suite measured ~42 min in the dev container
+    # on a warm build — and it runs stage5f's ungated bootstrap too,
+    # which CI run 2 measured at 1288-2618 s of test time by runner
+    # speed (the same commit, a 2x spread) plus the corpus leg now;
+    # cold-compile + a slow runner need the room
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check the C compiler
+        run: cc --version
+      - name: Guard — full-mode env vars must NOT be set here
+        run: |
+          if [ -n "${STAGE4_FULL:-}" ] || [ -n "${STAGE5_FULL:-}" ]; then
+            echo "::error::quick-tests runs the default quick modes; STAGE4_FULL/STAGE5_FULL must not be set in this job"
+            exit 1
+          fi
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-quick-tests
+      - name: cargo test --workspace (quick modes)
+        run: cargo test --workspace --locked
+
+  stage5-runtime:
+    name: stage5-runtime (rt/runtime.c harness, ASan/UBSan legs)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check the C compiler
+        run: cc --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-stage5-runtime
+      - name: cargo test -p ir-driver --test stage5
+        run: cargo test --locked -p ir-driver --test stage5
+
+  bootstrap:
+    name: "bootstrap (stage5f: stage1 -> stage2 -> stage3)"
+    runs-on: ubuntu-latest
+    # CI run 2 measured 2618 s of test time on a slow runner — the
+    # stage legs alone ranged 621-1235 s between jobs on the same
+    # commit — and the corpus agreement leg (~5-10 min) now completes
+    # after them; 150 gives even a 2x-slow runner room to finish
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check the C compiler
+        run: cc --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-bootstrap
+      - name: Run the stage5f bootstrap test
+        run: |
+          set -o pipefail
+          cargo test --locked -p ir-driver --test stage5f -- --nocapture 2>&1 | tee stage5f-build-and-test.log
+      - name: Seed self-sufficiency — the Rust-free recovery, CI-pinned
+        # The documented recovery from docs/STAGE6_PLAN.md (b), run for
+        # real on the just-built artifact: no cargo, no ir, no rustc —
+        # cc alone rebuilds a working compiler from stage2-driver.c,
+        # which then compiles and runs a corpus case through the
+        # documented direct interface. The commands are the documented
+        # ones verbatim, -Irt included (the pre-P0 wording omitted it
+        # and the first real run of them failed on exactly that). Only
+        # runs when the bootstrap test itself passed; a broken recovery
+        # fails the job (the artifact steps below still run, always()).
+        run: |
+          set -euxo pipefail
+          home=""
+          for base in "${TMPDIR:-/tmp}" "$RUNNER_TEMP" /tmp; do
+            for d in "$base"/irr_stage5f_home_*; do
+              [ -d "$d" ] || continue
+              [ -f "$d/stage2-driver.c" ] || continue
+              home="$d"
+              break
+            done
+            if [ -n "$home" ]; then
+              break
+            fi
+          done
+          if [ -z "$home" ]; then
+            echo "::error::no stage5f milestone home with stage2-driver.c found"
+            exit 1
+          fi
+          cd "$home"
+          # 1. the documented recovery, verbatim: cc only
+          cc -std=c11 -O1 -Irt stage2-driver.c rt/runtime.c -lm -lpthread -o seed-cgen-driver
+          # 2. the seed driver compiles one corpus case (the direct interface)
+          ./seed-cgen-driver corpus/l1-hello.ir > seed-l1-hello.c
+          grep -q irr_main seed-l1-hello.c
+          # 3. its emission matches the stage3 driver's — the uploaded C IS the compiler
+          ./stage3-driver corpus/l1-hello.ir > d3-l1-hello.c
+          cmp seed-l1-hello.c d3-l1-hello.c
+          # 4. the emitted program builds and runs with the documented second command
+          cc -std=c11 -O1 -Irt seed-l1-hello.c rt/runtime.c -lm -lpthread -o seed-hello
+          test "$(./seed-hello)" = "hello, world"
+      - name: Collect the emitted C, logs and timing
+        if: always()
+        run: |
+          mkdir -p stage5f-artifacts
+          # The harness builds its milestone home in std::env::temp_dir()
+          # (TMPDIR if set, else /tmp): irr_stage5f_home_<pid>/
+          for base in "${TMPDIR:-/tmp}" "$RUNNER_TEMP" /tmp; do
+            for home in "$base"/irr_stage5f_home_*; do
+              [ -d "$home" ] || continue
+              cp -v "$home"/stage2-driver.c stage5f-artifacts/ 2>/dev/null || true
+              cp -v "$home"/stage3-driver.c stage5f-artifacts/ 2>/dev/null || true
+              # failure leftovers the harness keeps for inspection, if any
+              cp -v "$home"/*.c.gen stage5f-artifacts/ 2>/dev/null || true
+            done
+          done
+          cp -v stage5f-build-and-test.log stage5f-artifacts/ || true
+          # the timing report lifted into its own file
+          sed -n '/stage5f bootstrap report/,$p' stage5f-build-and-test.log \
+            > stage5f-artifacts/stage5f-timing.txt || true
+      - name: Upload artifacts (stage2.c, stage3.c, build logs, timing)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage5f-bootstrap
+          path: stage5f-artifacts/
+          if-no-files-found: warn
+
+  full:
+    name: full (STAGE4_FULL + STAGE5_FULL, manual only)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+    env:
+      STAGE4_FULL: "1"
+      STAGE5_FULL: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check the C compiler
+        run: cc --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-full
+      - name: cargo test --workspace (full mode)
+        run: cargo test --workspace --locked

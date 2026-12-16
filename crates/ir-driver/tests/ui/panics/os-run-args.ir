@@ -1,0 +1,6 @@
+-- A non-string element in os.run's argv array is a runtime IR0604
+-- panic (the compile-time shape can only say "array"; the element
+-- contract is checked at run time, identically on every tier).
+local xs = { 1, 2 }
+local r = os.run("/bin/echo", xs)
+print(r)

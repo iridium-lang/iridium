@@ -1,0 +1,13 @@
+-- The Stage 5 os builtins are signature-checked like every other
+-- std call (IR0303): arity and parameter shapes, one error per
+-- misuse. os.run's second parameter is an ARRAY — the argv array,
+-- never a shell string.
+local a = os.run()
+local b = os.run("x")
+local c = os.run("x", {}, "extra")
+local d = os.run("x", "y")
+local e = os.getenv()
+local f = os.getenv(42)
+local g = os.getpid(1)
+local h = os.remove()
+local i = os.remove(1.5)

@@ -1,0 +1,4 @@
+-- string.codepoints: signature is checked like every other std call
+local a = string.codepoints()
+local b = string.codepoints(42)
+local c: string[] = string.codepoints("x")

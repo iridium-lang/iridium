@@ -95,3 +95,39 @@ fn repl_reports_errors_without_dying() {
     assert!(text.contains("2"), "repl died after an error line (got: {text})");
     let _ = Path::new("/dev/null");
 }
+
+#[test]
+fn run_stack_is_sized_to_the_depth_budget() {
+    // Deep-but-legal recursion must still work on the budget-sized
+    // stack: the default budget (512 levels) gets 64 MiB + 96 KiB per
+    // level (~61 KiB measured per call level in debug builds), a
+    // raised budget keeps the deep headroom. This pins the sizing
+    // after the old blanket 512 MiB reservation was DENIED by the
+    // kernel's heuristic overcommit while sibling `ir` children held
+    // theirs — a run died as a bare Rust panic, empty stdout, and the
+    // differential harness read it as a red battery.
+    let deep = "function count(n)\n    if n <= 1 then\n        return 1\n    end\n    return 1 + count(n - 1)\nend\nprint(count(N))\n";
+    let p400 = tmp_copy("deep400.ir", &deep.replace("N", "400"));
+    let out = Command::new(ir_binary())
+        .args(["run", p400.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "default-budget recursion failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "400\n");
+
+    let p3000 = tmp_copy("deep3000.ir", &deep.replace("N", "3000"));
+    let out = Command::new(ir_binary())
+        .args(["run", p3000.to_str().unwrap(), "--max-depth", "3000"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "raised-budget recursion failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "3000\n");
+}

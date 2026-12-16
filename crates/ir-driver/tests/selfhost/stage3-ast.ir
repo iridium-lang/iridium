@@ -1,0 +1,80 @@
+-- stage3-ast.ir — Stage 3 golden driver for compiler/ast.ir.
+--
+-- Prints one row per AST node kind (1..NAME_TY): dump name and kind
+-- number, joined by U+001F; then the kind count; then a pins= line
+-- mapping every kind CONSTANT through kind_name (a constant drifting
+-- from the table changes the line); then the same for the binary and
+-- unary operator tables (binops also carry their source text). The
+-- Rust test (crates/ir-driver/tests/stage3.rs) pins every Rust AST
+-- enum variant with an exhaustive match and compares the whole output
+-- byte for byte on all three tiers.
+
+local A = require("./compiler/ast")
+
+local k = 1
+while k <= A.NAME_TY do
+    print(A.kind_name(k) .. "\u{1f}" .. tostring(k))
+    k += 1
+end
+print("count=" .. tostring(A.NAME_TY))
+print(
+    "pins=" ..
+    A.kind_name(A.CHUNK) .. A.kind_name(A.BLOCK) ..
+    A.kind_name(A.LOCAL) .. A.kind_name(A.ASSIGN) ..
+    A.kind_name(A.COMPOUND) .. A.kind_name(A.EXPR_STMT) ..
+    A.kind_name(A.IF) .. A.kind_name(A.IF_ARM) ..
+    A.kind_name(A.WHILE) .. A.kind_name(A.REPEAT) ..
+    A.kind_name(A.NUM_FOR) .. A.kind_name(A.ITER_FOR) ..
+    A.kind_name(A.FUNC_DECL) .. A.kind_name(A.FUNC_NAME) ..
+    A.kind_name(A.FN_BODY) .. A.kind_name(A.RETURN) ..
+    A.kind_name(A.RET_STMT) .. A.kind_name(A.BREAK) ..
+    A.kind_name(A.CONTINUE) .. A.kind_name(A.TYPE_DECL) ..
+    A.kind_name(A.VARIANT) .. A.kind_name(A.DROP) ..
+    A.kind_name(A.NIL) .. A.kind_name(A.BOOL) ..
+    A.kind_name(A.INT) .. A.kind_name(A.FLOAT) ..
+    A.kind_name(A.STR) .. A.kind_name(A.VAR) ..
+    A.kind_name(A.FIELD) .. A.kind_name(A.INDEX) ..
+    A.kind_name(A.CALL) .. A.kind_name(A.METHOD_CALL) ..
+    A.kind_name(A.BIN) .. A.kind_name(A.UN) ..
+    A.kind_name(A.TABLE) .. A.kind_name(A.FUNCTION) ..
+    A.kind_name(A.IS) ..
+    A.kind_name(A.TYPE_NAMED) .. A.kind_name(A.TYPE_OPTIONAL) ..
+    A.kind_name(A.TYPE_ARRAY) ..
+    A.kind_name(A.TABLE_NAMED) .. A.kind_name(A.TABLE_INDEXED) ..
+    A.kind_name(A.TABLE_POS) ..
+    A.kind_name(A.NAME) .. A.kind_name(A.PARAM) .. A.kind_name(A.NAME_TY)
+)
+
+local b = 1
+while b <= A.BIN_OR do
+    print(
+        A.binop_name(b) ..
+        "\u{1f}" .. tostring(b) ..
+        "\u{1f}" .. A.binop_text(b)
+    )
+    b += 1
+end
+print("binops=" .. tostring(A.BIN_OR))
+print(
+    "binop-pins=" ..
+    A.binop_name(A.BIN_ADD) .. A.binop_name(A.BIN_SUB) ..
+    A.binop_name(A.BIN_MUL) .. A.binop_name(A.BIN_DIV) ..
+    A.binop_name(A.BIN_INT_DIV) .. A.binop_name(A.BIN_MOD) ..
+    A.binop_name(A.BIN_POW) .. A.binop_name(A.BIN_CONCAT) ..
+    A.binop_name(A.BIN_EQ) .. A.binop_name(A.BIN_NE) ..
+    A.binop_name(A.BIN_LT) .. A.binop_name(A.BIN_GT) ..
+    A.binop_name(A.BIN_LE) .. A.binop_name(A.BIN_GE) ..
+    A.binop_name(A.BIN_AND) .. A.binop_name(A.BIN_OR)
+)
+
+local u = 1
+while u <= A.UN_LEN do
+    print(A.unop_name(u) .. "\u{1f}" .. tostring(u))
+    u += 1
+end
+print("unops=" .. tostring(A.UN_LEN))
+print(
+    "unop-pins=" ..
+    A.unop_name(A.UN_NEG) .. A.unop_name(A.UN_NOT) .. A.unop_name(A.UN_LEN)
+)
+os.exit(0)

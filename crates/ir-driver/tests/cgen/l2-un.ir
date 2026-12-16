@@ -1,0 +1,8 @@
+print(-5, - 5.5)
+print(not true, not false)
+print(not nil, not 0, not 1, not "", not "x")
+print(- - 5)
+local x = 3
+local f = 2.5
+print(-x, -f)
+print(not (x == 3))

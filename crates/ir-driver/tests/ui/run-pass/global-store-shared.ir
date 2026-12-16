@@ -1,0 +1,44 @@
+-- The chunk-global store is the single source of truth on every
+-- tier: functions mutating globals, the chunk reading them back (and
+-- the other way around) must agree between the tree interpreter, the
+-- MIR interpreter and native builds. Before the fix, the MIR and
+-- native tiers kept main-chunk globals in the chunk's frame slots and
+-- mirrored writes into the store in ONE direction — a function's
+-- write was invisible to the chunk and to every other function.
+
+count = 0
+label = ""
+
+function bump(by: int)
+    count += by
+end
+
+function tag(s: string)
+    label ..= s
+end
+
+-- a global table mutated in place from a function
+xs = { 1, 2 }
+
+function push_more()
+    xs[#xs + 1] = 99
+end
+
+bump(2)
+bump(3)
+tag("a")
+tag("b")
+push_more()
+
+print(tostring(count))
+print(label)
+print(tostring(#xs) .. " " .. tostring(xs[3]))
+
+-- and the chunk's own writes are visible to functions (the reverse
+-- direction of the old mirror)
+base = 10
+function read_base(): int
+    return base
+end
+base = 42
+print(tostring(read_base()))

@@ -11,7 +11,7 @@
 
 use std::io::{BufRead, Write};
 
-pub fn run() -> super::ExitCode {
+pub fn run(args: &[String]) -> super::ExitCode {
     let stdin = std::io::stdin();
     let mut prelude = String::new();
     println!("Iridium REPL (v0.4) — Ctrl-D to exit");
@@ -91,11 +91,17 @@ pub fn run() -> super::ExitCode {
             print!("{r}");
             continue;
         }
-        match ir_interp::run(&all, file_id, |s| println!("{s}")) {
+        match ir_interp::run_with_args(&all, file_id, args, |s| println!("{s}")) {
             ir_interp::Outcome::Ok => {
                 // keep the line only if the program ran clean
                 prelude.push_str(line);
                 prelude.push('\n');
+            }
+            ir_interp::Outcome::Exit(code) => {
+                // os.exit in the REPL: stop the process with the code
+                use std::io::Write;
+                let _ = std::io::stdout().flush();
+                return super::ExitCode::from(code as u8);
             }
             ir_interp::Outcome::Panic(d) => {
                 let r = ir_diag::render(&d, &sm, ir_diag::ColorMode::Never);

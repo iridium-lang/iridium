@@ -12,7 +12,10 @@
 //!   Rust runtime inside `libir_rt.a` needs.
 //!
 //! Link commands are platform-specific (see [`link`]): on Unix the
-//! default `cc` with `-lm -lpthread`; on Windows a MinGW-compatible
+//! built-in ELF linker (`crate::link`) first, then the `cc` driver
+//! with `-lm -lpthread`, falling back to a direct `ld` invocation
+//! when no C compiler driver is installed (see `link_unix`); on
+//! Windows a MinGW-compatible
 //! driver (`gcc`/`clang`, found via `IRR_CC`, `cc`, `gcc`, `clang`,
 //! `cc.exe`, …) with the import libraries Rust's std requires
 //! (`ws2_32 ntdll userenv synchronization bcrypt` and friends) —
@@ -126,34 +129,155 @@ pub fn link(obj_path: &std::path::Path, exe_path: &std::path::Path) -> Result<()
         guard_msvc_rt_on_mingw(rt_bytes)?;
     }
 
-    let out = if is_windows {
-        link_windows(obj_path, &rt_a, exe_path)?
+    if is_windows {
+        let _ = link_windows(obj_path, &rt_a, exe_path)?;
+    } else if std::env::var("IRR_CC").is_ok() {
+        // Explicit driver override: honour it exactly as before.
+        let _ = link_unix(obj_path, &rt_a, exe_path)?;
     } else {
-        link_unix(obj_path, &rt_a, exe_path)?
-    };
+        // Self-contained first: the built-in ELF linker needs no
+        // external tool. Anything outside its scope falls back to
+        // the system compiler driver / `ld` path in `link_unix`.
+        match crate::link::link_elf(obj_path, &rt_a, exe_path) {
+            Ok(()) => {}
+            Err(_) => {
+                let _ = link_unix(obj_path, &rt_a, exe_path)?;
+            }
+        }
+    }
     // keep the .a for inspection? remove to keep the tree clean
     let _ = std::fs::remove_file(&rt_a);
-    let _ = out;
     Ok(())
 }
 
-/// The classic Unix link: default `cc`, libm/libpthread.
+/// The classic Unix link: `cc` (or `gcc`/`clang`), libm/libpthread.
+///
+/// When no C compiler driver is installed at all (every candidate
+/// fails to spawn), fall back to invoking the system linker `ld`
+/// directly — see [`link_unix_via_ld`]. That keeps `ir build`
+/// working on minimal systems that have binutils and the C library
+/// startup files but no compiler driver. An explicit `IRR_CC` is
+/// always honoured as-is (no fallback), so a typo'd override still
+/// errors the way it did before.
 fn link_unix(
     obj_path: &std::path::Path,
     rt_a: &std::path::Path,
     exe_path: &std::path::Path,
 ) -> Result<std::process::Output, String> {
-    let cc = std::env::var("IRR_CC").unwrap_or_else(|_| "cc".to_string());
-    let out = std::process::Command::new(&cc)
+    let explicit = std::env::var("IRR_CC").ok();
+    let drivers: Vec<String> = match &explicit {
+        Some(v) => vec![v.clone()],
+        None => vec![
+            "cc".to_string(),
+            "gcc".to_string(),
+            "clang".to_string(),
+        ],
+    };
+    for cc in &drivers {
+        let out = std::process::Command::new(cc)
+            .arg(obj_path)
+            .arg(rt_a)
+            .arg("-lm")
+            .arg("-lpthread")
+            .arg("-o")
+            .arg(exe_path)
+            .output();
+        match out {
+            Ok(out) => return check_link(cc, out),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && explicit.is_none() => {
+                continue;
+            }
+            Err(e) => return Err(format!("failed to run {cc}: {e}")),
+        }
+    }
+    let tried = drivers.join(", ");
+    match link_unix_via_ld(obj_path, rt_a, exe_path) {
+        Ok(out) => check_link("ld", out),
+        Err(e) => Err(format!(
+            "no usable C compiler driver found (tried: {tried}); \
+             the direct `ld` fallback also failed: {e}"
+        )),
+    }
+}
+
+/// Link with `ld` directly, replicating what a `cc` driver would add:
+/// the C startup objects (`crt1.o`/`crti.o`/`crtn.o`, which provide
+/// `_start`), the dynamic linker interpreter, `-lc`, and the unwind
+/// library the Rust runtime archive needs (`libgcc_s`, passed by path
+/// when the `.so.1` is present because the `libgcc_s.so` linker-name
+/// symlink only exists with a full compiler install).
+fn link_unix_via_ld(
+    obj_path: &std::path::Path,
+    rt_a: &std::path::Path,
+    exe_path: &std::path::Path,
+) -> Result<std::process::Output, String> {
+    use std::path::{Path, PathBuf};
+    let crt_dirs = [
+        "/usr/lib",
+        "/usr/lib64",
+        "/usr/lib/x86_64-linux-gnu",
+        "/usr/lib/aarch64-linux-gnu",
+    ];
+    let mut crt: Option<(PathBuf, PathBuf, PathBuf)> = None;
+    for d in crt_dirs {
+        let a = Path::new(d).join("crt1.o");
+        let b = Path::new(d).join("crti.o");
+        let c = Path::new(d).join("crtn.o");
+        if a.is_file() && b.is_file() && c.is_file() {
+            crt = Some((a, b, c));
+            break;
+        }
+    }
+    let (crt1, crti, crtn) = crt.ok_or_else(|| {
+        "C startup objects (crt1.o/crti.o/crtn.o) not found under /usr/lib; \
+         install the C library development files"
+            .to_string()
+    })?;
+    let interp_candidates = [
+        "/lib64/ld-linux-x86-64.so.2",
+        "/usr/lib64/ld-linux-x86-64.so.2",
+        "/usr/lib/ld-linux-x86-64.so.2",
+        "/lib/ld-linux-aarch64.so.1",
+        "/usr/lib/ld-linux-aarch64.so.1",
+    ];
+    let interp = interp_candidates
+        .iter()
+        .copied()
+        .find(|p| Path::new(p).exists())
+        .ok_or_else(|| "dynamic linker (ld-linux) not found".to_string())?;
+    let gcc_s_candidates = [
+        "/usr/lib/libgcc_s.so.1",
+        "/usr/lib64/libgcc_s.so.1",
+        "/usr/lib/x86_64-linux-gnu/libgcc_s.so.1",
+        "/usr/lib/aarch64-linux-gnu/libgcc_s.so.1",
+    ];
+    let mut cmd = std::process::Command::new("ld");
+    cmd.arg("-dynamic-linker")
+        .arg(interp)
+        .arg(&crt1)
+        .arg(&crti)
         .arg(obj_path)
         .arg(rt_a)
-        .arg("-lm")
-        .arg("-lpthread")
         .arg("-o")
         .arg(exe_path)
-        .output()
-        .map_err(|e| format!("failed to run {cc}: {e}"))?;
-    check_link(&cc, out)
+        .arg("-lm")
+        .arg("-lpthread")
+        .arg("-lc");
+    match gcc_s_candidates
+        .iter()
+        .copied()
+        .find(|p| Path::new(p).is_file())
+    {
+        Some(p) => {
+            cmd.arg(p);
+        }
+        None => {
+            cmd.arg("-lgcc_s");
+        }
+    }
+    cmd.arg(&crtn);
+    cmd.output()
+        .map_err(|e| format!("failed to run ld: {e}"))
 }
 
 /// Windows link: find a MinGW-compatible driver and pass the import

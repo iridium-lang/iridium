@@ -1,0 +1,22 @@
+-- a module the l6 case requires (NOT itself a corpus case: the walk
+-- only picks up l*-prefixed files). Its top-level locals must be
+-- namespaced when inlined (F0-3); the parameter S shadows the
+-- export S inside shadow_param.
+local T = { tag = "mod" }
+local A = "aux"
+
+local function fact(n: int): int
+    if n < 2 then
+        return 1
+    end
+    return n * fact(n - 1)
+end
+
+tagged = T.tag
+combined = T.tag .. "/" .. A
+fact5 = fact(5)
+S = "outer"
+
+function shadow_param(S)
+    return S
+end

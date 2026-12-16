@@ -1,0 +1,9 @@
+-- a module the l5 cases require (NOT itself a corpus case: the walk
+-- only picks up l*- prefixed files)
+M = { 1, 2, 3 }
+function double(x: int): int
+    return x * 2
+end
+function make(tag: string)
+    return { tag = tag, n = #M }
+end

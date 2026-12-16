@@ -33,6 +33,7 @@ pub fn analyze(chunk: &a::Chunk, file: ir_span::FileId) -> Analysis {
         types: BTreeMap::new(),
         diags: Vec::new(),
         scopes: vec![Scope::default()],
+        top_scope: Scope::default(),
         cur_fn: None,
         file,
         local_fn_decls: BTreeMap::new(),
@@ -47,6 +48,7 @@ pub fn analyze(chunk: &a::Chunk, file: ir_span::FileId) -> Analysis {
     // builtins-in-scope): every per-function and main-chunk scope stack
     // starts from a copy of it.
     let top_scope = cx.scopes[0].clone();
+    cx.top_scope = top_scope.clone();
     // Globals after hoisting; intermediate rounds append loop-var and
     // local-fn globals per round, so the final rounds start from this
     // exact table (indices in the resolution table must stay stable).
@@ -135,6 +137,16 @@ struct Cx {
     types: TypeTable,
     diags: Vec<Diagnostic>,
     scopes: Vec<Scope>,
+    /// The hoisted top-level scope (functions, globals, builtins in
+    /// scope), captured once after hoisting: every per-function and
+    /// main-chunk scope stack starts from a copy of IT — never from
+    /// the current `scopes[0]`, which a previous function's analysis
+    /// may have left its parameters in (the cross-function parameter
+    /// leak: a later function could see an earlier function's — with
+    /// modules, a MODULE function's — parameter names, shadowing
+    /// same-named globals; parameters are locals of their own
+    /// function, SPEC §2).
+    top_scope: Scope,
     /// None = main chunk.
     cur_fn: Option<FuncId>,
     #[allow(dead_code)]
@@ -142,10 +154,15 @@ struct Cx {
     /// `local function` declarations by decl-span key (idempotency
     /// across analysis rounds: each FnInfo is pushed exactly once,
     /// so function ids stay stable).
-    local_fn_decls: BTreeMap<(usize, usize), FuncId>,
+    local_fn_decls: BTreeMap<ir_span::SpanKey, FuncId>,
     /// Flow narrowing (SPEC §2.5): inside `if x ~= nil then`, `x`'s
-    /// type is `T` instead of `T?`. One frame per narrowed scope;
-    /// pushed by check_stmt's If/While/Repeat arms, popped after.
+    /// type is `T` instead of `T?`. Two kinds of frames, same stack:
+    /// scope frames (pushed by check_stmt's If/While/Repeat arms,
+    /// popped when the arm ends) and rest-of-block frames (pushed by
+    /// check_block after an early-exit guard `if x == nil then return
+    /// end`, popped when the enclosing block ends). Assigning to or
+    /// re-declaring a binding removes its entry from every frame
+    /// (the "not nil here" fact is about the old value).
     narrow: Vec<BTreeMap<(Option<FuncId>, LocalIdx), Ty>>,
 }
 
@@ -210,8 +227,23 @@ impl Cx {
             .remove(name);
     }
 
-    fn key(&self, span: Span) -> (usize, usize) {
-        (span.lo, span.hi)
+    /// Drop all flow narrowing (SPEC §2.5) for the binding `res`.
+    /// Assigning to a variable, or re-declaring its slot, replaces the
+    /// value: the old "not nil here" fact no longer holds, and the
+    /// binding is back to its declared (maybe nil-able) type.
+    fn clear_narrow(&mut self, res: &Res) {
+        let key = match res {
+            Res::Local(f, i) => (Some(*f), *i),
+            Res::Global(i) => (None, *i),
+            _ => return,
+        };
+        for frame in &mut self.narrow {
+            frame.remove(&key);
+        }
+    }
+
+    fn key(&self, span: Span) -> ir_span::SpanKey {
+        span.key()
     }
 
     fn set_res(&mut self, span: Span, res: Res) {
@@ -277,9 +309,19 @@ fn hoist_toplevel(cx: &mut Cx, block: &a::Block) {
                         });
                         cx.funcs[fid].params.push(0);
                         for p in &body.params {
+                            // declared annotations are REAL types, not
+                            // suggestions: honor them here (as local
+                            // functions already do), so a parameter never
+                            // depends on call-site propagation to be
+                            // non-Unknown — the propagation rounds run
+                            // before callee return types are known, and a
+                            // call whose argument is such a result used to
+                            // leave the param Unknown (IR0303 on
+                            // `arr[that_param] = v`).
+                            let pty = p.ty.as_ref().map(|t| resolve_type_ann(cx, t)).unwrap_or(Ty::Unknown);
                             cx.funcs[fid].locals.push(LocalInfo {
                                 name: p.name.name.clone(),
-                                ty: Ty::Unknown,
+                                ty: pty,
                                 span: p.name.span,
                                 mode: Mode::Read,
                                 is_param: true,
@@ -289,9 +331,10 @@ fn hoist_toplevel(cx: &mut Cx, block: &a::Block) {
                         }
                     } else {
                         for p in &body.params {
+                            let pty = p.ty.as_ref().map(|t| resolve_type_ann(cx, t)).unwrap_or(Ty::Unknown);
                             cx.funcs[fid].locals.push(LocalInfo {
                                 name: p.name.name.clone(),
-                                ty: Ty::Unknown,
+                                ty: pty,
                                 span: p.name.span,
                                 mode: Mode::Read,
                                 is_param: true,
@@ -314,9 +357,10 @@ fn hoist_toplevel(cx: &mut Cx, block: &a::Block) {
                     body: body.block.clone(),
                 });
                 for p in &body.params {
+                    let pty = p.ty.as_ref().map(|t| resolve_type_ann(cx, t)).unwrap_or(Ty::Unknown);
                     cx.funcs[fid].locals.push(LocalInfo {
                         name: p.name.name.clone(),
-                        ty: Ty::Unknown,
+                        ty: pty,
                         span: p.name.span,
                         mode: Mode::Read,
                         is_param: true,
@@ -415,7 +459,10 @@ fn analyze_local_fn_with_self(cx: &mut Cx, fid: FuncId, self_res: Option<Res>) {
 
 fn analyze_fn_body(cx: &mut Cx, fid: FuncId) {
     cx.cur_fn = Some(fid);
-    cx.scopes = vec![cx.scopes[0].clone()];
+    // from the HOISTED top scope (cx.top_scope) — not the current
+    // scopes[0], which previous functions' analyses left their
+    // parameters in (see Cx::top_scope).
+    cx.scopes = vec![cx.top_scope.clone()];
     // declare params
     for &pidx in cx.funcs[fid].params.clone().iter() {
         let name = cx.funcs[fid].locals[pidx].name.clone();
@@ -443,7 +490,7 @@ fn collect_ret_ty(cx: &Cx, fid: FuncId, body: &a::Block) -> Option<Ty> {
         }
         if let Some(r) = &b.ret {
             for e in &r.values {
-                if let Some(t) = cx.types.get(&(e.span().lo, e.span().hi)).cloned() {
+                if let Some(t) = cx.types.get(&e.span().key()).cloned() {
                     *acc = Some(match acc.take() {
                         None => t,
                         Some(prev) => Ty::unify(&prev, &t).unwrap_or(prev),
@@ -621,22 +668,84 @@ fn walk_calls_expr(cx: &mut Cx, e: &a::Expr) {
 
 /// Best-effort arg type: from the type table (populated in round 1).
 fn arg_type_via_tables(cx: &Cx, arg: &a::Expr) -> Option<Ty> {
-    cx.types.get(&(arg.span().lo, arg.span().hi)).cloned()
+    cx.types.get(&arg.span().key()).cloned()
 }
 
 // ---------- pass C helpers: statement checking ----------
 
 fn check_block(cx: &mut Cx, block: &a::Block) {
     cx.push_scope();
+    // Narrowing frames pushed by early-exit guards (SPEC §2.5:
+    // `if x == nil then return end` and friends) stay live for the
+    // REST of this block: reaching past the guard means the condition
+    // was false, so x is not nil below it. Popped when the block ends.
+    let mut held_narrow_frames = 0usize;
     for stmt in &block.stmts {
         check_stmt(cx, stmt);
+        if let Some(n) = early_exit_narrowing(cx, stmt) {
+            cx.narrow.push(n);
+            held_narrow_frames += 1;
+        }
     }
     if let Some(ret) = &block.ret {
         for v in &ret.values {
             check_expr(cx, v);
         }
     }
+    for _ in 0..held_narrow_frames {
+        cx.narrow.pop();
+    }
     cx.pop_scope();
+}
+
+/// Does executing this statement never fall through to the next one?
+/// `return`, `break` and `continue` leave the enclosing construct;
+/// `os.exit(code)` terminates the process (SPEC §13). Code after such
+/// a statement is dead but still checked, so the whole block cannot
+/// reach its end.
+fn stmt_unconditionally_exits(cx: &Cx, s: &a::Stmt) -> bool {
+    use a::Stmt as S;
+    match s {
+        S::Return(_) | S::Break(_) | S::Continue(_) => true,
+        // `os.exit` never returns — but only the real std function
+        // counts: a user record field or local named `os.exit` is an
+        // ordinary call that may return.
+        S::Expr(a::Expr::Call { func, .. }) => {
+            matches!(cx.get_res(func.span()), Some(Res::Std(StdFn::OsExit)))
+        }
+        _ => false,
+    }
+}
+
+/// Can this block complete and fall through to whatever follows it?
+/// False when any top-level statement (or the trailing `return`, kept
+/// in `Block::ret`) unconditionally exits.
+fn block_unconditionally_exits(cx: &Cx, block: &a::Block) -> bool {
+    if block.ret.is_some() {
+        return true;
+    }
+    block.stmts.iter().any(|s| stmt_unconditionally_exits(cx, s))
+}
+
+/// SPEC §2.5 flow narrowing after an early-exit guard: an `if` whose
+/// first arm tests `x == nil` (or `not (x ~= nil)`) and whose first
+/// arm cannot fall through (it returns, breaks, continues or calls
+/// os.exit) proves `x ~= nil` for the rest of the enclosing block —
+/// control only reaches past the `end` when the condition was false.
+fn early_exit_narrowing(
+    cx: &Cx,
+    s: &a::Stmt,
+) -> Option<BTreeMap<(Option<FuncId>, LocalIdx), Ty>> {
+    if let a::Stmt::If { arms, .. } = s {
+        if let Some((c, b)) = arms.first() {
+            if block_unconditionally_exits(cx, b) {
+                // the INVERSE of the condition holds past the `if`:
+                // x == nil is false, so x is the inner type T.
+                return narrow_from_cond(cx, c, true);
+            }
+        }
+    }
+    None
 }
 
 fn check_stmt(cx: &mut Cx, stmt: &a::Stmt) {
@@ -692,7 +801,32 @@ fn check_stmt(cx: &mut Cx, stmt: &a::Stmt) {
                                         break;
                                     }
                                 }
-                                Res::Global(idx.unwrap_or(cx.globals.len()))
+                                let idx = match idx {
+                                    Some(i) => i,
+                                    // A `local function` nested in a block
+                                    // (an if arm, a loop body) was never
+                                    // hoisted, so the final rounds' globals
+                                    // truncation removed its round-1 row:
+                                    // re-declare the binding as a fresh
+                                    // global so the index is valid — the
+                                    // same fresh-row push the local path
+                                    // above does. (The old fallback
+                                    // `Global(globals.len())` indexed one
+                                    // past the end and panicked at the
+                                    // call site.)
+                                    None => {
+                                        let i = cx.globals.len();
+                                        cx.globals.push(LocalInfo {
+                                            name: n.name.clone(),
+                                            ty: Ty::Func(existing),
+                                            span: n.span,
+                                            mode: Mode::Read,
+                                            is_param: false,
+                                        });
+                                        i
+                                    }
+                                };
+                                Res::Global(idx)
                             }
                         };
                         cx.set_res(n.span, res.clone());
@@ -838,6 +972,11 @@ fn check_stmt(cx: &mut Cx, stmt: &a::Stmt) {
                     None => {
                         // main chunk: reuse the hoisted global if present
                         if let Some(Res::Global(idx)) = cx.lookup_global(&n.name) {
+                            // the slot is re-bound (a second top-level
+                            // `local v` shadows the first): any flow
+                            // narrowing on the old value is stale —
+                            // the new value may be nil again.
+                            cx.clear_narrow(&Res::Global(idx));
                             cx.globals[idx].ty = ty.clone();
                             Res::Global(idx)
                         } else {
@@ -861,16 +1000,75 @@ fn check_stmt(cx: &mut Cx, stmt: &a::Stmt) {
             for v in values {
                 check_expr(cx, v);
             }
-            for t in targets {
+            for (ti, t) in targets.iter().enumerate() {
                 check_expr(cx, t);
                 // type-flow: assignment updates the local's type if Unknown
                 if let a::Expr::Var(n) = t {
                     if let Some(res) = cx.lookup(&n.name) {
+                        // assignment replaces the value: any flow
+                        // narrowing ("x is not nil here") on the old
+                        // value is gone — the new one may be nil again
+                        cx.clear_narrow(&res);
+                        // record-shape check (SPEC §4: reassignment
+                        // keeps the declared type): a record-typed
+                        // binding cannot be reassigned to a record of
+                        // a different shape. Only fires when both
+                        // shapes are known (concrete record types) —
+                        // Unknown sides are re-analyzed in later
+                        // rounds anyway.
+                        let (declared, decl_span) = match &res {
+                            Res::Local(f, i) => {
+                                (cx.funcs[*f].locals[*i].ty.clone(), cx.funcs[*f].locals[*i].span)
+                            }
+                            Res::Global(i) => {
+                                (cx.globals[*i].ty.clone(), cx.globals[*i].span)
+                            }
+                            _ => (Ty::Unknown, n.span),
+                        };
+                        if let (Ty::Record(_), Some(v)) = (&declared, values.get(ti)) {
+                            if let Ty::Record(_) = cx.expr_ty(v).unwrap_or(Ty::Unknown) {
+                                let vt = cx.expr_ty(v).unwrap_or(Ty::Unknown);
+                                if Ty::unify(&declared, &vt).is_none() {
+                                    let d = Diagnostic::error(
+                                        code::WRONG_RECORD_SHAPE,
+                                        format!(
+                                            "`{}` is declared as {}, but this value is {}",
+                                            n.name,
+                                            declared.show(),
+                                            vt.show()
+                                        ),
+                                        v.span(),
+                                    )
+                                    .label(format!("a {}", vt.show()))
+                                    .secondary(decl_span, format!("`{}` is declared here", n.name))
+                                    .secondary(n.span, "reassigned here")
+                                    .help("reassign with the same fields, or bind a fresh `local` for the other shape");
+                                    cx.err(d);
+                                }
+                            }
+                        }
                         if let Res::Local(f, idx) = res {
                             if let Some(v) = values.first() {
                                 let vt = cx.expr_ty(v).unwrap_or(Ty::Unknown);
                                 if cx.funcs[f].locals[idx].ty == Ty::Unknown {
                                     cx.funcs[f].locals[idx].ty = vt;
+                                }
+                            }
+                        }
+                        // ...and an Unknown GLOBAL takes the first
+                        // value's type too (Stage 5c): a function-valued
+                        // global used to stay Unknown forever, so calling
+                        // it lowered to the unresolved-callee sentinel —
+                        // the MIR tier panicked IR0304 ("could not be
+                        // resolved"), the native tier failed to LINK
+                        // (irrt_not_a_function is C-runtime-only), and
+                        // only the tree tier worked. Found by Stage 5c's
+                        // C-backend corpus (l3-drop calling G(20)).
+                        if let Res::Global(idx) = res {
+                            if let Some(v) = values.first() {
+                                let vt = cx.expr_ty(v).unwrap_or(Ty::Unknown);
+                                if cx.globals[idx].ty == Ty::Unknown {
+                                    cx.globals[idx].ty = vt;
                                 }
                             }
                         }
@@ -1139,6 +1337,31 @@ fn narrow_from_cond(cx: &Cx, cond: &a::Expr, invert: bool) -> Option<BTreeMap<(O
     if let a::Expr::Un { op: UnOp::Not, operand, .. } = c {
         c = operand;
         neg = !neg;
+    }
+    // `A and B` in a THEN arm proves BOTH (short-circuit: the body
+    // runs only when every operand was truthy), so every operand's
+    // own nil-test narrows. Under inversion nothing individual is
+    // proven (`not (A and B)` is `not A or not B`), so the chain
+    // still narrows nothing there. (Added in 5c: the sole-comparison
+    // pattern was all that worked; the compiler's own sources never
+    // noticed because their and-chain locals were Unknown-typed,
+    // which wildcards every use — stdfn.ir's std_full hit it the
+    // moment global type-flow started typing STD_NS/STD_NAME.)
+    if let a::Expr::Bin { op: BinOp::And, lhs, rhs, .. } = c {
+        if neg {
+            return None;
+        }
+        let mut m = BTreeMap::new();
+        if let Some(a) = narrow_from_cond(cx, lhs, false) {
+            m.extend(a);
+        }
+        if let Some(b) = narrow_from_cond(cx, rhs, false) {
+            m.extend(b);
+        }
+        if m.is_empty() {
+            return None;
+        }
+        return Some(m);
     }
     if let a::Expr::Bin { op, lhs, rhs, .. } = c {
         let (var, is_eq) = match (op, lhs.as_ref(), rhs.as_ref()) {
@@ -1445,7 +1668,24 @@ fn check_expr(cx: &mut Cx, e: &a::Expr) {
         }
         a::Expr::Bin { op, lhs, rhs, .. } => {
             check_expr(cx, lhs);
-            check_expr(cx, rhs);
+            // F1 (SPEC §2.5): the and-chain's earlier nil-tests narrow
+            // the RIGHT operand's own typing — `x ~= nil and x.f` needs
+            // x as T inside the rhs. The guarded body already narrows
+            // (narrow_from_cond's 5c chain arm); this is the same
+            // frame pushed around the rhs instead. `or` never narrows:
+            // its rhs runs only when the lhs was falsy.
+            let rhs_narrow = if *op == BinOp::And {
+                narrow_from_cond(cx, lhs, false)
+            } else {
+                None
+            };
+            if let Some(m) = rhs_narrow {
+                cx.narrow.push(m);
+                check_expr(cx, rhs);
+                cx.narrow.pop();
+            } else {
+                check_expr(cx, rhs);
+            }
             let lt = cx.expr_ty(lhs).unwrap_or(Ty::Unknown);
             let rt = cx.expr_ty(rhs).unwrap_or(Ty::Unknown);
             match binop_result_ty(*op, &lt, &rt) {
@@ -1817,10 +2057,43 @@ fn check_builtin_call(cx: &mut Cx, b: Builtin, args: &[a::Expr], span: Span, nam
             Ty::Str
         }
         Builtin::ToNumber => {
-            if args.len() != 1 {
-                arity_err(cx, "tonumber", 1, args.len(), span);
+            match args.len() {
+                1 => {
+                    // Runtime is identity on numbers: int stays int,
+                    // float stays float. Strings parse to a float
+                    // (SPEC §2.4), so the declared type is true on
+                    // every path. The return is refined by the
+                    // argument type; anything but a known number type
+                    // yields float?.
+                    let t = cx.expr_ty(&args[0]).unwrap_or(Ty::Unknown);
+                    match t {
+                        Ty::Int => Ty::Opt(Box::new(Ty::Int)),
+                        Ty::Float => Ty::Opt(Box::new(Ty::Float)),
+                        _ => Ty::Opt(Box::new(Ty::Float)),
+                    }
+                }
+                2 => {
+                    // F0 (SPEC §2.4): tonumber(s, base) — the base
+                    // form is int? on every path. Strings only: any
+                    // other first argument, a non-int base, a base
+                    // outside 2..=36, or a parse failure is nil at
+                    // runtime (errors are values here, not checks).
+                    Ty::Opt(Box::new(Ty::Int))
+                }
+                got => {
+                    // 0 or 3+: the fixed arity of both forms is 1-2
+                    let d = Diagnostic::error(
+                        code::WRONG_ARG_TYPE,
+                        format!(
+                            "`tonumber` takes 1 or 2 arguments, but {got} {} given",
+                            if got == 1 { "was" } else { "were" }
+                        ),
+                        span,
+                    );
+                    cx.err(d);
+                    Ty::Opt(Box::new(Ty::Float))
+                }
             }
-            Ty::Opt(Box::new(Ty::Float))
         }
         Builtin::Copy => {
             if args.len() != 1 {
@@ -2221,17 +2494,12 @@ fn moveck_stmt(cx: &mut Cx, stmt: &a::Stmt) {
             for e in init {
                 moveck_expr_reads(cx, e);
             }
-            // owning-type init moves the source var
-            for (i, e) in init.iter().enumerate() {
-                let _ = i;
-                if let a::Expr::Var(n) = e {
-                    if let Some(res) = cx.lookup(&n.name) {
-                        let t = res_ty(cx, res);
-                        if t.map(|t| t.is_owning()).unwrap_or(false) {
-                            cx.mark_moved(&n.name, e.span());
-                        }
-                    }
-                }
+            // owning-type init moves the source var; F1: an
+            // or-fallback init moves its selected operand — every
+            // owning Var leaf of the or is marked (either operand
+            // may be the selected one)
+            for e in init {
+                mark_or_moves(cx, e);
             }
             for (n, _) in names {
                 cx.unmark_moved(&n.name);
@@ -2242,14 +2510,9 @@ fn moveck_stmt(cx: &mut Cx, stmt: &a::Stmt) {
                 moveck_expr_reads(cx, v);
             }
             for v in values {
-                if let a::Expr::Var(n) = v {
-                    if let Some(res) = cx.lookup(&n.name) {
-                        let t = res_ty(cx, res);
-                        if t.map(|t| t.is_owning()).unwrap_or(false) {
-                            cx.mark_moved(&n.name, v.span());
-                        }
-                    }
-                }
+                // F1: or-fallback values move their selected operand
+                // (mark_or_moves covers the plain-Var case too)
+                mark_or_moves(cx, v);
             }
             for t in targets {
                 if let a::Expr::Var(n) = t {
@@ -2377,14 +2640,10 @@ fn moveck_expr_reads(cx: &mut Cx, e: &a::Expr) {
                     let modes = compute_modes(cx, fid);
                     for (i, a_) in args.iter().enumerate() {
                         if modes.get(i) == Some(&Mode::Consume) {
-                            if let a::Expr::Var(n) = a_ {
-                                if let Some(res) = cx.lookup(&n.name) {
-                                    let t = res_ty(cx, res);
-                                    if t.map(|t| t.is_owning()).unwrap_or(false) {
-                                        cx.mark_moved(&n.name, a_.span());
-                                    }
-                                }
-                            }
+                            // F1: an or-fallback argument moves its
+                            // selected operand (mark_or_moves covers
+                            // the plain-Var case too)
+                            mark_or_moves(cx, a_);
                         }
                     }
                 }
@@ -2420,6 +2679,35 @@ fn moveck_expr_reads(cx: &mut Cx, e: &a::Expr) {
             }
         }
         a::Expr::Is { expr, .. } => moveck_expr_reads(cx, expr),
+        _ => {}
+    }
+}
+
+/// F1 or-fallback move pin (SPEC §2.5): the nil check READS x (a tag
+/// read, never a move); the SELECTED value follows the normal move
+/// rules. Statically either operand may be the selected one and the
+/// checker cannot prove which, so an `or` consumed by a moving
+/// context (local init, assignment value, consume-mode call arg)
+/// marks every OWNING-type Var leaf of the tree moved-from — using
+/// either operand afterwards is USE_AFTER_MOVE until the binding is
+/// re-assigned. Copy-type leaves (int/float/bool/string, `T?` of
+/// those) keep the copy rule: nothing is marked. Pre-F1, `z = a or b`
+/// marked NOTHING even for owning a/b (an unsound hole: the selected
+/// value did move); F1 closes it for every or in a moving context.
+fn mark_or_moves(cx: &mut Cx, e: &a::Expr) {
+    match e {
+        a::Expr::Bin { op: BinOp::Or, lhs, rhs, .. } => {
+            mark_or_moves(cx, lhs);
+            mark_or_moves(cx, rhs);
+        }
+        a::Expr::Var(n) => {
+            if let Some(res) = cx.lookup(&n.name) {
+                let t = res_ty(cx, res);
+                if t.map(|t| t.is_owning()).unwrap_or(false) {
+                    cx.mark_moved(&n.name, e.span());
+                }
+            }
+        }
         _ => {}
     }
 }

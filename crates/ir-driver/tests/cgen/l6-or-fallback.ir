@@ -1,0 +1,27 @@
+-- F1: the or-fallback (SPEC 2.5) — `x or default` types as T when
+-- x is T?. Nil paths take the default; truthy lhs wins; the
+-- T? or T? chain composes to the final default step.
+local xs = { 10, 20 }
+print(xs[1] or 0, xs[3] or 0)
+print(xs[3] or 99)
+local n = tonumber("x", 10) or -1
+local m = tonumber("21", 10) or -1
+print(n, m)
+local e = xs[3]
+print(xs[3] or e or 7)
+print(true or false, false or true)
+-- records: the selected value moves; neither operand is used after
+function fr(i: int)
+    if i == 1 then
+        return { tag = "r1" }
+    end
+    return nil
+end
+local r1 = fr(1)
+local r2 = { tag = "dflt" }
+local r = r1 or r2
+print(r.tag)
+local r3 = fr(2)
+local r4 = { tag = "other" }
+local r5 = r3 or r4
+print(r5.tag)

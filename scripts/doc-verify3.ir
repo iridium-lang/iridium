@@ -1,0 +1,24 @@
+-- probe: method form on string values + the map/filter shape (as the
+-- benchmark uses them: named function values, intermediate binding)
+local s = "hi"
+print(s:upper())
+print(("abc"):sub(1, 2))
+print(math.pow(2, 10))
+print(math.wrapping_add(9223372036854775807, 1))
+print(string.starts("iridium", "iri"), string.ends("iridium", "ium"))
+print(string.trim("  pad  ") .. "|")
+print(string.byte("A"), string.char(66))
+print(math.sin(0.0), math.cos(0.0))
+function double(x)
+    return x * 2
+end
+local function even(x)
+    return x % 2 == 0
+end
+local ys = { 1, 2, 3, 4 }
+local d = table.map(ys, double)
+local e = table.filter(d, even)
+print(#d, #e, d[1], e[1])
+print(table.contains(ys, 3))
+local r = table.reverse(ys)
+print(r[1], r[4])
