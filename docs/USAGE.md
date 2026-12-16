@@ -86,9 +86,12 @@ ir --help | -h                 print this summary
 
 `ir build` writes the executable into the current directory, defaulting
 to the source file stem (`.exe` is added on Windows). The `.o` file is
-written next to it. Native builds need a C linker: `cc`/`gcc` on Unix,
-MinGW-w64 on Windows. The compiler embeds a matching runtime archive, so
-no extra Iridium libraries are needed at link time.
+written next to it. Native builds need a linker: `cc`/`gcc`/`clang` on
+Unix, MinGW-w64 on Windows. If no C compiler driver is installed, the
+Unix link falls back to invoking `ld` directly (with the C library
+startup files), so binutils + libc development files are enough.
+The compiler embeds a matching runtime archive, so no extra Iridium
+libraries are needed at link time.
 
 ### Exit codes
 

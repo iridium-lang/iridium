@@ -4,6 +4,7 @@
 //! Cranelift. See `docs/ARCHITECTURE.md` §8 and `compile.rs` for the
 //! verified design and current status.
 pub mod compile;
+pub mod link;
 pub mod object;
 pub mod sites;
 
