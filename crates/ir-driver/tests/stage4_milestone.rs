@@ -137,7 +137,14 @@ struct RunOut {
 }
 
 fn norm(s: &str) -> String {
-    s.replace("\r\n", "\n").replace('\\', "/")
+    // Fold the documented Windows ENOENT wording onto Linux's (the
+    // self-hosted front end hardcodes the Linux text — see irc.rs and
+    // docs/SELFHOST_NOTES.md), like stage4.rs does.
+    let s = s.replace("\r\n", "\n").replace('\\', "/");
+    s.replace(
+        "The system cannot find the file specified. (os error 2)",
+        "No such file or directory (os error 2)",
+    )
 }
 
 fn run(cmd: &mut Command) -> RunOut {
