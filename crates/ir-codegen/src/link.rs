@@ -1054,12 +1054,28 @@ pub fn link_elf(prog_o: &Path, rt_a: &Path, exe_path: &Path) -> Result<(), Strin
     let mut g_rodata: Vec<(usize, usize)> = Vec::new();
     let mut g_data: Vec<(usize, usize)> = Vec::new();
     let mut g_bss: Vec<(usize, usize)> = Vec::new();
+    let mut g_preinit: Vec<(usize, usize)> = Vec::new();
+    let mut g_init: Vec<(usize, usize)> = Vec::new();
+    let mut g_fini: Vec<(usize, usize)> = Vec::new();
     for (oi, o) in lk.objs.iter().enumerate() {
         for (si, sec) in o.secs.iter().enumerate() {
             if sec.flags & SHF_ALLOC == 0 || sec.flags & SHF_EXCLUDE != 0 {
                 continue;
             }
-            if sec.flags & SHF_TLS != 0 {
+            // Constructor/destructor arrays (also the `.init_array.NNN`
+            // priority-suffixed spellings compilers emit) get their own
+            // groups so each array is contiguous for DT_*_ARRAY.
+            let init_kind = sec.name.strip_prefix(".preinit_array")
+                .map(|_| 0)
+                .or_else(|| sec.name.strip_prefix(".init_array").map(|_| 1))
+                .or_else(|| sec.name.strip_prefix(".fini_array").map(|_| 2));
+            if let Some(kind) = init_kind {
+                match kind {
+                    0 => g_preinit.push((oi, si)),
+                    1 => g_init.push((oi, si)),
+                    _ => g_fini.push((oi, si)),
+                }
+            } else if sec.flags & SHF_TLS != 0 {
                 if sec.ty == SHT_NOBITS {
                     g_tls_bss.push((oi, si));
                 } else {
@@ -1171,31 +1187,30 @@ pub fn link_elf(prog_o: &Path, rt_a: &Path, exe_path: &Path) -> Result<(), Strin
     let (mut init_addr, mut init_size) = (0u64, 0u64);
     let (mut fini_addr, mut fini_size) = (0u64, 0u64);
     let (mut preinit_addr, mut preinit_size) = (0u64, 0u64);
+    // Constructor arrays first, each group contiguous.
+    for &(oi, si) in &g_preinit {
+        place(&mut lk, &mut cur, oi, si);
+        if preinit_size == 0 {
+            preinit_addr = lk.sec_addr[&(oi, si)];
+        }
+        preinit_size += lk.objs[oi].secs[si].size;
+    }
+    for &(oi, si) in &g_init {
+        place(&mut lk, &mut cur, oi, si);
+        if init_size == 0 {
+            init_addr = lk.sec_addr[&(oi, si)];
+        }
+        init_size += lk.objs[oi].secs[si].size;
+    }
+    for &(oi, si) in &g_fini {
+        place(&mut lk, &mut cur, oi, si);
+        if fini_size == 0 {
+            fini_addr = lk.sec_addr[&(oi, si)];
+        }
+        fini_size += lk.objs[oi].secs[si].size;
+    }
     for &(oi, si) in &g_data {
         place(&mut lk, &mut cur, oi, si);
-        let sec = &lk.objs[oi].secs[si];
-        let a = lk.sec_addr[&(oi, si)];
-        match sec.name.as_str() {
-            ".init_array" => {
-                if init_size == 0 {
-                    init_addr = a;
-                }
-                init_size += sec.size;
-            }
-            ".fini_array" => {
-                if fini_size == 0 {
-                    fini_addr = a;
-                }
-                fini_size += sec.size;
-            }
-            ".preinit_array" => {
-                if preinit_size == 0 {
-                    preinit_addr = a;
-                }
-                preinit_size += sec.size;
-            }
-            _ => {}
-        }
     }
     cur = align_up(cur, 8);
     lk.dso_handle_addr = cur;
