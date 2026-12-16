@@ -1279,6 +1279,9 @@ pub fn link_elf(prog_o: &Path, rt_a: &Path, exe_path: &Path) -> Result<(), Strin
         img[o..o + 16].copy_from_slice(&[
             0xff, 0x25, 0, 0, 0, 0, 0x68, 0, 0, 0, 0, 0xe9, 0, 0, 0, 0,
         ]);
+        // jmp *GOT[1](%rip): displacement to the GOT[1] slot.
+        let disp = ((lk.gotplt_base + 8) as i64 - (lk.plt_base as i64 + 6)) as i32;
+        img[o + 2..o + 6].copy_from_slice(&disp.to_le_bytes());
         put64(&mut img, lk.gotplt_base, lk.dynamic_addr);
         put64(&mut img, lk.gotplt_base + 8, lk.plt_base + 6);
         put64(&mut img, lk.gotplt_base + 16, 0);
