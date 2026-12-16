@@ -310,6 +310,13 @@ fn link_windows(
         "ws2_32", "ntdll", "userenv", "synchronization", "bcrypt", "advapi32", "kernel32",
     ];
 
+    // MinGW's default stack reserve (2 MiB) overflows on deep
+    // recursions (e.g. the self-hosted analyzer driving stage4's
+    // native-driver batteries crashes with ACCESS_VIOLATION);
+    // request the same 64 MiB reserve `ir.exe` itself is built with
+    // in CI. Skipped under an explicit IRR_CC (the user's driver
+    // may not be a MinGW ld at all).
+    let use_stack_flag = std::env::var("IRR_CC").is_err();
     let mut last_err: Option<String> = None;
     for cc in &candidates {
         // Full attempt with all libs. On ENOENT (driver not found),
@@ -318,6 +325,9 @@ fn link_windows(
         cmd.arg(obj_path).arg(rt_a);
         for l in &libs {
             cmd.arg(format!("-l{l}"));
+        }
+        if use_stack_flag {
+            cmd.arg("-Wl,--stack,67108864");
         }
         cmd.arg("-o").arg(exe_path);
         let out = match cmd.output() {
@@ -343,7 +353,10 @@ fn link_windows(
                 for l in &libs {
                     cmd.arg(format!("-l{l}"));
                 }
-                cmd.arg("-o").arg(exe_path);
+                if use_stack_flag {
+            cmd.arg("-Wl,--stack,67108864");
+        }
+        cmd.arg("-o").arg(exe_path);
                 if let Ok(out2) = cmd.output() {
                     if out2.status.success() {
                         return Ok(out2);
