@@ -1277,13 +1277,16 @@ pub fn link_elf(prog_o: &Path, rt_a: &Path, exe_path: &Path) -> Result<(), Strin
     {
         let o = off(lk.plt_base);
         img[o..o + 16].copy_from_slice(&[
-            0xff, 0x25, 0, 0, 0, 0, 0x68, 0, 0, 0, 0, 0xe9, 0, 0, 0, 0,
+            0xff, 0x35, 0, 0, 0, 0, // push *GOT[1](%rip)
+            0xff, 0x25, 0, 0, 0, 0, // jmp *GOT[2](%rip)
+            0x0f, 0x1f, 0x40, 0x00, // nop padding
         ]);
-        // jmp *GOT[1](%rip): displacement to the GOT[1] slot.
-        let disp = ((lk.gotplt_base + 8) as i64 - (lk.plt_base as i64 + 6)) as i32;
-        img[o + 2..o + 6].copy_from_slice(&disp.to_le_bytes());
-        // jmp PLT0: back to this PLT0's first instruction (-16).
-        img[o + 12..o + 16].copy_from_slice(&(-16i32).to_le_bytes());
+        // push *GOT[1]: ld.so stores the link_map in GOT[1] at startup.
+        let disp1 = ((lk.gotplt_base + 8) as i64 - (lk.plt_base as i64 + 6)) as i32;
+        img[o + 2..o + 6].copy_from_slice(&disp1.to_le_bytes());
+        // jmp *GOT[2]: ld.so stores the runtime resolver in GOT[2].
+        let disp2 = ((lk.gotplt_base + 16) as i64 - (lk.plt_base as i64 + 12)) as i32;
+        img[o + 8..o + 12].copy_from_slice(&disp2.to_le_bytes());
         put64(&mut img, lk.gotplt_base, lk.dynamic_addr);
         put64(&mut img, lk.gotplt_base + 8, lk.plt_base + 6);
         put64(&mut img, lk.gotplt_base + 16, 0);
