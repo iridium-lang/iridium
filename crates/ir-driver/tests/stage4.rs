@@ -221,8 +221,17 @@ struct RunOut {
 
 /// ui_runner's normalization: CRLF and path separators in, so a
 /// Windows checkout compares against the LF snapshots.
+///
+/// `main.ir` (the self-hosted side) hardcodes Linux's module-load
+/// ENOENT text — a divergence documented in `irc.rs` and
+/// `docs/SELFHOST_NOTES.md`. Fold Windows' wording onto Linux's so
+/// that documented difference does not read as a stage-4 divergence.
 fn norm(s: &str) -> String {
-    s.replace("\r\n", "\n").replace('\\', "/")
+    let s = s.replace("\r\n", "\n").replace('\\', "/");
+    s.replace(
+        "The system cannot find the file specified. (os error 2)",
+        "No such file or directory (os error 2)",
+    )
 }
 
 fn run(cmd: &mut Command) -> RunOut {
