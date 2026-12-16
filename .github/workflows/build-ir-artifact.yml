@@ -1,0 +1,19 @@
+name: build-ir-artifact (temporary)
+
+on:
+  push:
+    branches: [feat/internal-elf-linker]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build ir
+        run: cargo build --release -p ir-driver
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ir-new
+          path: target/release/ir
+          if-no-files-found: error
