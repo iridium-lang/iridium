@@ -35,6 +35,21 @@ jobs:
           name: hello-internal
           path: /tmp/hello-internal
           if-no-files-found: ignore
+      - name: Args test (internal vs cc)
+        run: |
+          cat > /tmp/args.ir <<'EOF'
+          local args = os.args()
+          print(#args)
+          for i, v in ipairs(args) do
+              print(tostring(i) .. ": " .. v)
+          end
+          EOF
+          ./target/release/ir build /tmp/args.ir --out=/tmp/args-internal
+          echo "--- internal with args ---"
+          /tmp/args-internal a "b c" d || true
+          echo "--- cc with args ---"
+          IRR_CC=cc ./target/release/ir build /tmp/args.ir --out=/tmp/args-cc
+          /tmp/args-cc a "b c" d || true
       - name: Build hello (cc path, for comparison)
         run: |
           IRR_CC=cc ./target/release/ir build examples/hello.ir --out=/tmp/hello-cc
