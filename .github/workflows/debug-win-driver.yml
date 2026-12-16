@@ -46,10 +46,27 @@ jobs:
           cd /tmp/drv
           printf 'local x = 1\nprint(x)\n' > case.ir
           gdb --version > gdb.txt 2>&1 || true
-          gdb -batch -ex run -ex bt -ex 'info registers rip rsp rbp' --args ./check_native case.ir >> gdb.txt 2>&1 || true
+          gdb -batch \
+            -ex run \
+            -ex 'p/x $pc' -ex 'p/x $rsp' -ex 'p/x $rbp' -ex 'p/x $rax' -ex 'p/x $rcx' \
+            -ex 'x/12i $pc-24' \
+            -ex 'x/8gx $rsp' \
+            -ex bt \
+            --args ./check_native case.ir >> gdb.txt 2>&1 || true
           echo "=== gdb.txt ==="
           cat gdb.txt | tail -80
           echo "=== end gdb.txt ==="
+      - name: Smaller self-hosted drivers
+        shell: bash
+        run: |
+          cd /tmp/drv
+          printf 'local x = 1\nprint(x)\n' > case.ir
+          for d in lex-driver parse-driver mir-driver; do
+            cp "$GITHUB_WORKSPACE/crates/ir-driver/tests/selfhost/$d.ir" . 2>/dev/null || true
+            "$GITHUB_WORKSPACE/target/x86_64-pc-windows-gnu/release/ir.exe" build "$d.ir" --out="$d" >/dev/null 2>&1
+            echo "--- $d ---"
+            ("./$d.exe" case.ir > out.txt 2>err.txt; echo "exit=$? out=$(wc -c < out.txt) err=$(wc -c < err.txt)") || true
+          done
       - name: Minimal native program check
         shell: bash
         run: |
