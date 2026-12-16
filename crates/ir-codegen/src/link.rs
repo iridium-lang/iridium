@@ -1301,6 +1301,9 @@ pub fn link_elf(prog_o: &Path, rt_a: &Path, exe_path: &Path) -> Result<(), Strin
         let back = (lk.plt_base as i64 - (entry as i64 + 16)) as i32;
         img[o + 12..o + 16].copy_from_slice(&back.to_le_bytes());
         plt_relas.push((got_slot, lk.ext_dyn[n], D_JUMP_SLOT, 0));
+        // Unresolved PLT slots point back at this entry's push, so
+        // the first call reaches PLT0 with the index on the stack.
+        put64(&mut img, got_slot, entry + 6);
     }
 
     // Object relocations.
