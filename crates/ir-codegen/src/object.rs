@@ -313,7 +313,7 @@ fn link_windows(
     // MinGW's default stack reserve (2 MiB) overflows on deep
     // recursions (e.g. the self-hosted analyzer driving stage4's
     // native-driver batteries crashes with ACCESS_VIOLATION);
-    // request the same 64 MiB reserve `ir.exe` itself is built with
+    // request the same 512 MiB reserve `ir.exe` itself is built with
     // in CI. Skipped under an explicit IRR_CC (the user's driver
     // may not be a MinGW ld at all).
     let use_stack_flag = std::env::var("IRR_CC").is_err();
@@ -327,7 +327,7 @@ fn link_windows(
             cmd.arg(format!("-l{l}"));
         }
         if use_stack_flag {
-            cmd.arg("-Wl,--stack,67108864");
+            cmd.arg("-Wl,--stack,536870912");
         }
         cmd.arg("-o").arg(exe_path);
         let out = match cmd.output() {
@@ -354,7 +354,7 @@ fn link_windows(
                     cmd.arg(format!("-l{l}"));
                 }
                 if use_stack_flag {
-            cmd.arg("-Wl,--stack,67108864");
+            cmd.arg("-Wl,--stack,536870912");
         }
         cmd.arg("-o").arg(exe_path);
                 if let Ok(out2) = cmd.output() {
