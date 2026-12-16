@@ -14,7 +14,7 @@ jobs:
           targets: x86_64-pc-windows-gnu
       - name: Stack RUSTFLAGS
         shell: bash
-        run: echo 'RUSTFLAGS=-C link-args=-Wl,--stack,67108864' >> "$GITHUB_ENV"
+        run: echo 'RUSTFLAGS=-C link-args=-Wl,--stack,536870912' >> "$GITHUB_ENV"
       - uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
@@ -45,7 +45,26 @@ jobs:
         run: |
           cd /tmp/drv
           printf 'local x = 1\nprint(x)\n' > case.ir
-          (gdb -batch -ex run -ex bt -ex 'info registers rip rsp rbp' --args ./check_native case.ir 2>&1 | tail -60) || true
+          gdb --version > gdb.txt 2>&1 || true
+          gdb -batch -ex run -ex bt -ex 'info registers rip rsp rbp' --args ./check_native case.ir >> gdb.txt 2>&1 || true
+          echo "=== gdb.txt ==="
+          cat gdb.txt | tail -80
+          echo "=== end gdb.txt ==="
+      - name: Minimal native program check
+        shell: bash
+        run: |
+          cd /tmp/drv
+          printf 'print("native ok")\n' > tiny.ir
+          "$GITHUB_WORKSPACE/target/x86_64-pc-windows-gnu/release/ir.exe" build tiny.ir --out=tiny
+          (./tiny.exe; echo "tiny exit=$?") || echo "tiny crashed"
+      - name: Depth probe
+        shell: bash
+        run: |
+          cd /tmp/drv
+          for d in 64 256 512 1024 4096; do
+            echo "--- IRR_MAX_DEPTH=$d ---"
+            (IRR_MAX_DEPTH=$d ./check_native case.ir > /dev/null 2>&1; echo "exit=$?") || true
+          done
       - name: Check PE stack header
         shell: bash
         run: |
