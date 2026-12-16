@@ -921,7 +921,7 @@ pub fn link_elf(prog_o: &Path, rt_a: &Path, exe_path: &Path) -> Result<(), Strin
         if let DynSpec::Ext(n) = spec {
             if let Some((li, es)) = lk.ext_info.get(n) {
                 if let Some(vn) = &es.vername {
-                    let key = format!("{}\0{}", lk.libs[li].soname, vn);
+                    let key = format!("{}\0{}", lk.libs[*li].soname, vn);
                     versym[i + 1] = ver_assign.get(&key).copied().unwrap_or(0);
                 }
             }
