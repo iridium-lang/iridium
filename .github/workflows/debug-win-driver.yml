@@ -31,24 +31,24 @@ jobs:
           cp compiler/*.ir /tmp/drv/compiler/
           cp crates/ir-driver/tests/selfhost/check-driver.ir /tmp/drv/
           cd /tmp/drv
-          ../target 2>/dev/null || true
           "$GITHUB_WORKSPACE/target/x86_64-pc-windows-gnu/release/ir.exe" build check-driver.ir --out=check_native
           ls -la
+          objdump -p check_native.exe | grep -iE "SizeOfStackReserve|Subsystem" | head -5
       - name: Run driver directly
         shell: bash
         run: |
           cd /tmp/drv
           printf 'local x = 1\nprint(x)\n' > case.ir
-          ./check_native case.ir; echo "exit=$?"
+          (./check_native case.ir; echo "exit=$?") || echo "crashed rc=$?"
       - name: Run under gdb
         shell: bash
         run: |
           cd /tmp/drv
           printf 'local x = 1\nprint(x)\n' > case.ir
-          gdb -batch -ex run -ex bt -ex 'info registers rip rsp rbp' --args ./check_native case.ir 2>&1 | tail -40
+          (gdb -batch -ex run -ex bt -ex 'info registers rip rsp rbp' --args ./check_native case.ir 2>&1 | tail -60) || true
       - name: Check PE stack header
         shell: bash
         run: |
           cd /tmp/drv
           objdump -p check_native.exe 2>/dev/null | grep -iE "SizeOfStack|stack" | head -5 || true
-          ls -la
+          ls -la || true
