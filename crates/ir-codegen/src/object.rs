@@ -51,8 +51,10 @@ pub fn build_object(
     // Stack probes: required on Windows, where the stack only grows one
     // guard page at a time — a frame larger than a page that skips the
     // guard faults with ACCESS_VIOLATION (the self-hosted analyzer's
-    // big-frame functions crashed exactly this way). Inline probes emit
-    // no external symbol, so nothing extra has to be linked.
+    // big-frame functions crashed exactly this way, at any call depth
+    // and with 64MiB/512MiB stack reserves). The inline strategy emits
+    // no external `__cranelift_probestack` symbol to link, and is
+    // harmless on ELF platforms.
     flags
         .set("enable_probestack", "true")
         .map_err(|e| e.to_string())?;

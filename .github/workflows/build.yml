@@ -40,7 +40,7 @@ jobs:
         # default reserve is not. 64 MiB = 8x the proven point.
         if: matrix.os == 'windows-latest'
         shell: bash
-        run: echo 'RUSTFLAGS=-C link-args=-Wl,--stack,536870912' >> "$GITHUB_ENV"
+        run: echo 'RUSTFLAGS=-C link-args=-Wl,--stack,67108864' >> "$GITHUB_ENV"
       - uses: msys2/setup-msys2@v2
         if: matrix.os == 'windows-latest'
         with:
@@ -142,7 +142,7 @@ jobs:
         # the test leg, applied to the release build.
         if: matrix.os == 'windows-latest'
         shell: bash
-        run: echo 'RUSTFLAGS=-C link-args=-Wl,--stack,536870912' >> "$GITHUB_ENV"
+        run: echo 'RUSTFLAGS=-C link-args=-Wl,--stack,67108864' >> "$GITHUB_ENV"
       - uses: msys2/setup-msys2@v2
         if: matrix.os == 'windows-latest'
         with:
