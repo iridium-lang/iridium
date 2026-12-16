@@ -48,6 +48,17 @@ pub fn build_object(
     flags
         .set("opt_level", if release { "speed" } else { "none" })
         .map_err(|e| e.to_string())?;
+    // Stack probes: required on Windows, where the stack only grows one
+    // guard page at a time — a frame larger than a page that skips the
+    // guard faults with ACCESS_VIOLATION (the self-hosted analyzer's
+    // big-frame functions crashed exactly this way). Inline probes emit
+    // no external symbol, so nothing extra has to be linked.
+    flags
+        .set("enable_probestack", "true")
+        .map_err(|e| e.to_string())?;
+    flags
+        .set("probestack_strategy", "inline")
+        .map_err(|e| e.to_string())?;
     // bounds/overflow checks are explicit calls in our MIR lowering —
     // they are never optimized away by the backend; that is the
     // checked semantics, kept in both profiles (SPEC §8.1).
@@ -310,13 +321,6 @@ fn link_windows(
         "ws2_32", "ntdll", "userenv", "synchronization", "bcrypt", "advapi32", "kernel32",
     ];
 
-    // MinGW's default stack reserve (2 MiB) overflows on deep
-    // recursions (e.g. the self-hosted analyzer driving stage4's
-    // native-driver batteries crashes with ACCESS_VIOLATION);
-    // request the same 512 MiB reserve `ir.exe` itself is built with
-    // in CI. Skipped under an explicit IRR_CC (the user's driver
-    // may not be a MinGW ld at all).
-    let use_stack_flag = std::env::var("IRR_CC").is_err();
     let mut last_err: Option<String> = None;
     for cc in &candidates {
         // Full attempt with all libs. On ENOENT (driver not found),
@@ -325,9 +329,6 @@ fn link_windows(
         cmd.arg(obj_path).arg(rt_a);
         for l in &libs {
             cmd.arg(format!("-l{l}"));
-        }
-        if use_stack_flag {
-            cmd.arg("-Wl,--stack,536870912");
         }
         cmd.arg("-o").arg(exe_path);
         let out = match cmd.output() {
@@ -353,10 +354,7 @@ fn link_windows(
                 for l in &libs {
                     cmd.arg(format!("-l{l}"));
                 }
-                if use_stack_flag {
-            cmd.arg("-Wl,--stack,536870912");
-        }
-        cmd.arg("-o").arg(exe_path);
+                cmd.arg("-o").arg(exe_path);
                 if let Ok(out2) = cmd.output() {
                     if out2.status.success() {
                         return Ok(out2);
