@@ -26,6 +26,15 @@ jobs:
           readelf -lW /tmp/hello-internal || true
           echo "--- run ---"
           /tmp/hello-internal || true; echo "run_exit=$?"
+          echo "--- LD_DEBUG ---"
+          LD_DEBUG=reloc,libs /tmp/hello-internal 2>&1 | head -80 || true
+          echo "--- gdb ---"
+          gdb -batch -ex run -ex bt -ex 'info registers rip rsp' --args /tmp/hello-internal 2>&1 | tail -50 || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hello-internal
+          path: /tmp/hello-internal
+          if-no-files-found: ignore
       - name: Build hello (cc path, for comparison)
         run: |
           IRR_CC=cc ./target/release/ir build examples/hello.ir --out=/tmp/hello-cc
