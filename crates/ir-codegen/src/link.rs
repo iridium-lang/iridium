@@ -1329,7 +1329,11 @@ pub fn link_elf(prog_o: &Path, rt_a: &Path, exe_path: &Path) -> Result<(), Strin
         let disp2 = ((lk.gotplt_base + 16) as i64 - (lk.plt_base as i64 + 12)) as i32;
         img[o + 8..o + 12].copy_from_slice(&disp2.to_le_bytes());
         put64(&mut img, lk.gotplt_base, lk.dynamic_addr);
-        put64(&mut img, lk.gotplt_base + 8, lk.plt_base + 6);
+        // GOT[1] must start zeroed (as in ld output): a nonzero value
+        // makes ld.so treat the object as prelinked and rewrite the
+        // PLT GOT slots with its prelink-undo formula, shifting them
+        // by one entry. ld.so fills GOT[1]/GOT[2] at startup.
+        put64(&mut img, lk.gotplt_base + 8, 0);
         put64(&mut img, lk.gotplt_base + 16, 0);
     }
     let mut plt_relas: Vec<(u64, u32, u32, i64)> = Vec::new();
