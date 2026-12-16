@@ -1021,9 +1021,19 @@ pub fn link_elf(prog_o: &Path, rt_a: &Path, exe_path: &Path) -> Result<(), Strin
     let dynstr_size = dynstr.len();
     let dyn_count = lk.dyn_specs.len() + 1;
     let hash_buckets = dyn_count.next_power_of_two().max(1);
+    // GD pairs against locally-defined TLS symbols are filled with
+    // static values (module 1 + static offset, see the GOT fill
+    // below); only pairs against external TLS symbols need dynamic
+    // DTPMOD/DTPOFF relocations.
     let rela_dyn_count = lk.got_kinds.iter().filter(|k| matches!(k, GotKind::External(_))).count()
-        + lk.got_kinds.iter().filter(|k| matches!(k, GotKind::GdPair(_))).count() * 2
-        + lk.got_kinds.iter().filter(|k| matches!(k, GotKind::TlsLd)).count()
+        + lk.got_kinds
+            .iter()
+            .filter(|k| match k {
+                GotKind::GdPair(di) => matches!(lk.dyn_specs.get((*di as usize) - 1), Some(DynSpec::Ext(_))),
+                _ => false,
+            })
+            .count()
+            * 2
         + lk.copy_map.len();
     let rela_plt_count = lk.plt_names.len();
     let mut needed_offsets: Vec<u32> = Vec::new();
@@ -1265,11 +1275,32 @@ pub fn link_elf(prog_o: &Path, rt_a: &Path, exe_path: &Path) -> Result<(), Strin
             }
             GotKind::Abs(v) => put64(&mut img, slot_addr, *v),
             GotKind::TlsLd => {
-                dyn_relas.push((slot_addr, 0, D_DTPMOD64, 0));
+                // Own-module LD: module 1 is the main executable's
+                // static TLS module (assigned first by ld.so).
+                put64(&mut img, slot_addr, 1);
             }
             GotKind::GdPair(di) => {
-                dyn_relas.push((slot_addr, *di, D_DTPMOD64, 0));
-                dyn_relas.push((slot_addr + 8, *di, D_DTPOFF64, 0));
+                match lk.dyn_specs.get((*di as usize) - 1) {
+                    Some(DynSpec::Ext(_)) => {
+                        dyn_relas.push((slot_addr, *di, D_DTPMOD64, 0));
+                        dyn_relas.push((slot_addr + 8, *di, D_DTPOFF64, 0));
+                    }
+                    Some(DynSpec::TlsGlobal(n)) => {
+                        let a = if let Some(&(o, s)) = lk.global_defs.get(n) {
+                            lk.addr_of(&Class::Defined(o, s))?
+                        } else {
+                            lk.common_addr[n]
+                        };
+                        put64(&mut img, slot_addr, 1);
+                        put64(&mut img, slot_addr + 8, a - lk.tls_base);
+                    }
+                    Some(DynSpec::TlsLocal(o, s)) => {
+                        let a = lk.addr_of(&Class::LocalDef(*o, *s))?;
+                        put64(&mut img, slot_addr, 1);
+                        put64(&mut img, slot_addr + 8, a - lk.tls_base);
+                    }
+                    None => {}
+                }
             }
             GotKind::GdPairSecond | GotKind::WeakZero => {}
         }
