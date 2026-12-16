@@ -1,0 +1,33 @@
+name: debug-link (temporary)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  debug:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build ir
+        run: cargo build --release -p ir-driver
+      - name: Build hello (internal linker path)
+        run: |
+          ./target/release/ir build examples/hello.ir --out=/tmp/hello-internal
+          echo "--- stat ---"
+          stat -c '%a %A %s %n' /tmp/hello-internal /tmp/hello-internal.o || true
+          echo "--- file ---"
+          file /tmp/hello-internal || true
+          echo "--- readelf -h ---"
+          readelf -h /tmp/hello-internal || true
+          echo "--- readelf -l ---"
+          readelf -lW /tmp/hello-internal || true
+          echo "--- run ---"
+          /tmp/hello-internal; echo "run_exit=$?"
+      - name: Build hello (cc path, for comparison)
+        run: |
+          IRR_CC=cc ./target/release/ir build examples/hello.ir --out=/tmp/hello-cc
+          echo "--- stat ---"
+          stat -c '%a %A %s %n' /tmp/hello-cc || true
+          echo "--- run ---"
+          /tmp/hello-cc; echo "run_exit=$?"
