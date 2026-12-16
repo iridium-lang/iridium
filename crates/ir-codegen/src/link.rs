@@ -435,6 +435,7 @@ enum GotKind {
     WeakZero,
     Abs(u64),
     TlsLd,
+    TlsLdSecond,
     GdPair(u32),
     GdPairSecond,
 }
@@ -737,6 +738,10 @@ impl Linker {
                     if self.tlsld_slot.is_none() {
                         let i = self.got_kinds.len();
                         self.got_kinds.push(GotKind::TlsLd);
+                        // __tls_get_addr also reads ti_offset from the
+                        // following word; reserve it (zero) so the
+                        // returned pointer is the module base.
+                        self.got_kinds.push(GotKind::TlsLdSecond);
                         self.tlsld_slot = Some(i);
                     }
                 }
@@ -1305,7 +1310,7 @@ pub fn link_elf(prog_o: &Path, rt_a: &Path, exe_path: &Path) -> Result<(), Strin
                     None => {}
                 }
             }
-            GotKind::GdPairSecond | GotKind::WeakZero => {}
+            GotKind::GdPairSecond | GotKind::TlsLdSecond | GotKind::WeakZero => {}
         }
     }
     for n in &copy_names {
