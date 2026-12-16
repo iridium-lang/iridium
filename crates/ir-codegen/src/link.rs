@@ -374,7 +374,8 @@ fn parse_dynlib(path: &Path) -> Result<DynLib, String> {
     let dynsec_idx = secs.iter().position(|s| s.ty == SHT_DYNSYM).unwrap_or(0);
     let mut versym: Vec<u16> = Vec::new();
     for sec in &secs {
-        if sec.ty == 0x6fff_ffff && sec.info as usize == dynsec_idx {
+        // The versym section's sh_link (not sh_info) is the dynsym index.
+        if sec.ty == 0x6fff_ffff && sec.link as usize == dynsec_idx {
             let count = (sec.size as usize) / 2;
             for i in 0..count {
                 versym.push(rd_u16(&data, sec.offset as usize + i * 2)?);
@@ -1086,9 +1087,15 @@ pub fn link_elf(prog_o: &Path, rt_a: &Path, exe_path: &Path) -> Result<(), Strin
     cur += 8 + ((hash_buckets + dyn_count) as u64) * 4;
     let dynstr_addr = cur;
     cur += dynstr_size as u64;
+    // DT_VERSYM without DT_VERNEED makes the loader dereference a
+    // null version table during lazy binding; only emit versym when
+    // we also emit verneed entries.
+    let emit_versym = !verneed.is_empty();
     cur = align_up(cur, 2);
     let versym_addr = cur;
-    cur += (dyn_count as u64) * 2;
+    if emit_versym {
+        cur += (dyn_count as u64) * 2;
+    }
     cur = align_up(cur, 8);
     let verneed_addr = cur;
     cur += verneed.len() as u64;
@@ -1542,7 +1549,7 @@ pub fn link_elf(prog_o: &Path, rt_a: &Path, exe_path: &Path) -> Result<(), Strin
         let o = off(dynstr_addr);
         img[o..o + dynstr.len()].copy_from_slice(&dynstr);
     }
-    {
+    if emit_versym {
         let o = off(versym_addr);
         for (i, v) in versym.iter().enumerate() {
             img[o + i * 2..o + i * 2 + 2].copy_from_slice(&v.to_le_bytes());
@@ -1583,7 +1590,9 @@ pub fn link_elf(prog_o: &Path, rt_a: &Path, exe_path: &Path) -> Result<(), Strin
         entries.push((2, (plt_relas.len() as u64) * 24)); // DT_PLTRELSZ
         entries.push((20, 7)); // DT_PLTREL = DT_RELA
         entries.push((3, lk.gotplt_base)); // DT_PLTGOT
-        entries.push((0x6fff_fff0u32 as i64, versym_addr)); // DT_VERSYM
+        if emit_versym {
+            entries.push((0x6fff_fff0u32 as i64, versym_addr)); // DT_VERSYM
+        }
         if !verneed.is_empty() {
             entries.push((0x6fff_fffeu32 as i64, verneed_addr)); // DT_VERNEED
             entries.push((0x6fff_ffffu32 as i64, verneed_libs as u64)); // DT_VERNEEDNUM
