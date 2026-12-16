@@ -1153,7 +1153,10 @@ pub fn link_elf(prog_o: &Path, rt_a: &Path, exe_path: &Path) -> Result<(), Strin
     }
     cur = align_up(cur, 8);
     lk.gotplt_base = cur;
-    cur += 24;
+    // .got.plt: 3 reserved slots + one slot per PLT entry. The
+    // internal GOT follows it; reserving only 24 bytes here would
+    // make PLT slots overlap the first internal GOT slots.
+    cur += 24 + (lk.plt_names.len() as u64) * 8;
     lk.got_base = cur;
     cur += (lk.got_kinds.len() as u64) * 8;
     cur = align_up(cur, 8);
