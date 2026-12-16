@@ -190,7 +190,14 @@ impl Milestone {
                 "native front-end build failed:\n{}{}",
                 build.stdout, build.stderr
             );
-            assert!(home.join("irc-frontend").is_file());
+            // MinGW's driver appends `.exe` to the requested output
+            // name on Windows; both spellings must count as success.
+            let frontend = if cfg!(windows) {
+                home.join("irc-frontend.exe")
+            } else {
+                home.join("irc-frontend")
+            };
+            assert!(frontend.is_file(), "{} is missing", frontend.display());
             std::mem::forget(dir); // keep the tree for the whole run
             Milestone { home }
         })
