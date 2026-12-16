@@ -2,6 +2,8 @@ name: debug-link (temporary)
 
 on:
   workflow_dispatch:
+  push:
+    branches: [feat/internal-elf-linker]
 
 jobs:
   debug:
