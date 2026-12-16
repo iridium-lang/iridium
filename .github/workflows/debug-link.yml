@@ -25,7 +25,7 @@ jobs:
           echo "--- readelf -l ---"
           readelf -lW /tmp/hello-internal || true
           echo "--- run ---"
-          /tmp/hello-internal; echo "run_exit=$?"
+          /tmp/hello-internal || true; echo "run_exit=$?"
       - name: Build hello (cc path, for comparison)
         run: |
           IRR_CC=cc ./target/release/ir build examples/hello.ir --out=/tmp/hello-cc

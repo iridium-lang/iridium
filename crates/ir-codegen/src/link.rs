@@ -1596,6 +1596,11 @@ pub fn link_elf(prog_o: &Path, rt_a: &Path, exe_path: &Path) -> Result<(), Strin
             img[o + i * 16 + 8..o + i * 16 + 16].copy_from_slice(&val.to_le_bytes());
         }
     }
+    // interpreter string (reserved in layout; must be copied in)
+    {
+        let o = off(interp_addr);
+        img[o..o + interp_str.len()].copy_from_slice(interp_str.as_bytes());
+    }
     // ELF header.
     {
         img[0..4].copy_from_slice(b"\x7fELF");
